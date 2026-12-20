@@ -1,0 +1,63 @@
+{
+  "artifacts": [
+    "3d_scene.png",
+    "2d_tilemap.png",
+    "particles.png",
+    "scenes/showcase_3d.runity.json",
+    "prefabs/hero_cube.runity.json",
+    "samples/chime.wav",
+    "showcase.runitybundle",
+    "assets/database.json",
+    "extracted/database.json",
+    "metrics.json"
+  ],
+  "assets": {
+    "bundle": "showcase.runitybundle",
+    "bundle_entries": 5,
+    "extracted_assets": 5
+  },
+  "audio": {
+    "channels": 1,
+    "duration_seconds": 1.2000000476837158,
+    "sample": "samples/chime.wav",
+    "sample_rate": 44100,
+    "synthesis": "three sine voices with ADSR envelopes, mixed offline"
+  },
+  "engine": "Runity",
+  "resolution": {
+    "height": 600,
+    "width": 960
+  },
+  "scenes": {
+    "2d_tilemap": {
+      "draw_calls": 81,
+      "objects": 9,
+      "player_rest_position": {
+        "x": 3.0,
+        "y": 1.5012074708938599
+      },
+      "simulated_time_seconds": 1.1999995708465576,
+      "triangles_submitted": 156,
+      "ui_elements": 5
+    },
+    "3d_showcase": {
+      "draw_calls": 14,
+      "objects": 18,
+      "physics_bodies": 3,
+      "shadow_casters": 8,
+      "simulated_time_seconds": 1.1499996185302734,
+      "triangles_rasterized": 1239,
+      "triangles_submitted": 2670,
+      "ui_elements": 6,
+      "visible_objects": 8
+    },
+    "particles": {
+      "draw_calls": 714,
+      "live_particles": 354,
+      "objects": 10,
+      "transparent_items": 708,
+      "triangles_submitted": 122
+    }
+  },
+  "version": "0.1.0"
+}

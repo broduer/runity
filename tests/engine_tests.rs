@@ -1,0 +1,789 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use runity::core::*;
+use runity::engine::*;
+use runity::math::*;
+use runity::physics::*;
+use runity::render::{BackgroundMode, Camera};
+use runity::ui::*;
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+struct Recorder {
+    name: String,
+    log: Log,
+    fixed: Rc<Cell<u32>>,
+}
+
+impl Recorder {
+    fn new(name: &str, log: &Log) -> Self {
+        Self {
+            name: name.to_string(),
+            log: log.clone(),
+            fixed: Rc::new(Cell::new(0)),
+        }
+    }
+    fn push(&self, event: &str) {
+        self.log.borrow_mut().push(format!("{}:{event}", self.name));
+    }
+}
+
+impl Behaviour for Recorder {
+    fn awake(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("awake");
+    }
+    fn on_enable(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("enable");
+    }
+    fn start(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("start");
+    }
+    fn update(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("update");
+    }
+    fn fixed_update(&mut self, _e: &mut Engine, _id: Entity) {
+        self.fixed.set(self.fixed.get() + 1);
+        self.push("fixed");
+    }
+    fn late_update(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("late");
+    }
+    fn on_disable(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("disable");
+    }
+    fn on_destroy(&mut self, _e: &mut Engine, _id: Entity) {
+        self.push("destroy");
+    }
+}
+
+#[test]
+fn lifecycle_order_first_tick_and_enable_disable() {
+    let mut engine = Engine::new();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let a = engine.scene.create_game_object("A");
+    let b = engine.scene.create_game_object("B");
+    assert!(engine.add_behaviour(a, Recorder::new("A", &log)));
+    assert!(engine.add_behaviour(b, Recorder::new("B", &log)));
+    assert_eq!(engine.behaviour_count(a), 1);
+
+    engine.update(0.016);
+    let expect = [
+        "A:awake", "A:enable", "A:start", "B:awake", "B:enable", "B:start", "A:update", "B:update",
+        "A:late", "B:late",
+    ];
+    assert_eq!(*log.borrow(), expect.to_vec());
+
+    // Disabling an object calls on_disable and stops Update/LateUpdate. The second 0.016 s
+    // frame crosses the 0.02 s fixed boundary, so B also receives one FixedUpdate.
+    log.borrow_mut().clear();
+    engine.scene.set_active(a, false);
+    engine.update(0.016);
+    assert_eq!(
+        *log.borrow(),
+        vec!["A:disable", "B:update", "B:fixed", "B:late"]
+    );
+
+    // Re-enabling calls on_enable again but not awake/start; both scripts get FixedUpdate.
+    log.borrow_mut().clear();
+    engine.scene.set_active(a, true);
+    engine.update(0.016);
+    assert_eq!(
+        *log.borrow(),
+        vec!["A:enable", "A:update", "B:update", "A:fixed", "B:fixed", "A:late", "B:late"]
+    );
+}
+
+#[test]
+fn inactive_object_scripts_wait_until_enabled() {
+    let mut engine = Engine::new();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let a = engine.scene.create_game_object("Dormant");
+    engine.scene.set_active(a, false);
+    engine.add_behaviour(a, Recorder::new("D", &log));
+    engine.update(0.016);
+    engine.update(0.016);
+    assert!(
+        log.borrow().is_empty(),
+        "inactive script must not run: {:?}",
+        log.borrow()
+    );
+
+    engine.scene.set_active(a, true);
+    engine.update(0.016);
+    assert_eq!(
+        *log.borrow(),
+        vec!["D:awake", "D:enable", "D:start", "D:update", "D:fixed", "D:late"]
+    );
+}
+
+#[test]
+fn fixed_update_count_and_frame_spike_cap() {
+    let mut engine = Engine::new();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let e = engine.scene.create_game_object("Actor");
+    let rec = Recorder::new("F", &log);
+    let fixed = rec.fixed.clone();
+    engine.add_behaviour(e, rec);
+    engine.time.fixed_delta_time = 0.02;
+    engine.time.max_fixed_steps = 8;
+
+    engine.update(0.05);
+    assert_eq!(
+        fixed.get(),
+        2,
+        "0.05s at 0.02s steps should run 2 fixed steps"
+    );
+
+    // Zero time scale pauses fixed updates and Update still runs.
+    engine.time.time_scale = 0.0;
+    engine.update(0.05);
+    assert_eq!(fixed.get(), 2, "time_scale 0 must not advance fixed time");
+
+    // A huge frame spike is clamped to the maximum number of fixed steps.
+    engine.time.time_scale = 1.0;
+    let before = fixed.get();
+    engine.update(1000.0);
+    let ran = fixed.get() - before;
+    assert!(
+        ran >= 7 && ran <= 8,
+        "frame spike must be capped at max_fixed_steps=8, ran {ran}"
+    );
+    assert!(engine.time.delta_time <= engine.time.maximum_delta_time + 1e-6);
+}
+
+struct Mover;
+impl Behaviour for Mover {
+    fn update(&mut self, engine: &mut Engine, entity: Entity) {
+        let p = engine.scene.position(entity);
+        engine
+            .scene
+            .set_position(entity, p + Vec3::new(0.5, 0.0, 0.0));
+    }
+}
+
+struct DestroyOnStart {
+    target: Rc<Cell<Option<Entity>>>,
+}
+impl Behaviour for DestroyOnStart {
+    fn start(&mut self, engine: &mut Engine, _entity: Entity) {
+        if let Some(target) = self.target.get() {
+            engine.destroy(target);
+        }
+    }
+}
+
+#[test]
+fn script_movement_and_deferred_destroy() {
+    let mut engine = Engine::new();
+    let mover = engine.scene.create_game_object("Mover");
+    engine.add_behaviour(mover, Mover);
+    engine.update(0.016);
+    engine.update(0.016);
+    assert!((engine.scene.position(mover).x - 1.0).abs() < 1e-5);
+
+    let victim = engine.scene.create_game_object("Victim");
+    let child = engine.scene.create_child(victim, "Child").unwrap();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    engine.add_behaviour(victim, Recorder::new("V", &log));
+    engine.add_behaviour(child, Recorder::new("C", &log));
+    // Warm up the scripts so they are awake before destruction.
+    engine.update(0.016);
+    log.borrow_mut().clear();
+
+    let target = Rc::new(Cell::new(Some(victim)));
+    let killer = engine.scene.create_game_object("Killer");
+    engine.add_behaviour(killer, DestroyOnStart { target });
+    engine.update(0.016);
+    assert!(
+        !engine.scene.contains(victim),
+        "victim destroyed at end of frame"
+    );
+    assert!(engine.scene.contains(mover), "unrelated objects stay alive");
+    let log_ref = log.borrow();
+    assert!(
+        log_ref.contains(&"V:disable".to_string()),
+        "on_disable called: {log_ref:?}"
+    );
+    assert!(
+        log_ref.contains(&"V:destroy".to_string()),
+        "on_destroy called: {log_ref:?}"
+    );
+    assert!(
+        log_ref.contains(&"C:destroy".to_string()),
+        "child on_destroy called: {log_ref:?}"
+    );
+}
+
+#[test]
+fn coroutine_wait_seconds_frames_until_and_stop() {
+    let mut engine = Engine::new();
+    let log_seconds: Log = Rc::new(RefCell::new(Vec::new()));
+    let log_until: Log = Rc::new(RefCell::new(Vec::new()));
+    let runner = engine.scene.create_game_object("Runner");
+    struct CoroutineBehaviour {
+        log_seconds: Log,
+        log_until: Log,
+    }
+    impl Behaviour for CoroutineBehaviour {
+        fn start(&mut self, engine: &mut Engine, _entity: Entity) {
+            let log = self.log_seconds.clone();
+            engine.start_coroutine(move |_engine| {
+                log.borrow_mut().push("c0".to_string());
+                CoroutineAction::WaitSeconds(0.1)
+            });
+            let log_b = self.log_until.clone();
+            engine.start_coroutine(move |engine| {
+                log_b
+                    .borrow_mut()
+                    .push(format!("t:{:.2}", engine.time.time));
+                if engine.time.time >= 0.5 {
+                    log_b.borrow_mut().push("done".to_string());
+                    CoroutineAction::Stop
+                } else {
+                    CoroutineAction::WaitFrames(2)
+                }
+            });
+        }
+    }
+    engine.add_behaviour(
+        runner,
+        CoroutineBehaviour {
+            log_seconds: log_seconds.clone(),
+            log_until: log_until.clone(),
+        },
+    );
+
+    // After 3 frames the seconds coroutine has run once and is still waiting.
+    engine.run_for(0.06, 0.02);
+    assert_eq!(*log_seconds.borrow(), vec!["c0"]);
+    assert!(
+        !log_until.borrow().iter().any(|s| s == "done"),
+        "not done early: {:?}",
+        log_until.borrow()
+    );
+    // WaitFrames(2) means it first resumes on frame 4 (time 0.08).
+    assert_eq!(
+        log_until.borrow().first().map(|s| s.as_str()),
+        Some("t:0.02")
+    );
+
+    engine.run_for(1.0, 0.02);
+    {
+        let until = log_until.borrow();
+        assert_eq!(
+            until.last().map(|s| s.as_str()),
+            Some("done"),
+            "WaitUntil coroutine finishes after 0.5 s: {until:?}"
+        );
+        let resumed = until.iter().filter(|s| s.starts_with("t:")).count();
+        assert!(
+            resumed >= 8 && resumed <= 10,
+            "WaitFrames(2) should resume every 3 frames, resumed {resumed}: {until:?}"
+        );
+        // WaitSeconds(0.1) repeated roughly once per 0.1 s over ~1 s.
+        let count = log_seconds.borrow().len();
+        assert!(
+            count >= 9 && count <= 12,
+            "WaitSeconds(0.1) repeat count {count}"
+        );
+    }
+    engine.update(0.02);
+    assert_eq!(
+        engine.coroutine_count(),
+        1,
+        "stopped coroutine removed, only the repeating one remains"
+    );
+
+    // Explicit stop_coroutine.
+    let counter = Rc::new(Cell::new(0u32));
+    let c = counter.clone();
+    let handle = engine.start_coroutine(move |_| {
+        c.set(c.get() + 1);
+        CoroutineAction::Continue
+    });
+    engine.update(0.02);
+    engine.update(0.02);
+    assert_eq!(counter.get(), 2);
+    assert!(engine.stop_coroutine(handle));
+    engine.update(0.02);
+    assert_eq!(counter.get(), 2, "stopped coroutine must not run again");
+}
+
+struct UiRecorder {
+    log: Log,
+}
+impl Behaviour for UiRecorder {
+    fn on_ui_event(&mut self, _engine: &mut Engine, _entity: Entity, event: &UiEvent) {
+        if event.kind == UiEventKind::Click {
+            self.log.borrow_mut().push("ui:click".to_string());
+        }
+    }
+}
+
+#[test]
+fn ui_click_reaches_script_callback() {
+    let mut engine = Engine::new();
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let canvas = engine.scene.create_game_object("Canvas");
+    engine.scene.get_mut(canvas).unwrap().add(Canvas::new());
+    let button = engine.scene.create_child(canvas, "Play").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::top_left(Vec2::new(120.0, 60.0), 10.0));
+        obj.add(Image::colored(Color::from_rgb8(80, 140, 220)));
+        obj.add(Button::new());
+        obj.add(Text::new("PLAY", 18.0));
+    }
+    engine.add_behaviour(button, UiRecorder { log: log.clone() });
+
+    // UI pixel space origin is bottom-left, so the top-left button covers y 230..290 at x 10..130.
+    engine.input.set_mouse_position(Vec2::new(50.0, 260.0));
+    engine.input.mouse_press(MouseButton::Left);
+    engine.update(0.016);
+    engine.input.mouse_release(MouseButton::Left);
+    engine.update(0.016);
+    assert!(
+        log.borrow().iter().any(|s| s == "ui:click"),
+        "button click should call on_ui_event: {:?}",
+        log.borrow()
+    );
+    assert_eq!(engine.ui.clicked, Some(button));
+
+    engine.create_camera();
+    let image = engine.render(200, 150).unwrap();
+    assert!(
+        engine.last_render_stats.ui_elements >= 1,
+        "UI elements rendered: {}",
+        engine.last_render_stats.ui_elements
+    );
+    assert!(
+        image.pixels.iter().any(|c| c.b > c.r + 0.1),
+        "button color should appear in render"
+    );
+}
+
+#[test]
+fn collision_callback_from_falling_body() {
+    let mut engine = Engine::new();
+    let floor = engine.scene.create_game_object("Floor");
+    engine.scene.get_mut(floor).unwrap().add(Collider::plane());
+    let ball = engine.scene.create_game_object("Ball");
+    engine.scene.set_position(ball, Vec3::new(0.0, 1.5, 0.0));
+    {
+        let obj = engine.scene.get_mut(ball).unwrap();
+        obj.add(Rigidbody::dynamic(1.0));
+        obj.add(Collider::sphere(0.5));
+    }
+    struct HitRecorder {
+        log: Log,
+    }
+    impl Behaviour for HitRecorder {
+        fn on_collision_enter(
+            &mut self,
+            _engine: &mut Engine,
+            _entity: Entity,
+            collision: &Collision,
+        ) {
+            self.log
+                .borrow_mut()
+                .push(format!("hit:{}", collision.other));
+        }
+        fn on_collision_exit(
+            &mut self,
+            _engine: &mut Engine,
+            _entity: Entity,
+            _collision: &Collision,
+        ) {
+            self.log.borrow_mut().push("exit".to_string());
+        }
+    }
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    engine.add_behaviour(ball, HitRecorder { log: log.clone() });
+    engine.run_for(1.2, 1.0 / 60.0);
+    let hit = format!("hit:{floor}");
+    assert!(
+        log.borrow().contains(&hit),
+        "collision enter callback expected {hit}, log {:?}",
+        log.borrow()
+    );
+    let y = engine.scene.position(ball).y;
+    assert!((y - 0.5).abs() < 0.08, "ball should rest on floor, y={y}");
+}
+
+struct QuitRecorder {
+    log: Log,
+}
+impl Behaviour for QuitRecorder {
+    fn on_application_quit(&mut self, _engine: &mut Engine, _entity: Entity) {
+        self.log.borrow_mut().push("quit".to_string());
+    }
+}
+
+#[test]
+fn quit_calls_application_quit_callbacks() {
+    let mut engine = Engine::new();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let e = engine.scene.create_game_object("Q");
+    engine.add_behaviour(e, QuitRecorder { log: log.clone() });
+    engine.update(0.016);
+    assert!(!engine.quit_requested);
+    engine.quit();
+    assert!(engine.quit_requested);
+    assert_eq!(*log.borrow(), vec!["quit"]);
+}
+
+struct ClickCounter(Rc<Cell<u32>>);
+
+impl Behaviour for ClickCounter {
+    fn on_ui_event(&mut self, _engine: &mut Engine, _entity: Entity, event: &UiEvent) {
+        if event.kind == UiEventKind::Click {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+}
+
+#[test]
+fn world_space_ui_renders_and_clicks_through_engine() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+
+    let canvas = engine.scene.create_game_object("World Canvas");
+    engine.scene.set_scale(canvas, Vec3::splat(0.01));
+    {
+        let obj = engine.scene.get_mut(canvas).unwrap();
+        obj.add(Canvas::with_render_mode(CanvasRenderMode::WorldSpace));
+        obj.add(RectTransform::center(Vec2::new(200.0, 100.0)));
+    }
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(80.0, 40.0)));
+        obj.add(Image::colored(Color::RED));
+        obj.add(Button::new());
+    }
+    let clicks = Rc::new(Cell::new(0));
+    assert!(engine.add_behaviour(button, ClickCounter(clicks.clone())));
+
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.r > 0.6 && center.b < 0.3,
+        "world-space button should render at screen center: {center:?}"
+    );
+
+    engine.input.set_mouse_position(Vec2::new(200.0, 150.0));
+    engine.input.mouse_press(MouseButton::Left);
+    engine.update(1.0 / 60.0);
+    engine.input.mouse_release(MouseButton::Left);
+    engine.update(1.0 / 60.0);
+    assert_eq!(clicks.get(), 1, "world-space button click should dispatch");
+}
+
+#[test]
+fn engine_steps_trails_automatically() {
+    let mut engine = Engine::new();
+    let entity = engine.scene.create_game_object("Trail");
+    let mut trail = runity::render::TrailRenderer::default();
+    trail.time = 2.0;
+    trail.min_vertex_distance = 0.5;
+    engine.scene.get_mut(entity).unwrap().add(trail);
+
+    engine.update(0.1);
+    engine.scene.set_position(entity, Vec3::new(1.0, 0.0, 0.0));
+    engine.update(0.1);
+    let trail = engine
+        .scene
+        .get(entity)
+        .unwrap()
+        .get::<runity::render::TrailRenderer>()
+        .unwrap();
+    assert_eq!(
+        trail.points.len(),
+        2,
+        "trail emits initial and moved samples"
+    );
+    assert!(
+        trail.points[0].age > trail.points[1].age,
+        "samples age each frame: {:?}",
+        trail.points
+    );
+}
+
+#[test]
+fn engine_render_produces_image_and_requires_camera() {
+    let mut engine = Engine::new();
+    assert!(
+        engine.render(64, 48).is_err(),
+        "render without a camera must return an error"
+    );
+
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 1.2, 5.0));
+    engine
+        .scene
+        .set_rotation(camera, Quat::from_euler(Vec3::new(-15.0, 180.0, 0.0)));
+    let cube = engine.create_primitive(Primitive::Cube, "Cube");
+    engine.scene.set_position(cube, Vec3::ZERO);
+    engine
+        .scene
+        .set_rotation(cube, Quat::from_euler(Vec3::new(20.0, 35.0, 0.0)));
+    engine.create_light();
+    let image = engine.render(160, 100).unwrap();
+    assert_eq!(image.width, 160);
+    assert_eq!(image.height, 100);
+    let dark = image.pixel(2, 2);
+    let lit = image
+        .pixels
+        .iter()
+        .filter(|c| c.r > 0.2 || c.g > 0.2 || c.b > 0.2)
+        .count();
+    let _ = dark;
+    assert!(lit > 50, "cube should cover visible lit pixels, got {lit}");
+    assert!(engine.last_render_stats.triangles_submitted > 0);
+
+    // A particle billboard is composited in the transparent pass.
+    let emitter = engine.scene.create_game_object("Sparks");
+    engine.scene.set_position(emitter, Vec3::new(0.0, 1.0, 2.0));
+    let mut ps = runity::particles::ParticleSystem::default();
+    ps.play_on_awake = true;
+    engine.scene.get_mut(emitter).unwrap().add(ps);
+    engine.update(0.05);
+    engine.update(0.05);
+    let before = engine.last_render_stats.transparent_items;
+    let _ = engine.render(160, 100).unwrap();
+    assert!(
+        engine.last_render_stats.transparent_items > before,
+        "particles should be drawn"
+    );
+}
+
+fn set_clear_camera(engine: &mut Engine, entity: Entity, color: Color, depth: i32) {
+    engine.scene.set_position(entity, Vec3::new(0.0, 0.0, -5.0));
+    let camera = engine
+        .scene
+        .get_mut(entity)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap();
+    camera.background_mode = BackgroundMode::SolidColor;
+    camera.clear_color = color;
+    camera.depth = depth;
+}
+
+#[test]
+fn engine_renders_multiple_cameras_in_depth_order_and_viewports() {
+    let mut engine = Engine::new();
+    let cam_a = engine.create_camera();
+    let cam_b = engine.scene.create_game_object("Second Camera");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+    let is_blue = |c: Color| c.b > 0.65 && c.r < 0.25 && c.g < 0.25;
+
+    // cam_a is created first and is primary, but cam_b has the lower depth. Red (cam_a) must
+    // draw last because depth order, not creation order, decides which camera is on top.
+    set_clear_camera(&mut engine, cam_a, Color::RED, 10);
+    set_clear_camera(&mut engine, cam_b, Color::BLUE, 0);
+    assert_eq!(engine.render_cameras(), vec![cam_b, cam_a]);
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        is_red(center),
+        "higher-depth red camera must draw on top: {center:?}"
+    );
+
+    // Flip depths: blue now draws on top.
+    set_clear_camera(&mut engine, cam_a, Color::RED, -5);
+    set_clear_camera(&mut engine, cam_b, Color::BLUE, 0);
+    assert_eq!(engine.render_cameras(), vec![cam_a, cam_b]);
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        is_blue(center),
+        "higher-depth blue camera must draw on top: {center:?}"
+    );
+
+    // Partial viewport: the higher-depth camera replaces only its own top-left quadrant, so the
+    // lower-depth full-screen red camera remains visible elsewhere.
+    set_clear_camera(&mut engine, cam_a, Color::RED, 0);
+    set_clear_camera(&mut engine, cam_b, Color::BLUE, 5);
+    engine
+        .scene
+        .get_mut(cam_b)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .viewport = Rect::new(0.0, 0.0, 0.5, 0.5);
+    let image = engine.render(120, 80).unwrap();
+    assert!(
+        is_blue(image.pixel(10, 10)),
+        "blue camera viewport should cover top-left: {:?}",
+        image.pixel(10, 10)
+    );
+    assert!(
+        is_red(image.pixel(110, 70)),
+        "red camera should remain visible outside the blue viewport: {:?}",
+        image.pixel(110, 70)
+    );
+    assert!(
+        is_red(image.pixel(10, 70)),
+        "lower-left is outside the top-left quadrant: {:?}",
+        image.pixel(10, 70)
+    );
+}
+
+#[test]
+fn world_space_ui_is_occluded_by_closer_3d_geometry() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+
+    let canvas = engine.scene.create_game_object("World Canvas");
+    engine.scene.set_scale(canvas, Vec3::splat(0.01));
+    {
+        let obj = engine.scene.get_mut(canvas).unwrap();
+        obj.add(Canvas::with_render_mode(CanvasRenderMode::WorldSpace));
+        obj.add(RectTransform::center(Vec2::new(200.0, 100.0)));
+    }
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 80.0)));
+        obj.add(Image::colored(Color::RED));
+    }
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+
+    // Put the canvas behind the cube (camera at z=-5, cube front near z=-0.3, canvas at z=1).
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        !is_red(center),
+        "world UI behind the cube must be hidden at screen center: {center:?}"
+    );
+    let edge = image.pixel(226, 150);
+    assert!(
+        is_red(edge),
+        "the part of the button outside the cube silhouette must remain visible: {edge:?}"
+    );
+
+    // In front of the cube the same button draws over it at screen center.
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, -2.0));
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        is_red(center),
+        "world UI in front of the cube must draw at screen center: {center:?}"
+    );
+}
+
+#[test]
+fn screen_space_camera_canvas_honors_plane_distance_and_occlusion() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine
+        .scene
+        .get_mut(camera)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .far_clip_plane = 12.0;
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+
+    let canvas = engine.scene.create_game_object("Camera Canvas");
+    {
+        let obj = engine.scene.get_mut(canvas).unwrap();
+        obj.add(
+            Canvas::with_render_mode(CanvasRenderMode::ScreenSpaceCamera).with_plane_distance(10.0),
+        );
+    }
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 80.0)));
+        obj.add(Image::colored(Color::RED));
+    }
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+
+    // Plane at 10 units is inside the far clip but behind the cube (cube is about 5 units away):
+    // the cube occludes the center, while the button edge stays visible against the sky.
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        !is_red(center),
+        "camera-space canvas behind the cube must be hidden at center: {center:?}"
+    );
+    let edge = image.pixel(250, 150);
+    assert!(
+        is_red(edge),
+        "camera-space canvas must draw where no geometry is in front: {edge:?}"
+    );
+
+    // Plane at 2 units moves in front of the cube and draws over it.
+    engine
+        .scene
+        .get_mut(canvas)
+        .unwrap()
+        .get_mut::<Canvas>()
+        .unwrap()
+        .plane_distance = 2.0;
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        is_red(center),
+        "camera-space canvas in front of the cube must draw at center: {center:?}"
+    );
+
+    // Plane beyond the far clip is hidden everywhere.
+    engine
+        .scene
+        .get_mut(canvas)
+        .unwrap()
+        .get_mut::<Canvas>()
+        .unwrap()
+        .plane_distance = 20.0;
+    let image = engine.render(400, 300).unwrap();
+    assert!(
+        !is_red(image.pixel(200, 150)) && !is_red(image.pixel(250, 150)),
+        "camera-space canvas beyond the far plane must not draw"
+    );
+}
+
+#[test]
+fn screen_space_overlay_draws_once_after_all_cameras() {
+    let mut engine = Engine::new();
+    let cam_a = engine.create_camera();
+    let cam_b = engine.scene.create_game_object("Second Camera");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    set_clear_camera(&mut engine, cam_a, Color::RED, 0);
+    set_clear_camera(&mut engine, cam_b, Color::BLUE, 10);
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+
+    let canvas = engine.scene.create_game_object("Overlay");
+    engine.scene.get_mut(canvas).unwrap().add(Canvas::new());
+    let fill = engine.scene.create_child(canvas, "Fill").unwrap();
+    {
+        let obj = engine.scene.get_mut(fill).unwrap();
+        obj.add(RectTransform::center(Vec2::new(800.0, 600.0)));
+        obj.add(Image::colored(Color::GREEN));
+    }
+
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.g > 0.65 && center.r < 0.25 && center.b < 0.25,
+        "overlay canvas must draw above every camera: {center:?}"
+    );
+    assert_eq!(
+        engine.last_render_stats.ui_elements, 1,
+        "overlay UI is drawn once, not once per camera"
+    );
+}

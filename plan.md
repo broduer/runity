@@ -1,1 +1,301 @@
+# Runity: Unity-to-Rust Engine Port — Implementation Plan
 
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement task-by-task. Steps use checkbox (`- [x]`) syntax. This plan is the source of truth for `runity` (crate version `0.1.0`).
+
+**Goal:** Build Runity, a clean-room Rust game engine that ports the feature areas and programming model of Unity (scene graph, components, rendering, physics, animation, audio, AI, particles, UI, tilemap, terrain, ECS, assets/prefabs, networking, video, editor tooling, local service adapters) into one tested, serializable, dependency-light crate with a CLI and runnable showcase.
+
+**Architecture:** A single Rust library crate `runity` plus the `runity` CLI binary. Modules mirror Unity namespaces (`core`, `render`, `physics`, `animation`, `audio`, `ai`, `particles`, `ui`, `tilemap`, `terrain`, `ecs`, `assets`, `networking`, `video`, `services`, `editor`). `Engine` owns the `Scene`, runtime services, script lifecycle, coroutines, physics state, UI state, audio engine, and network runtime. Components are serializable trait objects (`Box<dyn Component>`) attached to `GameObject`s. Rendering and audio are deterministic CPU implementations so tests and the showcase run headless. The CLI exposes project scaffolding, playback/render, feature listing, and a scriptable terminal editor.
+
+**Tech Stack:** Rust 2021 (stable, tested with 1.100.1), `serde` 1 (derive), `serde_json` 1, `typetag` 0.2. No GPU, windowing, or audio-device dependency. PNG and WAV are encoded by built-in encoders.
+
+**Spec:** This document (the original `plan.md` was empty; this plan is the agreed design and task list).
+
+## Fidelity Contract
+
+Unity is a proprietary C++ engine plus editor, build toolchain, and cloud services. A literal line-for-line port is not possible or verifiable. Runity ports **feature areas and the programming model** with real, tested implementations, and documents the fidelity level of each area. "ALL Unity features" is handled in three tiers:
+
+| Tier | Meaning | Examples |
+|---|---|---|
+| **Implemented** | Real deterministic implementation with behavior tests | scene graph, components, serialization, prefabs, math, CPU 3D renderer with shadows and post effects, PNG/WAV, rigid bodies/colliders/joints/raycasts (3D + 2D), character controller, animation clips/curves/animator state machines/crossfade/timeline/IK, audio synthesis/mixing/WAV, navmesh A*, agents, behavior trees, steering/perception, particle system, line/trail rendering, sprites, uGUI-style canvas/layout/widgets/events/text, tilemap + tile collision, terrain sculpting/splat/blend/height collision, DOTS-style ECS, asset database/bundles/player prefs, in-memory networked replication/RPC/ownership, frame-sequence video, local services, undo/redo editor, CLI/REPL editor, showcase. |
+| **Provider adapter** | Stable local API where a real backend requires an OS or vendor service | audio output (offline mixer + WAV export instead of a device), analytics/remote config/cloud save/IAP/ads/leaderboards (local provider traits and mock/local implementations), networking transport (in-memory; `Transport` trait is the seam for UDP/sockets), video (image-sequence frames, no MP4/WebM codec). |
+| **Not ported** | Proprietary, platform-license, or GPU-driver work outside a headless Rust engine | Unity Editor GUI, Unity Hub/licensing, C# / IL2CPP / Asset Store runtime compatibility, DirectX/Metal/Vulkan console graphics backends, PhysX/Xbox/PlayStation/Switch SDKs, Unity Cloud services, real-time GPU shader compiler, GPU audio DSP, real-time MP4 decoding, AR/VR device SDKs. |
+
+No claim is made of binary compatibility with Unity assets, C# scripts, or `.unity` files. Runity scenes and prefabs use its own versioned JSON format.
+
+## Global Constraints
+
+- Crate name `runity`, edition 2021, version `0.1.0`, license MIT.
+- Only dependencies: `serde` (derive), `serde_json`, `typetag`. No `unsafe` code in the crate (`#![forbid(unsafe_code)]`).
+- Deterministic behavior for identical inputs: seeded RNG, fixed-step physics, deterministic renderer and audio mixer.
+- All built-in components are `Clone + Serialize + Deserialize + Debug`; runtime-only fields use `#[serde(skip)]` and recreate safely after load.
+- World math follows Unity conventions: left-handed, Y up, Z forward, degrees for Euler angles, Euler order ZXY (Z, then X, then Y), quaternions stored `(x, y, z, w)`.
+- Public items have doc comments. Errors use `Result` with readable messages; no panics on user input, malformed files, missing entities, invalid hierarchy operations, or empty clip lists.
+- `cargo test` must pass without network access after dependencies are fetched; the showcase must run with a single CLI command.
+
+## Unity Feature Area Coverage Map
+
+| Unity area | Runity module | Status |
+|---|---|---|
+| Math (`Vector2/3/4`, `Quaternion`, `Matrix4x4`, `Rect`, `Bounds`, `Ray`, `Color`, `Mathf`, noise) | `math` | Implemented |
+| GameObjects, Components, Transform hierarchy, Scene, tags/layers, active state | `core` | Implemented |
+| MonoBehaviour lifecycle, coroutines, messages, Time, Input/actions/touches | `engine`, `core` | Implemented |
+| Serialization, prefabs, PlayerPrefs, events (`UnityEvent`) | `core` | Implemented |
+| AssetDatabase, Resources, Addressables-style labels, AssetBundles, project files | `assets` | Implemented (local, JSON/binary bundle) |
+| Camera, Mesh, Material, Shader models (Unlit/Lambert/Phong/PBR/Toon/Wireframe), Texture2D, lights, shadows, skybox, fog, post effects, sprites, line/trail | `render` | Implemented (CPU rasterizer; multi-material submeshes, texture wrap/filter, shadow distance, automatic trail stepping, `RenderFrame` opaque depth output) |
+| 3D physics: Rigidbody, Sphere/Box/Capsule/Plane/Mesh colliders, triggers, contacts, Spring/Distance/Fixed/Hinge joints, raycast, spherecast, overlap, CharacterController | `physics` | Implemented (sequential-impulse solver with angular inertia, 15-axis box SAT, closest-point capsule-box contacts, triangle mesh contacts for primitives and mesh-mesh intersections, terrain rotated-footprint contact manifolds, breakable/filtered orientation-aligning joints and sleep delay) |
+| 2D physics: Rigidbody2D, Circle/Box colliders, triggers, raycast, overlaps, tilemap ground | `physics` | Implemented |
+| AnimationCurve, AnimationClip, AnimatorController state machines, parameters, triggers, crossfade, events, Timeline/PlayableDirector, two-bone IK | `animation` | Implemented (PlayableDirector play-on-awake supported) |
+| AudioClip, AudioSource, AudioListener, AudioMixer buses/effects, synthesis, spatial attenuation, WAV I/O | `audio` | Implemented (offline mixer) |
+| NavMesh, NavMeshSurface, NavMeshAgent, NavMeshObstacle, OffMeshLink, behavior trees, steering, perception | `ai` | Implemented (transform-aware terrain sampling, layered height-aware scene/auto baking with stacked overhang surfaces and headroom, agent-height filtering, vertical-extent-aware rotated carving, per-agent clearance) |
+| ParticleSystem, bursts, shapes, gradients, size curves, billboard rendering, LineRenderer, TrailRenderer | `particles`, `render` | Implemented (automatic trail emission/ageing integrated in Engine) |
+| Canvas, RectTransform, anchors, layout groups, fitters, Image/RawImage/Text, Button, Toggle, Slider, Scrollbar, ScrollRect, InputField, Dropdown, Mask/RectMask2D, UI events | `ui` | Implemented (overlay, camera-viewport `ScreenSpaceCamera` canvases honoring `plane_distance`, and projected world-space canvases; camera-space and world-space UI are depth-tested against opaque 3D geometry) |
+| Tilemap, Grid, TilemapRenderer, TilemapCollider | `tilemap` | Implemented |
+| Terrain heights, brushes, layers/splat painting, mesh generation, terrain raycast/collision | `terrain` | Implemented (triangulated transform-aware raycasts and height sampling) |
+| DOTS-style ECS: entities/generations, sparse-set components, resources, systems | `ecs` | Implemented |
+| Networking: transport, server/client/host roles, snapshots, spawning, ownership, RPC relay, NetworkTransform | `networking` | Implemented (in-memory transport; `Transport` trait for real sockets) |
+| VideoPlayer frame-sequence playback targeting RawImage | `video` | Provider adapter |
+| Unity Services: analytics, remote config, cloud save, IAP, ads, leaderboards | `services` | Provider adapter (local/mock providers) |
+| Editor: selection, Scene/Game/Inspector models, undo/redo, play/pause/step/stop, prefab/asset commands, terminal REPL | `editor` | Implemented (headless/terminal; no GUI windows) |
+
+## Review Focus
+
+Inputs/conditions most likely to break and their required behavior (each is pinned by a test in its owning task):
+
+1. Degenerate math: zero-length vectors, zero quaternions/scales, near-plane clipping and triangles behind the camera must not produce NaN, infinite loops, or panics.
+2. Hierarchy and prefab integrity: parenting cycles, self-parenting, destroying a parent with children, and instantiating a prefab with internal entity references must keep the scene a valid tree and remap references.
+3. Component round-trips: unknown typetag names or missing optional fields in saved scenes must return errors without panicking; every serializable component must survive JSON round-trip.
+4. Fixed-step accumulation: frame spikes must run a bounded number of fixed steps without spiral-of-death; zero/negative `dt` and `time_scale` must be safe.
+5. Parsing external data: malformed PNG/WAV/asset bundle/project JSON and out-of-range indices in UI/terrain/tilemap APIs must return errors or defaults, never panic.
+
+---
+
+### Task 1: Project scaffold, math, and deterministic RNG
+
+**Files:**
+- Create: `Cargo.toml`, `.gitignore`, `src/lib.rs`, `src/math/mod.rs`, `src/math/vec.rs`, `src/math/quat.rs`, `src/math/mat4.rs`, `src/math/geometry.rs`, `src/math/noise.rs`, `src/math/rng.rs`
+
+**Interfaces:**
+- Produces: `Vec2/3/4`, `Quat`, `Mat4`, `Bounds`, `Ray`, `Plane`, `Rect`, `Color`, `Mathf` helpers, `perlin2/3`, `fbm2`, `Rng`.
+- `Quat::from_euler(Vec3)` uses ZXY order and degrees. `Mat4` is column-major; `Mat4::perspective_lh(fov_y_deg, aspect, near, far)` maps view +Z to NDC z `[0, 1]`. `Mat4::inverse()` returns `Option<Mat4>`.
+
+- [x] **Step 1:** Write math unit tests: yaw +90 sends `forward` to `+X`; pitch +90 sends `forward` to `-Y`; quaternion round-trip Euler; matrix inverse times matrix equals identity; perspective maps near/far to 0/1; ray/sphere and ray/plane intersections; `Rng` determinism and range bounds; zero-length normalize is finite.
+- [x] **Step 2:** Implement `vec.rs`, `quat.rs`, `mat4.rs`, `geometry.rs`.
+- [x] **Step 3:** Implement deterministic Perlin/value noise and splitmix64/xorshift `Rng`.
+- [x] **Step 4:** Verify with `cargo test --lib math`.
+
+### Task 2: Core object model, scene graph, serialization, prefabs, input, time, coroutines
+
+**Files:**
+- Create: `src/core/mod.rs`, `component.rs`, `transform.rs`, `gameobject.rs`, `scene.rs`, `prefab.rs`, `time.rs`, `input.rs`, `coroutine.rs`, `events.rs`, `prefs.rs`, `log.rs`
+
+**Interfaces:**
+- `Component` (`typetag::serde(tag = "type")`, `as_any`, `as_any_mut`, `clone_box`, default `remap_entities`) with `impl_component!($ty, "Name")`.
+- `Transform { local_position, local_rotation, local_scale, parent, children }`; world queries live on `Scene`.
+- `Scene { name, objects: BTreeMap<Entity, GameObject>, roots: Vec<Entity>, next_id }` with `create_game_object`, `destroy`, `duplicate`, `set_parent`, `position/set_position/rotation/set_rotation/euler_angles/set_euler_angles/scale/set_scale/local_position/local_rotation/local_scale/set_local_position/set_local_rotation/set_local_scale/parent/children/child/world_matrix/is_active/find_game_object/find_game_objects_with_tag/find_with_component/to_json/from_json/save/load`.
+- `Prefab { name, objects }` with `from_scene`, `instantiate`, `to_json/from_json`; internal entity references remapped.
+- `Time`, `Input` (keys, mouse, wheel, touch, axes, action bindings), `CoroutineAction`/coroutine scheduler, `UnityEvent`, `EventBus`, `PlayerPrefs`, `LogBuffer`.
+
+- [x] **Step 1:** Write tests for hierarchy transforms (parent move + child local offset, non-uniform scale, keep-world-position reparenting, cycle rejection), duplicate/destroy subtrees, active-in-hierarchy, tags/layers, scene JSON round-trip, prefab instantiate with remapped UI/entity references.
+- [x] **Step 2:** Implement component/object/transform/scene/prefab.
+- [x] **Step 3:** Implement time, input with action bindings and touch, coroutines (seconds/frames/once, stop), events, prefs, logs.
+- [x] **Step 4:** Verify with `cargo test --lib core`.
+
+### Task 3: CPU renderer, meshes, materials, textures, camera, lights, sprites, lines, PNG
+
+**Files:**
+- Create: `src/render/mod.rs`, `mesh.rs`, `texture.rs`, `material.rs`, `camera.rs`, `light.rs`, `components.rs`, `image.rs`, `png.rs`, `trail.rs`, `raster/` (submodules)
+
+**Interfaces:**
+- `Mesh` + primitives (`cube`, `quad`, `plane`, `uv_sphere`, `cylinder`, `capsule`, `cone`, `torus`, `combine`, `recalc_normals`, `bounds`).
+- `Texture2D` (procedural constructors, bilinear sampling, PNG save/load), `Material` (`ShaderKind`, texture, albedo, metallic/smoothness, emission, tiling, cull mode, transparency), `MeshFilter`, `MeshRenderer`, `Camera`, `Light`, `RenderSettings`, `RenderStats`, `ImageBuffer` (`save_png/ppm`, `pixel/sample`), `render_scene(scene, camera, w, h, settings)`.
+- Render pipeline: sky gradient, near-plane clipping, perspective-correct rasterization, z-buffer, backface culling, vertex/texture color, Unlit/Lambert/Phong/PBR/Toon/Wireframe shading, multi-material submeshes, texture wrap/filter settings, directional/point/spot lights, directional shadow map with PCF and shadow distance, linear-space lighting, exposure/tonemapping/gamma, fog, vignette, sprites with sorting order, line/trail ribbons, transparent sorting/blending, optional UI overlay hook.
+
+- [x] **Step 1:** Tests: PNG header/round-trip, texture sampling, primitive bounds/triangle counts, frustum/near clip handling, cube silhouette/gradient renders with no NaN, shadow darkens occluded pixels, Blinn-Phong/Unlit pixel checks, sprite alpha/LineRenderer drawing.
+- [x] **Step 2:** Implement meshes, textures, PNG encoder/decoder (stored-deflate encoder, full decoder for our PNGs and common non-interlaced PNGs), materials, camera/light.
+- [x] **Step 3:** Implement rasterizer with opaque + transparent passes, lighting models, shadow pass, post-processing.
+- [x] **Step 4:** Verify with `cargo test --lib render`; visually inspect a rendered PNG.
+
+### Task 4: 3D/2D physics, joints, character controller
+
+**Files:**
+- Create: `src/physics/mod.rs`, `components.rs`, `collision.rs`, `world.rs`, `raycast.rs`, `joints.rs`, `character.rs`, `physics2d/` (submodules)
+
+**Interfaces:**
+- `Rigidbody`, `Collider { shape, center, is_trigger, enabled, bounciness, friction }`, `ColliderShape::{Sphere, Box, Capsule, Plane, Mesh}`, `RigidbodyConstraints`, `PhysicsSettings { gravity, solver_iterations, position_correction, restitution_threshold, sleep_threshold, sleep_delay }` (fixed-step timing uses `Time { fixed_delta_time, max_fixed_steps }`).
+- `Collision`, `Contact`, `PhysicsEvents { collision_enters, collision_exits, trigger_enters, trigger_stays, trigger_exits }`, `PhysicsRuntime`, `step_physics(scene, settings, runtime, dt)`.
+- `raycast`, `raycast_all`, `sphere_cast`, `overlap_sphere`, `Joint` (`Spring`, `Distance`, `Fixed`, `Hinge` with connected entity/anchor/parameters), `CharacterController`, `character_move`. Capsule-box contacts use segment-to-oriented-box closest points; mesh-mesh contacts use triangle-triangle intersections; terrain contacts sample a rotated footprint manifold (box corners, capsule cap ends, mesh vertices, sphere bottom).
+- 2D: `Rigidbody2D`, `Collider2D`, `Collider2DShape::{Circle, Box}`, `Physics2DSettings`, `Physics2DEvents`, `Physics2DRuntime`, `step_physics2d`, `raycast_2d`, `overlap_circle_2d`.
+
+- [x] **Step 1:** Tests: falling sphere rests on plane; two spheres resolve with momentum; elastic bounce restores speed; box stack remains above ground; trigger enter/stay/exit; raycast hits each shape and respects layer mask/triggers; sphere cast; spring/distance joints constrain distance; character slides on slope and reports grounded; 2D circle falls on box, circle-circle and box-box collisions, 2D tilemap ground; zero/negative dt safe.
+- [x] **Step 2:** Implement collider/rigidbody components and collision detection.
+- [x] **Step 3:** Implement impulse solver, integration, constraints, runtime event tracking, joints, character controller, raycasts/overlaps.
+- [x] **Step 4:** Implement 2D physics with tilemap obstacle integration.
+- [x] **Step 5:** Verify with `cargo test --lib physics`.
+
+### Task 5: Animation, animator state machines, timeline, IK
+
+**Files:**
+- Create: `src/animation/mod.rs`, `curve.rs`, `clip.rs`, `animator/` (`mod.rs`, `parameters.rs`, `controller.rs`, `pose.rs`, `component.rs`, `step.rs`), `timeline/` (`mod.rs`, `track.rs`, `asset.rs`, `director.rs`, `ik.rs`)
+
+**Interfaces:**
+- `Keyframe`, `AnimationCurve` (linear/smooth/constant tangents, evaluate, add_key, length), `Vec3Key`, `QuatKey`, `TrackKind`, `AnimationTrack`, `AnimationClip` (targets by path relative to root; evaluate; events; loop), `AnimationEvent`.
+- `AnimatorParameterValue`, `AnimatorParameter`, `AnimatorCondition`, `ConditionMode`, `AnimatorTransition`, `AnimatorState`, `AnimatorController`, `Animator` component (`set_float/bool/int/trigger`, current state, crossfade runtime) and `step_animator(animator, scene, root_entity, dt) -> Vec<AnimationEvent>`.
+- `TimelineAsset`, `TimelineTrack`, `TimelineKind`, `PlayableDirector`, `step_director`.
+- `solve_two_bone_ik(root_pos, mid_pos, end_pos, target, pole, weight) -> (Vec3, Vec3)`.
+
+- [x] **Step 1:** Tests: curve evaluation/clamping; clip animation of child path and root; looping and finishing; animator transitions on bool/float/trigger with exit time and crossfade; timelines activate objects/play clips; two-bone IK reaches reachable target and clamps unreachable.
+- [x] **Step 2:** Implement curves, keys, clips.
+- [x] **Step 3:** Implement animator controller/state machine and stepping.
+- [x] **Step 4:** Implement timeline, IK.
+- [x] **Step 5:** Verify with `cargo test --lib animation`.
+
+### Task 6: Audio clip synthesis, mixer, runtime, WAV
+
+**Files:**
+- Create: `src/audio/mod.rs`, `clip.rs`, `mixer.rs`, `runtime/` (submodules)
+
+**Interfaces:**
+- `AudioClip` (PCM f32 interleaved, duration, sample, synth generators: sine/square/saw/triangle/noise/ADSR, mix, WAV encode/decode), `AudioSource` component, `AudioListener` component, `AudioMixer`/`MixerBus`/`BusEffect` (low-pass, high-pass, distortion, mute/volume dB), `AudioEngine` (`mix(scene, dt)`, `take_buffer`, `render_to_wav`, one-shots, spatial attenuation from listener, loop, pitch resampling).
+
+- [x] **Step 1:** Tests: WAV round-trip and malformed header rejection; sine peak/frequency sanity; source plays, loops, stops; mixer dB/mute; spatial falloff; offline render to WAV; pitch changes duration.
+- [x] **Step 2:** Implement clip synth and WAV.
+- [x] **Step 3:** Implement mixer + runtime + engine-facing mix.
+- [x] **Step 4:** Verify with `cargo test --lib audio`.
+
+### Task 7: AI — navmesh, agents, obstacles, off-mesh links, behavior trees, steering, perception
+
+**Files:**
+- Create: `src/ai/mod.rs`, `navmesh.rs`, `agent/` (`mod.rs`, `components.rs`, `step.rs`), `behavior.rs`
+
+**Interfaces:**
+- `NavMesh` grid-of-cells (origin, cell_size, width, depth, walkable, heights, agent_radius, climb) with stacked `NavLayer { height, headroom }` surfaces accessible via `cell_layers`/`set_cell_layers`, built via `from_fn`/`from_terrain`; layered A* `find_path`/`find_path_for_agent`/`find_path_with_links_and_height` (8-connected, no corner cutting, string-pulled, headroom-filtered by agent height), `nearest_walkable`, `is_walkable`, `world_to_cell`, `cell_to_world`.
+- `NavMeshSurface` (manual navmesh plus optional layered scene auto-bake), `NavMesh::from_terrain_transformed`, `NavMesh::bake_from_scene` (samples terrain, colliders and render meshes along each vertical cell line to bake stacked layers with headroom beneath overhangs), `NavMeshBakeSettings`, `NavMeshAgent` (`set_destination`, `remaining_distance`, `is_path_complete`, velocity, rotation, per-agent clearance and `height` headroom filtering), `NavMeshObstacle` (box/capsule vertical extents carve only intersected layers), `OffMeshLink`; `step_ai(scene, dt)`.
+- `BehaviorStatus`, `Blackboard`, `AiValue`, `BehaviorNode` (Sequence, Selector, Inverter, Repeat, Succeeder, Failer, Condition, Action via `AiAction` trait, Wait), `BehaviorTree`; `Steering` helpers (seek, flee, arrive, wander, separate); `can_see(scene, eye, target, range_deg, fov_deg)`.
+
+- [x] **Step 1:** Tests: paths avoid blocked cells and reach goal; nearest_walkable on obstacle; agent reaches destination and stops; obstacle avoidance; behavior tree selector/sequence/running/wait; steering; perception with raycast occlusion.
+- [x] **Step 2:** Implement navmesh + A* + agents.
+- [x] **Step 3:** Implement behavior trees, steering, perception.
+- [x] **Step 4:** Verify with `cargo test --lib ai`.
+
+### Task 8: Particles, line and trail components
+
+**Files:**
+- Create: `src/particles/mod.rs`; add `LineRenderer`, `TrailRenderer` and `src/render/trail.rs` (`step_trails`, `MAX_TRAIL_POINTS`)
+
+**Interfaces:**
+- `ParticleSystem` component with config (`max_particles`, `looping`, `duration`, `play_on_awake`, `emission_rate`, `bursts`, `start_lifetime`, `start_speed`, `start_size`, `start_color`, `gravity_modifier`, `shape`, `color_over_lifetime`, `size_over_lifetime`, `simulation_space`, `playing`), runtime `particles`; `step_particles(scene, dt, rng) -> Vec<ParticleEvent>` (optional).
+- `LineRenderer { points, width, start_color, end_color, loop, enabled }`, `TrailRenderer { time, min_vertex_distance, width, color, emitting, enabled, runtime points }`, automatically sampled and aged by `step_trails` in Engine and rendered by the rasterizer.
+
+- [x] **Step 1:** Tests: emission count, bursts, deterministic seeded directions, lifetime expiry, gravity, size/color over lifetime, looping restart; line ribbon visible.
+- [x] **Step 2:** Implement particle simulation and components.
+- [x] **Step 3:** Integrate billboard/ribbon drawing in renderer and engine stepping.
+- [x] **Step 4:** Verify with `cargo test --lib particles`.
+
+### Task 9: UI (uGUI-style) — layout, events, widgets, rendering
+
+**Files:**
+- Create: `src/ui/mod.rs`, `components/` (submodules), `layout/` (submodules), `events.rs` + `events/` (submodules), `render.rs`, `font.rs`
+
+**Interfaces:**
+- `Canvas`, `RectTransform` (anchor_min/max, anchored_position, size_delta, pivot; presets; rect computation), `GraphicRaycaster`, `Image`, `RawImage`, `Text`, `Button`, `Toggle`, `ToggleGroup`, `Slider`, `Scrollbar`, `ScrollRect`, `InputField`, `Dropdown`, `Mask`, `RectMask2D`, `LayoutElement`, `HorizontalLayoutGroup`, `VerticalLayoutGroup`, `GridLayoutGroup`, `ContentSizeFitter`, `AspectRatioFitter`.
+- `CanvasRenderMode::{ScreenSpaceOverlay, ScreenSpaceCamera, WorldSpace}`, `Canvas::plane_distance`, `UiRect`, `UiLayout::compute(scene, screen_size)`, `UiLayout::compute_with_camera(scene, screen_size, camera)`, `UiCamera` (including `plane_ndc_z` and `viewport_ui_rect`), `UiEvent { kind, target, value }`, `UiEventKind`, `UiState { events, hovered, pressed, focused, pointer }`, `step_ui(scene, input, layout, state, dt)`; `render_ui(scene, layout, target, &mut stats)`, `render_ui_with_depth(...)`, `render_ui_camera_layers(...)`, `render_ui_overlay(...)`, and `render_ui_with_camera(...)` (world and camera-space canvases project through the camera and depth-test against opaque scene depth; Engine uses camera-aware layout for update and renders overlay canvases once after all cameras).
+
+- [x] **Step 1:** Tests: anchor stretch/pivot math; horizontal/vertical/grid layout + content size fitter; click selects topmost interactable and fires Button; toggle/slider/input field/dropdown update state; text render non-empty pixels; RectMask2D clips; image with texture.
+- [x] **Step 2:** Implement components and layout.
+- [x] **Step 3:** Bitmap font and UI renderer (images, 9-slice optional, text wrap/alignment, widget visuals, clipping).
+- [x] **Step 4:** Implement pointer/drag/keyboard events and widget logic.
+- [x] **Step 5:** Verify with `cargo test --lib ui`.
+
+### Task 10: Tilemap and terrain
+
+**Files:**
+- Create: `src/tilemap/mod.rs`, `src/terrain/mod.rs`, `src/terrain/data/` (`mod.rs`, `layer.rs`, `core.rs`, `sampling.rs`, `edit.rs`, `splat.rs`)
+
+**Interfaces:**
+- Tilemap: `Grid`, `Tile { color, solid, sprite }`, `Tilemap` (`set_tile/get_tile/clear/fill_rect/world_to_cell/cell_to_world`), `TilemapRenderer`, `TilemapCollider`.
+- Terrain: `TerrainLayer`, `TerrainData` (heights, layers, splatmaps; `height_at`, `normal_at`, `set_height`, `raise`, `smooth`, `flatten`, `paint_layer`, bounds, JSON), `Terrain` (build mesh: positions/normals/uv/colors from layers or dominant splat), `TerrainCollider`; `terrain_raycast` and `terrain_raycast_data` use the transformed triangulated heightfield, and exact `terrain_height_at` sampling covers translation, rotation and scale; physics functions recognize terrain for raycast and ground contacts.
+
+- [x] **Step 1:** Tests: tilemap round-trip, render pixels, 2D body lands on solid tile; terrain bilinear height, raise/smooth/flatten, paint layer, mesh bounds, raycast/ground collision.
+- [x] **Step 2:** Implement tilemap + renderer + 2D physics integration.
+- [x] **Step 3:** Implement terrain data/brushes/mesh; integrate renderer and physics.
+- [x] **Step 4:** Verify with `cargo test --lib tilemap` and `cargo test --lib terrain`.
+
+### Task 11: Assets, prefabs in asset database, bundles
+
+**Files:**
+- Create: `src/assets/mod.rs`, `src/assets/id.rs`, `src/assets/asset.rs`, `src/assets/record.rs`, `src/assets/database.rs`, `src/assets/storage.rs`, `src/assets/settings.rs`, `src/assets/files.rs`, `src/assets/bundle.rs`
+
+**Interfaces:**
+- `Asset { Mesh, Texture, Material, AudioClip, AnimationClip, AnimatorController, Prefab, Scene, NavMesh, Timeline, Bytes, Text }`, `AssetId(String GUID)`, `AssetDatabase` (`create_asset`, `create_asset_at_path`, `get`, `get_mut`, `get_typed`, `remove`, `find_by_type`, `find_by_name`, `set_labels/find_by_label`, `save`, `load`, `scan_dir`), `AssetBundle` (`build(entries, path)`, `load(path)`, `extract_into(db)`), `ProjectSettings` (`save/load`), scene/prefab save helpers (`save_scene`, `load_scene`, `save_prefab`, `load_prefab`).
+
+- [x] **Step 1:** Tests: CRUD, typed getters, persistence round-trip, labels, scan directory, bundle build/load with checksum, corrupted bundle/asset JSON errors, scene/prefab files.
+- [x] **Step 2:** Implement asset enum/database and file IO.
+- [x] **Step 3:** Implement bundle container and project settings.
+- [x] **Step 4:** Verify with `cargo test --lib assets`.
+
+### Task 12: DOTS-style ECS
+
+**Files:**
+- Create: `src/ecs/mod.rs`
+
+**Interfaces:**
+- `EcsEntity { index, generation }`, `EcsWorld` (`spawn`, `spawn_batch`, `despawn`, `exists`, `alive_count`, `insert`, `remove`, `get`, `get_mut`, `has`, `for_each_mut`, `for_each`, `for_each2_mut`, `for_each2`, `for_each3_mut`, `insert_resource`, `resource`, `resource_mut`, `add_system`, `run_systems`), `SystemStage` alias; stale entity handles never access reused slots.
+
+- [x] **Step 1:** Tests: spawn/despawn generations, stale handles, components/resources, query callbacks visit exactly matching entities, systems run in order and share resources, remove last component.
+- [x] **Step 2:** Implement storage/query engine and scheduler.
+- [x] **Step 3:** Verify with `cargo test --lib ecs`.
+
+### Task 13: Networking, video, services
+
+**Files:**
+- Create: `src/networking/mod.rs`, `transport.rs`, `runtime/`; `src/video/mod.rs` (`clip.rs`, `player.rs`, `step.rs`); `src/services/mod.rs` (split into per-service submodules)
+
+**Interfaces:**
+- Networking: `ClientId`, `NetworkRole::{Offline, Server, Client, Host}`, `NetworkTransport` trait, `MemoryHub`/`MemoryTransport`, `Transport` re-export, `NetworkMessage`/`NetworkPacket`, `NetworkIdentity`, `NetworkTransform`, `NetworkManager`, `NetworkRuntime` (`start_server`, `start_client`, `poll`, `send_rpc`, inbox), `RpcTarget`, `RpcCall`, `step_network(engine, dt)` server snapshots + client apply/spawn, ownership checks, RPC relay.
+- Video: `VideoClip { fps, frames: Vec<Texture2D>, loop }`, `VideoPlayer` component (`play`, `pause`, `stop`, `current_frame`, target RawImage), `step_video(scene, dt)`.
+- Services: `Analytics` (log/flush JSON), `RemoteConfig` (defaults, apply JSON), `CloudSave` (file-backed key/value with namespaces), `IapProvider` trait + `LocalIapProvider` (products, purchase, restore, receipts), `Leaderboard` local, `AdProvider` + `LocalAdProvider`, `ServiceHub`.
+
+- [x] **Step 1:** Tests: two engines connect over memory transport; snapshot syncs transform; dynamic spawn from prefab; ownership client update accepted/rejected; RPC relay to all/server; video playback with loop and target texture; services persistence and mock purchases.
+- [x] **Step 2:** Implement transport/messages/components.
+- [x] **Step 3:** Implement runtime protocol and engine step.
+- [x] **Step 4:** Implement video and services.
+- [x] **Step 5:** Verify with `cargo test --lib networking`, `video`, `services`.
+
+### Task 14: Engine loop and script host
+
+**Files:**
+- Create: `src/engine.rs`, `src/prelude.rs`, update `src/lib.rs`
+
+**Interfaces:**
+- `Behaviour` trait callbacks: `awake`, `on_enable`, `start`, `update`, `fixed_update`, `late_update`, `on_disable`, `on_destroy`, `on_collision_enter/exit`, `on_trigger_enter/exit`, `on_collision_enter_2d/on_trigger_enter_2d`, `on_animation_event`, `on_ui_event`, `on_rpc`, `on_application_quit`.
+- `Engine { scene, time, input, assets, prefs, events, rng, audio, render_settings, physics_settings, physics2d_settings, ui, network, logs }` with private `scripts`, `coroutines`, runtimes; constructors `new`, `with_scene`; `add_behaviour`, `remove_behaviour`, `start_coroutine`, `stop_coroutine`, `destroy`, `instantiate`, `create_primitive`, `create_camera`, `create_light`, `active_camera`, `render_cameras`, `render` (all active enabled cameras in ascending `Camera::depth` order, composited by viewport with depth-tested UI and a final overlay pass), `update(dt)`, `run_for(seconds, step)`, `quit`.
+- Fixed-step accumulator capped at `max_fixed_steps`; deterministic order: UI events → lifecycle → Update → fixed loop (FixedUpdate + physics + callbacks) → animation/timeline/AI/particles/trails/video/network/coroutines/offline audio mix → LateUpdate → deferred destroy → input frame end.
+- Prelude re-exports all public modules without name collisions.
+
+- [x] **Step 1:** Tests: lifecycle order on first tick and enable/disable; inactive object scripts wait; fixed update count for given time and frame-spike cap; script-driven movement and destroy; coroutine wait; UI click callback; collision callback via falling body; quit calls `on_application_quit`; engine render produces image.
+- [x] **Step 2:** Implement script host, lifecycle, fixed loop, system orchestration.
+- [x] **Step 3:** Implement prelude and convenience constructors.
+- [x] **Step 4:** Verify with `cargo test --lib engine`.
+
+### Task 15: Editor core, CLI, showcase, docs
+
+**Files:**
+- Create: `src/editor/` (submodules), `src/bin/runity/main.rs` (+ submodules), `README.md`, `examples/hello_runity.rs`; update `Cargo.toml` bin section; generate `showcase/` artifacts.
+
+**Interfaces:**
+- `Editor { engine, mode, selected, undo/redo stacks }` with `new`, `select`, `edit_scene(label, f)` (undoable snapshot diff), `undo`, `redo`, `play`, `pause`, `resume`, `step`, `stop`, `move_selected`, `rotate_selected`, `scale_selected`, `rename_selected`, `duplicate_selected`, `delete_selected`, `create_object`, `hierarchy`, `inspector`, `save_scene`, `open_scene`; `EditorMode::{Edit, Playing, Paused}`, `HierarchyNode`, `InspectorModel`.
+- CLI: `runity new <dir> [--template 3d|2d|empty]`, `runity run <project> [--frames N] [--render <png>]`, `runity demo [--out <dir>] [--width W] [--height H]`, `runity features`, `runity edit <scene> [--script <file>]`, `runity version`.
+- Showcase: 3D physics/render frames with shadows/UI HUD, 2D tilemap/platform frame, particle/audio sample metrics, `index.html` gallery, scene/prefab/bundle artifacts, metrics JSON.
+
+- [x] **Step 1:** Tests: editor play/stop restores scene, undo/redo transforms/rename/delete, selection inspector, REPL command parser (via editor methods), CLI smoke tests in `tests/cli.rs` using `CARGO_BIN_EXE_runity`.
+- [x] **Step 2:** Implement editor state and REPL command processing (`Editor::run_command`).
+- [x] **Step 3:** Implement CLI commands and demo showcase generator.
+- [x] **Step 4:** Write README with feature map, fidelity contract, quick start, API example, and known limits.
+- [x] **Step 5:** Run `cargo fmt --check` (if rustfmt available), `cargo test`, `cargo run --release -- demo --out showcase`, and inspect generated images/gallery.
+
+### Task 16: Final verification and audit
+
+- [x] **Step 1:** Run full `cargo test` and fix all failures.
+- [x] **Step 2:** Run `runity demo` and inspect rendered showcase images visually.
+- [x] **Step 3:** Spawn one independent audit, fix every worthwhile finding, and rerun affected checks.
+- [x] **Step 4:** Mark checked steps and report what was verified and what could not be verified.

@@ -1,0 +1,133 @@
+# Runity
+
+**Runity** is a clean-room Rust game engine that ports the feature areas and programming model of Unity into one tested, serializable, dependency-light crate. It includes a `runity` command-line tool, a headless CPU renderer, deterministic physics and audio, and a runnable showcase.
+
+> Runity is not affiliated with or endorsed by Unity Technologies. It does not run C# scripts, `.unity` scenes, Unity assets, or GPU/console backends.
+
+## Quick start
+
+```bash
+cargo test                              # run the full test suite
+cargo run -- demo --out showcase        # generate the showcase gallery and artifacts
+cargo run -- new my_game --template 3d  # scaffold a project
+cargo run -- run my_game --frames 120 --render frame.png
+cargo run -- edit my_game/Scenes/Main.runity.json
+cargo run -- features                   # list feature areas
+cargo run --example hello_runity        # minimal API example
+```
+
+Open `showcase/index.html` to view the rendered frames, metrics, and artifact list.
+
+## API example
+
+```rust,no_run
+use runity::prelude::*;
+
+fn main() -> Result<(), String> {
+    let mut engine = Engine::new();
+
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(4.0, 3.0, -6.5));
+    engine.scene.look_at(camera, Vec3::new(0.0, 0.8, 0.0), Vec3::UP);
+    engine.create_light();
+
+    let ground = engine.create_primitive(Primitive::Plane, "Ground");
+    engine.scene.set_scale(ground, Vec3::new(1.6, 1.0, 1.6));
+    engine.scene.get_mut(ground).unwrap().add(Collider::plane());
+
+    let cube = engine.create_primitive(Primitive::Cube, "Cube");
+    engine.scene.set_position(cube, Vec3::new(0.0, 3.0, 0.0));
+    {
+        let obj = engine.scene.get_mut(cube).unwrap();
+        obj.add(Rigidbody::dynamic(1.0));
+        obj.add(Collider::box_collider(Vec3::ONE));
+    }
+
+    engine.run_for(1.2, 1.0 / 60.0);
+    let image = engine.render(640, 400)?;
+    image.save_png("frame.png")?;
+    Ok(())
+}
+```
+
+Scripts are Rust types implementing `Behaviour` and attached with `engine.add_behaviour(entity, MyScript)`; the callbacks mirror `MonoBehaviour` (`awake`, `on_enable`, `start`, `update`, `fixed_update`, `late_update`, `on_disable`, `on_destroy`, collision/trigger, animation, UI, RPC, quit).
+
+## Feature map
+
+| Unity area | Runity module | What is implemented |
+|---|---|---|
+| Math | `math` | `Vec2/3/4`, `Quat`, `Mat4`, `Bounds`, `Ray`, `Plane`, `Rect`, `Color`, `Mathf`, Perlin/fBm noise, seeded `Rng`. Left-handed, Y up, Z forward, ZXY Euler degrees, column-major matrices. |
+| Core objects | `core` | `GameObject`, `Component` (typetag JSON), `Transform` hierarchy, `Scene` queries/serialization/validation, `Prefab` instantiation with entity remapping, `Time`, `Input` (keys, mouse, wheel, touch, axes, actions), coroutines, `UnityEvent`, `EventBus`, `PlayerPrefs`, `LogBuffer`. |
+| Rendering | `render` | CPU rasterizer: meshes and primitives, submeshes with multi-material renderers, textures with wrap/filter settings, PNG encode/decode, materials (Unlit, Lambert, Phong, PBR, Toon, Wireframe), directional/point/spot lights, directional shadow map with PCF and distance culling, sky gradient, fog, transparent pass with sprite sorting order, exposure/tonemapping/gamma, vignette, sun glow, sprites, `LineRenderer`, automatically sampled `TrailRenderer`, and `RenderFrame` opaque-depth output for occlusion-tested compositing. |
+| Physics 3D | `physics` | `Rigidbody` with inertia-based torque and angular impulses, sphere/box/capsule/plane/mesh colliders, 15-axis SAT for boxes, closest-point capsule-box contacts, triangle contacts for primitive-versus-mesh and mesh-versus-mesh pairs, triggers, sequential-impulse solver with friction and restitution, breakable and collision-filtered Spring/Distance/Fixed/Hinge joints (Fixed aligns relative orientation; Hinge removes off-axis orientation error and spin), sleep delay, raycast/raycast-all, sphere cast, overlap, `CharacterController` with step offset, rotated-footprint terrain contact manifolds and rotation-aware terrain raycasts. |
+| Physics 2D | `physics` | `Rigidbody2D`, circle/box colliders, triggers, raycasts, circle overlap, solid-tile collision with tilemaps. |
+| Animation | `animation` | Keyframe curves, clips with hierarchy-path tracks and events, Animator state machines with parameters, conditions, exit time, triggers and crossfade, Timeline/PlayableDirector with play-on-awake, two-bone IK. |
+| Audio | `audio` | PCM clips, sine/square/saw/triangle/noise synthesis, ADSR, mixing, WAV encode/decode, mixer buses with dB/mute and low-pass/high-pass/distortion effects, spatial falloff and panning, pitch resampling, loops, one-shots, offline mixer and WAV export. |
+| AI | `ai` | Grid NavMesh with A* (8-connected, no corner cutting, string-pulled paths), transform-aware terrain sampling, height-aware layered scene baking with stacked walkable surfaces and headroom under overhangs, optional surface auto-bake, agents using height and per-agent clearance, vertical-extent-aware rotated/scaled carving obstacles, off-mesh links, behavior trees, steering helpers, field-of-view perception with raycast occlusion. |
+| Particles | `particles` | Deterministic `ParticleSystem` with rates, bursts, shapes, gravity, colour gradients, size curves, world/local space, looping, plus renderer billboard collection. |
+| UI | `ui` | `ScreenSpaceOverlay`, `ScreenSpaceCamera` (fills the camera viewport and honours `plane_distance`) and camera-projected `WorldSpace` canvases with depth-tested rendering against opaque 3D geometry, Canvas scale factor, RectTransform anchors/pivots, horizontal/vertical/grid layout groups (including `LayoutElement::ignore_layout`), content-size and aspect fitters, Image, RawImage, bitmap-font Text, Button, Toggle, ToggleGroup, Slider, Scrollbar, ScrollRect, InputField, Dropdown, Mask, RectMask2D, pointer/keyboard events, UI rendering and clipping. |
+| Tilemap | `tilemap` | Grid, tiles (colour, solid, embedded sprite), `TilemapRenderer`, `TilemapCollider`, solid-tile 2D physics and raycast helpers. |
+| Terrain | `terrain` | Heightfield data, layers and splat weights, bilinear sampling, normals, raise/smooth/flatten/paint brushes, terrain mesh generation, JSON round-trip, transform-aware triangulated raycasts, exact world-vertical height sampling for translated/rotated/scaled terrains, and rotated-footprint ground contact manifolds. |
+| ECS | `ecs` | DOTS-style `EcsWorld`: generational entities, sparse-set components, resources, 1/2/3-component queries, staged systems. |
+| Assets | `assets` | `AssetDatabase` (all asset kinds, labels, typed access, save/load, directory scan), checksummed `AssetBundle` build/load/extract, `ProjectSettings`, scene/prefab file helpers. |
+| Networking | `networking` | `NetworkTransport` trait, in-memory hub/transport, server/client/host roles, snapshots, prefab spawning/despawning, ownership checks, RPC relay, `NetworkIdentity`, `NetworkTransform`, `NetworkManager`. |
+| Video | `video` | Frame-sequence `VideoClip` and `VideoPlayer` targeting `RawImage` (no MP4/WebM codec). |
+| Services | `services` | Local providers for analytics, remote config, cloud save, IAP, leaderboards, and ads, grouped in `ServiceHub`. |
+| Engine | `engine` | `Behaviour` host, lifecycle, fixed-step accumulator with spike cap, camera-aware UI event dispatch, physics callbacks, animation/timeline/AI/particle/trail/video/network/coroutine/audio stepping, deferred destruction, input frame end, and a rendering pipeline that composites all active cameras in ascending `Camera::depth` order by viewport with tilemap, depth-tested UI and final overlay passes. |
+| Editor | `editor` | Selection, hierarchy and inspector models, undo/redo snapshots, play/pause/step/stop with scene restore, transform/rename/duplicate/delete/create commands, scene open/save, terminal REPL. |
+
+## Fidelity contract
+
+| Tier | Meaning | Areas |
+|---|---|---|
+| **Implemented** | Real deterministic implementation with behavior tests | Scene graph, components, serialization, prefabs, math, CPU renderer, PNG/WAV, 3D/2D physics, character controller, animation/animator/timeline/IK, offline audio, navmesh/agents/behavior trees, particles, UI, tilemap, terrain, ECS, assets/bundles, in-memory networking, frame-sequence video, local services, editor core, CLI, showcase. |
+| **Provider adapter** | Stable local API where a real backend needs an OS or vendor service | Audio output (offline mixer + WAV instead of a device), networking transport (`Transport` trait + in-memory hub), video (image sequences), analytics/remote config/cloud save/IAP/ads/leaderboards (local providers and traits). |
+| **Not ported** | Proprietary, licensed, or GPU-driver work outside a headless Rust engine | Unity Editor GUI, Unity Hub/licensing, C#/IL2CPP/Asset Store compatibility, DirectX/Metal/Vulkan/console backends, PhysX/console SDKs, Unity Cloud services, real-time GPU shader compiler, real-time MP4 decoding, AR/VR SDKs. |
+
+## CLI
+
+| Command | Purpose |
+|---|---|
+| `runity new <dir> [--template 3d\|2d\|empty]` | Scaffold `project.json`, a starter scene, and `Assets/`. |
+| `runity run <project> [--frames N] [--render <png>] [--width W] [--height H] [--dt S]` | Load the project scene, simulate it, optionally render a PNG. |
+| `runity demo [--out <dir>] [--width W] [--height H]` | Generate the showcase images, scene, prefab, WAV, bundle, metrics, and gallery page. |
+| `runity features` | Print the feature-area table and fidelity note. |
+| `runity edit <scene> [--script <file>]` | Open the terminal editor (interactive or scripted). |
+| `runity version`, `runity help` | Version and usage. |
+
+### Editor REPL
+
+`help`, `ls`/`hierarchy`, `select <id|name|none>`, `inspect`, `create <name>`, `move x y z`, `rotate x y z`, `scale x y z`, `rename <name>`, `duplicate`, `delete`, `undo`, `redo`, `play`, `pause`, `resume`, `step [dt]`, `stop`, `save <path>`, `open`/`load <path>`, `stats`, `mode`, `quit`.
+
+## Showcase
+
+`runity demo --out showcase` writes:
+
+- `3d_scene.png` - PBR primitives, shadowed directional light, settled rigid bodies, and a UI HUD.
+- `2d_tilemap.png` - tilemap layers, solid tile colliders, a `Rigidbody2D` sprite, and a UI HUD.
+- `particles.png` - seeded firework particles with gravity, colour-over-lifetime, and billboard compositing.
+- `scenes/showcase_3d.runity.json`, `prefabs/hero_cube.runity.json` - serialized scene and prefab.
+- `samples/chime.wav` - synthesized ADSR chord written by the audio module.
+- `showcase.runitybundle`, `assets/database.json`, `extracted/database.json` - checksummed asset bundle, source catalog, and the catalog rebuilt by extracting and validating the bundle.
+- `metrics.json`, `index.html` - machine-readable metrics and the gallery page.
+
+## Architecture
+
+- Single library crate `runity` (`#![forbid(unsafe_code)]`) plus the `runity` binary.
+- Dependencies: `serde`, `serde_json`, `typetag` only.
+- Components are serializable trait objects stored per object; runtime-only fields use `#[serde(skip)]`.
+- `Engine` orchestrates a deterministic frame: UI events -> lifecycle -> `Update` -> fixed loop (`FixedUpdate`, 3D/2D physics and callbacks) -> animation/timeline -> AI -> particles -> trails -> video -> networking -> coroutines -> offline audio mix -> `LateUpdate` -> deferred destroy -> input frame end.
+- Rendering and audio are deterministic CPU implementations, so tests and the showcase run headless.
+
+## Known limits
+
+- 3D rigid bodies use contact-point angular impulses with inertia tensors estimated from collider bounds (exact sphere inertia only for a single centered sphere). Capsule-box contacts use exact closest points between the capsule axis segment and the oriented box, plus a separating-axis fallback when the segment crosses the box. Sphere, capsule, plane and box colliders use triangle contacts against meshes, and mesh-mesh contacts test triangle-triangle intersections and keep one deepest contact per pair. Parallel mesh faces use a motion-based speculative skin so flat meshes do not tunnel between frames, and their contact point is the center of the projected overlap area. Fixed joints align relative orientation and Hinge joints remove orientation error perpendicular to their axis; neither has an angular spring motor. Terrain contacts sample terrain below a rotated footprint manifold (box corners, capsule cap bottoms, mesh vertices, sphere bottom) and feed all submerged points to the impulse solver; positional correction still lifts vertically by the deepest contact, and terrain is a heightfield floor rather than a closed solid. Mesh-mesh contacts are single-point surface intersections without solid interior volume.
+- The `CharacterController` capsule is upright; terrain contact is a heightfield floor (vertical correction) and 2D physics supports circles, boxes, and axis-aligned/oriented tile boxes.
+- `ScreenSpaceCamera` canvases map one layout pixel to one target pixel across the camera viewport and are tested at `Canvas::plane_distance` against the opaque scene depth buffer, so opaque 3D geometry closer than the plane occludes them. `WorldSpace` canvases are projected through the camera and depth-tested per fragment the same way. Transparent geometry and tilemaps do not write the depth buffer used for UI occlusion, overlapping world-space canvases composite in UI order instead of comparing depth against each other, and UI hit testing does not apply depth occlusion (a click on a depth-hidden canvas can still hit it). Render and hit-test classes, lowest to highest, are `WorldSpace`, `ScreenSpaceCamera` and `ScreenSpaceOverlay` regardless of `sorting_order` (higher sorting order wins within a class), and overlay canvases are drawn once after all cameras. World offscreen buffers are capped at 2048 pixels per edge and 2,097,152 pixels total, and root canvas `RectTransform` anchors/position are ignored (only size and pivot define the canvas rect).
+- NavMesh scene baking samples geometry along a vertical line at each cell center and stores stacked walkable layers with per-layer vertical headroom, so ground beneath overhangs and bridges is baked alongside the upper surface. Pathfinding filters layers by `NavMeshAgent::height`; tall agents cannot use low-clearance underpasses, while short agents can. Because sampling is only at cell centers, thin overhangs or gaps that do not cross a cell center can be missed, and headroom measures vertical clearance only. Infinite plane colliders do not contribute bounds. Carving boxes and capsules use their vertical extents to remove only intersected layers; pitched/rolled box carving still approximates the footprint and vertical span from rotated local extents rather than a full oriented solid test.
+- Multiple cameras composite by viewport in ascending `Camera::depth` order (ties keep scene walk order). Each camera's background clears its own viewport; there are no separate per-camera clear flags or render-to-texture targets, and pixels outside every camera viewport stay transparent. `TextureSettings::aniso_level` is stored metadata because the CPU sampler has no anisotropic filtering.
+- `cargo fmt --check` passes. Clippy is not installed in the build environment and was not run.
+
+## License
+
+MIT

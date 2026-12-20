@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runity Showcase</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: #0b1018; color: #e6edf7; line-height: 1.5; }
+  header { padding: 44px 24px 30px; background: radial-gradient(1200px 400px at 20% -10%, #1d3658 0%, #0b1018 70%); border-bottom: 1px solid #1c2940; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 22px; }
+  h1 { margin: 0 0 8px; font-size: 2.1rem; letter-spacing: 0.01em; }
+  h1 span { color: #ffc454; }
+  header p { margin: 0; color: #9db0cb; max-width: 760px; }
+  .badges { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge { font-size: 0.78rem; padding: 5px 11px; border-radius: 999px; background: #142033; border: 1px solid #24385a; color: #b9cce6; }
+  main { padding: 30px 0 50px; }
+  h2 { font-size: 1.25rem; margin: 34px 0 14px; color: #f2f6fc; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+  figure { margin: 0; background: #111a28; border: 1px solid #1e2d45; border-radius: 14px; overflow: hidden; }
+  figure img { display: block; width: 100%; height: auto; background: #0d1420; }
+  figcaption { padding: 13px 16px 15px; }
+  figcaption strong { display: block; margin-bottom: 4px; font-size: 1rem; }
+  figcaption span { color: #93a8c5; font-size: 0.86rem; }
+  table { width: 100%; border-collapse: collapse; background: #111a28; border: 1px solid #1e2d45; border-radius: 12px; overflow: hidden; }
+  th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #1c2940; font-size: 0.9rem; }
+  th { color: #9db0cb; font-weight: 600; background: #0e1724; }
+  tr:last-child td { border-bottom: none; }
+  code { background: #0e1724; border: 1px solid #1e2d45; border-radius: 6px; padding: 2px 7px; font-size: 0.85em; }
+  ul.artifacts { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+  ul.artifacts li { background: #111a28; border: 1px solid #1e2d45; border-radius: 10px; padding: 10px 13px; font-size: 0.88rem; }
+  ul.artifacts a { color: #8fc7ff; text-decoration: none; }
+  footer { border-top: 1px solid #1c2940; padding: 20px 0 34px; color: #7f93ae; font-size: 0.84rem; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>RUNITY <span>// Showcase</span></h1>
+    <p>A clean-room Rust port of the Unity feature set: deterministic scene graph, CPU PBR renderer with shadows and post effects, 3D/2D physics, tilemaps, terrain, animation, audio, AI, particles, UI, ECS, assets, networking and an editor core.</p>
+    <div class="badges">
+      <span class="badge">v0.1.0</span>
+      <span class="badge">960 x 600</span>
+      <span class="badge">CPU rasterizer</span>
+      <span class="badge">Offline audio mixer</span>
+      <span class="badge">No unsafe code</span>
+      <span class="badge">Serde scenes &amp; prefabs</span>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <h2>Rendered frames</h2>
+  <div class="grid">
+    <figure>
+      <img src="3d_scene.png" alt="3D showcase frame with shaded primitives, shadows and HUD">
+      <figcaption><strong>3D physics + PBR + HUD</strong><span>Rigid bodies settle on a checker ground, directional shadow map, ACES tonemapping, UI canvas overlay.</span></figcaption>
+    </figure>
+    <figure>
+      <img src="2d_tilemap.png" alt="2D tilemap showcase with sprite and HUD">
+      <figcaption><strong>2D tilemap + sprites</strong><span>Tilemap renderer, solid tile colliders, a Rigidbody2D sprite that lands on the ground, and a UI overlay.</span></figcaption>
+    </figure>
+    <figure>
+      <img src="particles.png" alt="Particle fountain rendered with billboards">
+      <figcaption><strong>Particle system</strong><span>Seeded bursts, sphere shape, gravity, colour-over-lifetime and soft billboard compositing.</span></figcaption>
+    </figure>
+  </div>
+
+  <h2>Metrics from this run</h2>
+  <table>
+    <tr><th>Scene</th><th>Objects</th><th>Triangles submitted</th><th>Draw calls</th><th>Notes</th></tr>
+    <tr><td>3D showcase</td><td>18</td><td>2670</td><td>14</td><td>6 UI elements, 8 shadow casters, 1.15s simulated</td></tr>
+    <tr><td>2D tilemap</td><td>9</td><td>156</td><td>81</td><td>5 UI elements, player rests at (3.00, 1.50) after 1.20s</td></tr>
+    <tr><td>Particles</td><td>10</td><td>122</td><td>714</td><td>354 live particles, 708 transparent items</td></tr>
+  </table>
+  <p style="color:#93a8c5;font-size:0.88rem;margin-top:10px">Audio sample <code>samples/chime.wav</code>: 1.20s, 44.1 kHz mono, synthesized offline. Asset bundle <code>showcase.runitybundle</code>: 5 entries, 5 extracted with checksum validation.</p>
+
+  <h2>Artifacts</h2>
+  <ul class="artifacts">
+    <li><a href="3d_scene.png">3d_scene.png</a> - rendered 3D frame</li>
+    <li><a href="2d_tilemap.png">2d_tilemap.png</a> - rendered 2D tilemap frame</li>
+    <li><a href="particles.png">particles.png</a> - particle frame</li>
+    <li><a href="scenes/showcase_3d.runity.json">scenes/showcase_3d.runity.json</a> - saved scene</li>
+    <li><a href="prefabs/hero_cube.runity.json">prefabs/hero_cube.runity.json</a> - saved prefab</li>
+    <li><a href="samples/chime.wav">samples/chime.wav</a> - synthesized WAV</li>
+    <li><a href="showcase.runitybundle">showcase.runitybundle</a> - asset bundle</li>
+    <li><a href="assets/database.json">assets/database.json</a> - source asset catalog</li>
+    <li><a href="extracted/database.json">extracted/database.json</a> - catalog rebuilt by extracting the bundle</li>
+    <li><a href="metrics.json">metrics.json</a> - machine-readable metrics</li>
+  </ul>
+</main>
+<footer>
+  <div class="wrap">Generated by <code>runity demo</code> from runity 0.1.0. Fidelity note: Runity ports Unity feature areas and programming model; it does not run C# scripts, Unity assets or GPU backends.</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,216 @@
+//! Widget lookup and pointer hit testing.
+
+use crate::core::{Entity, Scene};
+use crate::math::Vec2;
+use crate::ui::components::*;
+use crate::ui::layout::UiLayout;
+
+use super::state::{UiEvent, UiEventKind, WidgetKind};
+
+/// Nearest enabled interactive widget on `entity` (not ancestors).
+pub fn widget_kind(scene: &Scene, entity: Entity) -> Option<WidgetKind> {
+    let obj = scene.get(entity)?;
+    if let Some(b) = obj.get::<Button>() {
+        if b.enabled && b.interactable {
+            return Some(WidgetKind::Button);
+        }
+    }
+    if let Some(t) = obj.get::<Toggle>() {
+        if t.enabled && t.interactable {
+            return Some(WidgetKind::Toggle);
+        }
+    }
+    if let Some(s) = obj.get::<Slider>() {
+        if s.enabled && s.interactable {
+            return Some(WidgetKind::Slider);
+        }
+    }
+    if let Some(s) = obj.get::<Scrollbar>() {
+        if s.enabled && s.interactable {
+            return Some(WidgetKind::Scrollbar);
+        }
+    }
+    if let Some(f) = obj.get::<InputField>() {
+        if f.enabled && f.interactable {
+            return Some(WidgetKind::InputField);
+        }
+    }
+    if let Some(d) = obj.get::<Dropdown>() {
+        if d.enabled && d.interactable {
+            return Some(WidgetKind::Dropdown);
+        }
+    }
+    if let Some(sr) = obj.get::<ScrollRect>() {
+        if sr.enabled {
+            return Some(WidgetKind::ScrollRect);
+        }
+    }
+    None
+}
+
+/// Walks from `entity` up the hierarchy to find the closest interactive widget.
+pub fn find_widget(scene: &Scene, entity: Entity) -> Option<Entity> {
+    let mut cur = Some(entity);
+    let mut guard = 0usize;
+    while let Some(e) = cur {
+        guard += 1;
+        if guard > scene.object_count() + 2 {
+            break;
+        }
+        if widget_kind(scene, e).is_some() {
+            return Some(e);
+        }
+        cur = scene.parent(e);
+    }
+    None
+}
+
+pub(super) fn find_toggle_group(scene: &Scene, entity: Entity) -> Option<Entity> {
+    let mut cur = Some(entity);
+    let mut guard = 0usize;
+    while let Some(e) = cur {
+        guard += 1;
+        if guard > scene.object_count() + 2 {
+            break;
+        }
+        if let Some(g) = scene.get(e).and_then(|o| o.get::<ToggleGroup>()) {
+            if g.enabled {
+                return Some(e);
+            }
+        }
+        cur = scene.parent(e);
+    }
+    None
+}
+
+pub(super) fn find_scroll_rect(scene: &Scene, entity: Entity) -> Option<Entity> {
+    let mut cur = Some(entity);
+    let mut guard = 0usize;
+    while let Some(e) = cur {
+        guard += 1;
+        if guard > scene.object_count() + 2 {
+            break;
+        }
+        if let Some(sr) = scene.get(e).and_then(|o| o.get::<ScrollRect>()) {
+            if sr.enabled {
+                return Some(e);
+            }
+        }
+        cur = scene.parent(e);
+    }
+    None
+}
+
+pub(super) fn canvas_raycast_enabled(scene: &Scene, layout: &UiLayout, entity: Entity) -> bool {
+    let Some(canvas) = layout.canvas_of.get(&entity).copied() else {
+        return false;
+    };
+    match scene.get(canvas).and_then(|o| o.get::<GraphicRaycaster>()) {
+        Some(gr) => gr.enabled,
+        None => true,
+    }
+}
+
+fn is_raycast_target(scene: &Scene, entity: Entity) -> bool {
+    let Some(obj) = scene.get(entity) else {
+        return false;
+    };
+    if !scene.is_active(entity) {
+        return false;
+    }
+    if let Some(img) = obj.get::<Image>() {
+        if img.enabled && img.raycast_target {
+            return true;
+        }
+    }
+    if let Some(raw) = obj.get::<RawImage>() {
+        if raw.enabled && raw.raycast_target {
+            return true;
+        }
+    }
+    if let Some(text) = obj.get::<Text>() {
+        if text.enabled && text.raycast_target {
+            return true;
+        }
+    }
+    widget_kind(scene, entity).is_some()
+}
+
+/// Topmost raycast target at `point` (UI screen pixels, origin bottom-left), honoring clipping,
+/// the Canvas GraphicRaycaster and world-space canvas projection.
+///
+/// Canvases are tested in reverse draw order: `ScreenSpaceOverlay` above `ScreenSpaceCamera`
+/// above `WorldSpace`. World-space elements are hit only when the layout has camera context and
+/// the camera ray through `point` hits the canvas
+/// plane inside the element's local rectangle and clip bounds. Hit testing does not apply the
+/// opaque depth test used for rendering, so a canvas hidden behind 3D geometry can still receive
+/// pointer events.
+pub fn hit_test(scene: &Scene, layout: &UiLayout, point: Vec2) -> Option<Entity> {
+    if !point.is_finite() {
+        return None;
+    }
+    if point.x < 0.0
+        || point.y < 0.0
+        || point.x >= layout.screen_size.x
+        || point.y >= layout.screen_size.y
+    {
+        return None;
+    }
+    for &entity in layout.order.iter().rev() {
+        if !canvas_raycast_enabled(scene, layout, entity) {
+            continue;
+        }
+        let Some(rect) = layout.rects.get(&entity) else {
+            continue;
+        };
+        let local_point = if layout.is_world_space(entity) {
+            match layout.pointer_to_local(scene, entity, point) {
+                Some(local) => local,
+                None => continue,
+            }
+        } else {
+            point
+        };
+        if !rect.contains(local_point) {
+            continue;
+        }
+        if !is_raycast_target(scene, entity) {
+            continue;
+        }
+        let clip = layout.clip_rect(scene, entity);
+        if !clip.contains(local_point) {
+            continue;
+        }
+        return Some(entity);
+    }
+    None
+}
+
+pub(super) fn open_dropdowns(scene: &Scene, layout: &UiLayout) -> Vec<Entity> {
+    let mut out = Vec::new();
+    for &e in layout.order.iter() {
+        if let Some(d) = scene.get(e).and_then(|o| o.get::<Dropdown>()) {
+            if d.enabled && d.is_open {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn close_dropdown(scene: &mut Scene, entity: Entity, events: &mut Vec<UiEvent>) {
+    if let Some(d) = scene.get_mut(entity).and_then(|o| o.get_mut::<Dropdown>()) {
+        if d.is_open {
+            d.is_open = false;
+            push_event(events, UiEventKind::Close, entity, 0.0);
+        }
+    }
+}
+
+pub(super) fn push_event(events: &mut Vec<UiEvent>, kind: UiEventKind, target: Entity, value: f32) {
+    events.push(UiEvent {
+        kind,
+        target,
+        value,
+    });
+}
