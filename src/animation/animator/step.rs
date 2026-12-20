@@ -1,0 +1,224 @@
+use crate::animation::clip::{collect_events_advanced, AnimationClip, AnimationEvent};
+use crate::core::{Entity, Scene};
+
+use super::component::Animator;
+use super::parameters::AnimatorCondition;
+use super::pose::{apply_blended_pose, Crossfade};
+
+fn advance_time(
+    clip: Option<&AnimationClip>,
+    current: f32,
+    delta: f32,
+) -> (f32, Vec<AnimationEvent>) {
+    let Some(clip) = clip else {
+        return (0.0, Vec::new());
+    };
+    let dur = clip.duration();
+    if dur <= 0.0 {
+        return (0.0, Vec::new());
+    }
+    let cur = if current.is_finite() {
+        if clip.looped {
+            current.rem_euclid(dur)
+        } else {
+            current.clamp(0.0, dur)
+        }
+    } else {
+        0.0
+    };
+    if !delta.is_finite() || delta <= 0.0 {
+        return (cur, Vec::new());
+    }
+    let raw_next = cur + delta;
+    let events = collect_events_advanced(clip, cur, raw_next);
+    let next = if clip.looped {
+        if raw_next.is_finite() {
+            raw_next.rem_euclid(dur)
+        } else {
+            0.0
+        }
+    } else {
+        raw_next.min(dur)
+    };
+    (next, events)
+}
+
+/// Advances one animator by `dt`, applies its pose to the scene and returns the events fired.
+///
+/// The animator is attached to `root_entity`; clip track paths resolve relative to that object.
+/// Inactive objects, disabled animators, and invalid `dt` values do not advance.
+pub fn step_animator(
+    animator: &mut Animator,
+    scene: &mut Scene,
+    root_entity: Entity,
+    dt: f32,
+) -> Vec<AnimationEvent> {
+    let mut events = Vec::new();
+    if !animator.enabled || !scene.contains(root_entity) || !scene.is_active(root_entity) {
+        return events;
+    }
+    animator.ensure_initialized();
+    let controller = animator.controller.clone();
+    let Some(current) = controller.state(&animator.current_state).cloned() else {
+        return events;
+    };
+    let delta_time = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let anim_speed = if animator.speed.is_finite() {
+        animator.speed.max(0.0)
+    } else {
+        0.0
+    };
+    let state_speed = if current.speed.is_finite() {
+        current.speed
+    } else {
+        1.0
+    };
+
+    // Advance the active state's time.
+    let (time, advanced_events) = advance_time(
+        current.clip.as_ref(),
+        animator.current_time,
+        delta_time * anim_speed * state_speed,
+    );
+    events.extend(advanced_events);
+
+    // Advance an in-progress crossfade.
+    let mut crossfade = animator.crossfade.take();
+    if let Some(cf) = crossfade.as_mut() {
+        let from_speed = controller
+            .state(&cf.from_state)
+            .map(|s| s.speed)
+            .unwrap_or(1.0);
+        let from_speed = if from_speed.is_finite() {
+            from_speed
+        } else {
+            1.0
+        };
+        let (ft, _) = advance_time(
+            controller
+                .state(&cf.from_state)
+                .and_then(|s| s.clip.as_ref()),
+            cf.from_time,
+            delta_time * anim_speed * from_speed,
+        );
+        cf.from_time = ft;
+        cf.elapsed += delta_time * anim_speed;
+        if cf.duration <= 0.0 || cf.elapsed >= cf.duration {
+            crossfade = None;
+        }
+    }
+
+    // Apply the current pose (blended when crossfading).
+    if let Some(cf) = &crossfade {
+        let from_clip = controller
+            .state(&cf.from_state)
+            .and_then(|s| s.clip.as_ref());
+        if let (Some(from_clip), Some(to_clip)) = (from_clip, current.clip.as_ref()) {
+            let alpha = if cf.duration > 0.0 {
+                (cf.elapsed / cf.duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            apply_blended_pose(
+                scene,
+                root_entity,
+                from_clip,
+                cf.from_time,
+                to_clip,
+                time,
+                alpha,
+            );
+        } else if let Some(to_clip) = current.clip.as_ref() {
+            to_clip.evaluate(scene, root_entity, time);
+        } else if let Some(from_clip) = from_clip {
+            from_clip.evaluate(scene, root_entity, cf.from_time);
+        }
+    } else if let Some(clip) = current.clip.as_ref() {
+        clip.evaluate(scene, root_entity, time);
+    }
+
+    // Check transitions leaving the active state.
+    let dur = current.clip.as_ref().map(|c| c.duration()).unwrap_or(0.0);
+    let normalized = if dur > 0.0 {
+        (time / dur).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut fired: Option<(String, f32, Vec<AnimatorCondition>)> = None;
+    for tr in &current.transitions {
+        if tr.exit_time > 0.0 {
+            if dur <= 0.0 || normalized + 1e-5 < tr.exit_time {
+                continue;
+            }
+        }
+        if controller.state(&tr.destination).is_none() {
+            continue;
+        }
+        if !animator.conditions_pass(&controller, &tr.conditions) {
+            continue;
+        }
+        fired = Some((tr.destination.clone(), tr.duration, tr.conditions.clone()));
+        break;
+    }
+
+    if let Some((destination, fade_duration, conditions)) = fired {
+        for cond in &conditions {
+            if controller.is_trigger_parameter(&cond.parameter) {
+                animator.triggers.remove(&cond.parameter);
+            }
+        }
+        animator.prev_time = animator.current_time;
+        animator.current_state = destination.clone();
+        animator.current_time = 0.0;
+        animator.crossfade = if fade_duration > 0.0 {
+            Some(Crossfade {
+                from_state: current.name.clone(),
+                from_time: time,
+                elapsed: 0.0,
+                duration: fade_duration,
+            })
+        } else {
+            None
+        };
+        if fade_duration <= 0.0 {
+            if let Some(dest_clip) = controller.state(&destination).and_then(|s| s.clip.as_ref()) {
+                dest_clip.evaluate(scene, root_entity, 0.0);
+            }
+        }
+    } else {
+        let dur_cur = current.clip.as_ref().map(|c| c.duration()).unwrap_or(0.0);
+        if dur_cur > 0.0 {
+            animator.current_time = time.max(0.0);
+        } else {
+            animator.current_time = 0.0;
+        }
+        animator.crossfade = crossfade;
+    }
+    events
+}
+
+/// Steps every active Animator in the scene. Returns `(entity, event)` pairs.
+pub fn step_animators(scene: &mut Scene, dt: f32) -> Vec<(Entity, AnimationEvent)> {
+    let mut all = Vec::new();
+    let mut entities: Vec<Entity> = Vec::new();
+    scene.walk(|entity, _| entities.push(entity));
+    for entity in entities {
+        if !scene.is_active(entity) {
+            continue;
+        }
+        let Some(mut animator) = scene.get(entity).and_then(|o| o.get::<Animator>()).cloned()
+        else {
+            continue;
+        };
+        let events = step_animator(&mut animator, scene, entity, dt);
+        if let Some(obj) = scene.get_mut(entity) {
+            if let Some(slot) = obj.get_mut::<Animator>() {
+                *slot = animator;
+            }
+        }
+        for ev in events {
+            all.push((entity, ev));
+        }
+    }
+    all
+}

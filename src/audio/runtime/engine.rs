@@ -1,0 +1,461 @@
+//! Offline/streaming audio engine.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::core::Scene;
+use crate::math::Vec3;
+
+use crate::audio::clip::AudioClip;
+use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
+
+use super::playback::{render_clip_into, ListenerInfo, PlaybackParams};
+use super::source::{AudioListener, AudioSource, OneShot};
+
+/// Offline/streaming audio engine. `mix` renders `dt` seconds of audio from the scene's
+/// AudioSources plus queued one-shots into an internal interleaved buffer; call
+/// [`AudioEngine::take_buffer`] to drain it, or use [`AudioEngine::render_to_wav`] for a
+/// complete offline bounce.
+pub struct AudioEngine {
+    /// Output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Output channels (1 = mono, 2 = stereo).
+    pub channels: u16,
+    /// Mixer holding the buses and effects used during rendering.
+    pub mixer: AudioMixer,
+    /// Final linear gain applied after the Master bus.
+    pub master_volume: f32,
+    buffer: Vec<f32>,
+    /// Active one-shot voices; finished voices are removed as they are mixed.
+    pub one_shots: Vec<OneShot>,
+    filter_state: MixerRuntime,
+    /// World-space position of the listener used by the most recent [`AudioEngine::mix`] call,
+    /// or `None` when no active listener was found.
+    pub last_listener: Option<Vec3>,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new(44_100)
+    }
+}
+
+impl AudioEngine {
+    /// Creates an engine at `sample_rate` Hz (`0` selects `44_100`; values are capped at
+    /// `384_000`) with stereo output, a default [`AudioMixer`], and `1.0` master volume.
+    pub fn new(sample_rate: u32) -> Self {
+        let sample_rate = if sample_rate == 0 {
+            44_100
+        } else {
+            sample_rate.min(384_000)
+        };
+        Self {
+            sample_rate,
+            channels: 2,
+            mixer: AudioMixer::new(),
+            master_volume: 1.0,
+            buffer: Vec::new(),
+            one_shots: Vec::new(),
+            filter_state: MixerRuntime::default(),
+            last_listener: None,
+        }
+    }
+
+    /// Replaces the mixer and ensures that a `Master` bus exists.
+    pub fn with_mixer(mut self, mixer: AudioMixer) -> Self {
+        self.mixer = mixer;
+        if self.mixer.bus("Master").is_none() {
+            self.mixer.ensure_bus("Master");
+        }
+        self
+    }
+
+    /// Sets the output channel count, clamped to `1..=8`.
+    pub fn with_channels(mut self, channels: u16) -> Self {
+        self.channels = channels.clamp(1, 8);
+        self
+    }
+
+    /// Queues a non-spatial one-shot on the Master bus.
+    pub fn play_one_shot(&mut self, clip: AudioClip, volume: f32, pitch: f32) {
+        self.play_one_shot_with(clip, volume, pitch, "Master", None, 0.0, 1.0, 500.0);
+    }
+
+    /// Queues a one-shot routed to a named bus. Unknown buses are created automatically.
+    pub fn play_one_shot_on(&mut self, clip: AudioClip, volume: f32, pitch: f32, bus: &str) {
+        self.play_one_shot_with(clip, volume, pitch, bus, None, 0.0, 1.0, 500.0);
+    }
+
+    /// Queues a spatial one-shot at a world position.
+    pub fn play_one_shot_at(
+        &mut self,
+        clip: AudioClip,
+        volume: f32,
+        pitch: f32,
+        position: Vec3,
+        min_distance: f32,
+        max_distance: f32,
+    ) {
+        self.play_one_shot_with(
+            clip,
+            volume,
+            pitch,
+            "Master",
+            Some(position),
+            1.0,
+            min_distance,
+            max_distance,
+        );
+    }
+
+    /// General one-shot entry point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_one_shot_with(
+        &mut self,
+        clip: AudioClip,
+        volume: f32,
+        pitch: f32,
+        bus: &str,
+        position: Option<Vec3>,
+        spatial_blend: f32,
+        min_distance: f32,
+        max_distance: f32,
+    ) {
+        if clip.is_empty() {
+            return;
+        }
+        let bus = if bus.is_empty() { "Master" } else { bus };
+        if self.mixer.bus(bus).is_none() {
+            self.mixer.ensure_bus(bus);
+        }
+        self.one_shots.push(OneShot {
+            clip,
+            volume,
+            pitch,
+            bus: bus.to_string(),
+            time: 0.0,
+            position,
+            spatial_blend,
+            min_distance,
+            max_distance,
+        });
+    }
+
+    /// Stops and removes every queued or active one-shot voice. Scene [`AudioSource`]
+    /// playback is not affected.
+    pub fn stop_all_one_shots(&mut self) {
+        self.one_shots.clear();
+    }
+
+    /// Drains and returns the interleaved samples rendered since the last drain.
+    pub fn take_buffer(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.buffer)
+    }
+
+    /// Discards all rendered samples waiting in the output buffer without stopping playback.
+    pub fn clear_buffer(&mut self) {
+        self.buffer.clear();
+    }
+
+    /// Number of frames currently waiting in the output buffer.
+    pub fn buffered_frames(&self) -> usize {
+        let ch = self.channels.max(1) as usize;
+        self.buffer.len() / ch
+    }
+
+    /// Advances audio by `dt` seconds and renders it into the internal buffer. Returns the
+    /// number of frames produced. Non-finite or non-positive `dt` renders nothing.
+    pub fn mix(&mut self, scene: &mut Scene, dt: f32) -> usize {
+        if !dt.is_finite() || dt <= 0.0 {
+            return 0;
+        }
+        let sr = self.sample_rate.max(1);
+        let out_channels = self.channels.clamp(1, 8) as usize;
+        let frames = ((dt as f64 * sr as f64).round() as usize).min(sr as usize * 30);
+        if frames == 0 {
+            return 0;
+        }
+
+        let mut listener: Option<ListenerInfo> = None;
+        let mut source_entities: Vec<u64> = Vec::new();
+        scene.walk(|entity, obj| {
+            if !scene.is_active(entity) {
+                return;
+            }
+            if listener.is_none() && obj.has::<AudioListener>() {
+                listener = Some(ListenerInfo {
+                    pos: scene.position(entity),
+                    right: scene.right(entity),
+                });
+            }
+            if obj.has::<AudioSource>() {
+                source_entities.push(entity);
+            }
+        });
+        self.last_listener = listener.map(|l| l.pos);
+
+        // Make sure every referenced bus exists so routing is stable for this call.
+        let mut referenced_buses: Vec<String> =
+            self.mixer.buses.iter().map(|b| b.name.clone()).collect();
+        for &entity in &source_entities {
+            if let Some(src) = scene.get(entity).and_then(|o| o.get::<AudioSource>()) {
+                referenced_buses.push(src.mixer_bus.clone());
+            }
+        }
+        for shot in &self.one_shots {
+            referenced_buses.push(shot.bus.clone());
+        }
+        for name in referenced_buses {
+            let name = if name.is_empty() {
+                "Master"
+            } else {
+                name.as_str()
+            };
+            if self.mixer.bus(name).is_none() {
+                self.mixer.ensure_bus(name);
+            }
+        }
+
+        let mut bus_buffers: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let buffer_len = frames * out_channels;
+        for bus in &self.mixer.buses {
+            bus_buffers.insert(bus.name.clone(), vec![0.0_f32; buffer_len]);
+        }
+        bus_buffers
+            .entry("Master".to_string())
+            .or_insert_with(|| vec![0.0_f32; buffer_len]);
+
+        // Scene AudioSources.
+        for entity in source_entities {
+            let entity_pos = scene.position(entity);
+            let Some(obj) = scene.get_mut(entity) else {
+                continue;
+            };
+            let Some(src) = obj.get_mut::<AudioSource>() else {
+                continue;
+            };
+            if !src.started {
+                src.started = true;
+                if src.play_on_awake && src.clip.is_some() {
+                    src.playing = true;
+                }
+            }
+            if !src.playing || src.mute {
+                continue;
+            }
+            let Some(clip) = src.clip.clone() else {
+                src.playing = false;
+                continue;
+            };
+            if clip.is_empty() {
+                src.playing = false;
+                src.time = 0.0;
+                continue;
+            }
+            let bus_name = if src.mixer_bus.is_empty() {
+                "Master".to_string()
+            } else {
+                src.mixer_bus.clone()
+            };
+            let params = PlaybackParams {
+                volume: src.volume,
+                pitch: src.pitch,
+                looping: src.looped,
+                position: Some(entity_pos),
+                spatial_blend: src.spatial_blend,
+                min_distance: src.min_distance,
+                max_distance: src.max_distance,
+            };
+            let buf = bus_buffers
+                .entry(bus_name)
+                .or_insert_with(|| vec![0.0_f32; buffer_len]);
+            let (new_time, finished) = render_clip_into(
+                &clip,
+                src.time,
+                &params,
+                frames,
+                sr,
+                out_channels,
+                listener,
+                buf,
+            );
+            if finished {
+                src.playing = false;
+                src.time = 0.0;
+            } else {
+                src.time = new_time;
+            }
+        }
+
+        // One-shots.
+        let shots = std::mem::take(&mut self.one_shots);
+        let mut kept = Vec::with_capacity(shots.len());
+        for mut shot in shots {
+            if shot.clip.is_empty() {
+                continue;
+            }
+            let bus_name = if shot.bus.is_empty() {
+                "Master".to_string()
+            } else {
+                shot.bus.clone()
+            };
+            let params = PlaybackParams {
+                volume: shot.volume,
+                pitch: shot.pitch,
+                looping: false,
+                position: shot.position,
+                spatial_blend: shot.spatial_blend,
+                min_distance: shot.min_distance,
+                max_distance: shot.max_distance,
+            };
+            let buf = bus_buffers
+                .entry(bus_name)
+                .or_insert_with(|| vec![0.0_f32; buffer_len]);
+            let (new_time, finished) = render_clip_into(
+                &shot.clip,
+                shot.time,
+                &params,
+                frames,
+                sr,
+                out_channels,
+                listener,
+                buf,
+            );
+            if !finished {
+                shot.time = new_time;
+                kept.push(shot);
+            }
+        }
+        self.one_shots = kept;
+
+        // Bus processing: non-master buses first, then Master, then master volume.
+        let buses = self.mixer.buses.clone();
+        let mut master_buf = bus_buffers
+            .remove("Master")
+            .unwrap_or_else(|| vec![0.0_f32; buffer_len]);
+        for bus in buses.iter().filter(|b| b.name != "Master") {
+            let Some(mut buf) = bus_buffers.remove(&bus.name) else {
+                continue;
+            };
+            let state = self.filter_state.state_mut(&bus.name);
+            process_bus(
+                &mut buf,
+                out_channels,
+                sr,
+                &bus.effects,
+                bus.volume_db,
+                bus.muted,
+                state,
+            );
+            for (dst, src) in master_buf.iter_mut().zip(buf.iter()) {
+                *dst += *src;
+            }
+        }
+        let master = buses
+            .iter()
+            .find(|b| b.name == "Master")
+            .cloned()
+            .unwrap_or_else(|| crate::audio::mixer::MixerBus::new("Master"));
+        {
+            let state = self.filter_state.state_mut("Master");
+            process_bus(
+                &mut master_buf,
+                out_channels,
+                sr,
+                &master.effects,
+                master.volume_db,
+                master.muted,
+                state,
+            );
+        }
+        let master_volume = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        for s in &mut master_buf {
+            *s = if s.is_finite() {
+                (*s * master_volume).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        self.buffer.extend_from_slice(&master_buf);
+        frames
+    }
+
+    fn fresh_offline_engine(&self) -> AudioEngine {
+        AudioEngine {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            mixer: self.mixer.clone(),
+            master_volume: self.master_volume,
+            buffer: Vec::new(),
+            one_shots: self.one_shots.clone(),
+            filter_state: MixerRuntime::default(),
+            last_listener: None,
+        }
+    }
+
+    /// Renders `duration` seconds of the scene from the start into a clip without
+    /// disturbing this engine or the scene's playback state.
+    pub fn render_to_buffer(&self, scene: &Scene, duration: f32) -> Result<AudioClip, String> {
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(format!("invalid render duration: {duration}"));
+        }
+        let sr = self.sample_rate.max(1);
+        let total_frames = ((duration as f64 * sr as f64).round() as usize).min(sr as usize * 600);
+        if total_frames == 0 {
+            return Err("render duration is shorter than one sample".to_string());
+        }
+        let mut scene_clone = scene.clone();
+        let mut ids = Vec::new();
+        scene_clone.walk(|entity, obj| {
+            if obj.has::<AudioSource>() {
+                ids.push(entity);
+            }
+        });
+        for id in ids {
+            if let Some(src) = scene_clone
+                .get_mut(id)
+                .and_then(|o| o.get_mut::<AudioSource>())
+            {
+                src.playing = false;
+                src.started = false;
+                src.time = 0.0;
+            }
+        }
+        let mut offline = self.fresh_offline_engine();
+        let mut out: Vec<f32> = Vec::with_capacity(total_frames * offline.channels.max(1) as usize);
+        let mut remaining = total_frames;
+        while remaining > 0 {
+            let chunk = remaining.min(1024);
+            let dt = chunk as f32 / sr as f32;
+            let produced = offline.mix(&mut scene_clone, dt);
+            if produced == 0 {
+                return Err("offline renderer produced no frames".to_string());
+            }
+            let buf = offline.take_buffer();
+            out.extend_from_slice(&buf);
+            remaining = remaining.saturating_sub(chunk);
+        }
+        Ok(AudioClip::new("OfflineRender", sr, offline.channels, out))
+    }
+
+    /// Renders `duration` seconds of the scene to a 16-bit WAV file.
+    pub fn render_to_wav(
+        &self,
+        scene: &Scene,
+        duration: f32,
+        path: impl AsRef<Path>,
+    ) -> Result<(), String> {
+        let clip = self.render_to_buffer(scene, duration)?;
+        clip.save_wav(path)
+    }
+
+    /// Renders `duration` seconds of the scene to WAV bytes.
+    pub fn render_to_wav_bytes(&self, scene: &Scene, duration: f32) -> Result<Vec<u8>, String> {
+        let clip = self.render_to_buffer(scene, duration)?;
+        clip.to_wav_bytes()
+    }
+}

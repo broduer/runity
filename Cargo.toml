@@ -1,0 +1,27 @@
+[package]
+name = "runity"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Runity: a clean-room Rust port of the Unity game engine feature set"
+repository = "https://github.com/broduer/runity"
+readme = "README.md"
+
+[lib]
+name = "runity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runity"
+path = "src/bin/runity/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+typetag = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
