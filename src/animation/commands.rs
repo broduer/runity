@@ -23,6 +23,23 @@ pub(crate) enum AnimationCommand {
     StopClip {
         ecs_entity: EcsEntity,
     },
+    SetLayerWeight {
+        ecs_entity: EcsEntity,
+        layer: String,
+        weight: f32,
+    },
+    SetLayerEnabled {
+        ecs_entity: EcsEntity,
+        layer: String,
+        enabled: bool,
+    },
+    SetRootMotion {
+        ecs_entity: EcsEntity,
+        enabled: bool,
+    },
+    ResetRootMotion {
+        ecs_entity: EcsEntity,
+    },
 }
 
 /// Queue of animator commands submitted by ECS systems.
@@ -66,6 +83,52 @@ impl AnimationCommands {
             .push(AnimationCommand::StopClip { ecs_entity });
     }
 
+    /// Queues a blend-weight change for the named layer on the linked animator.
+    ///
+    /// The layer name is ignored when no layer has that name. Weights clamp to `0.0..=1.0`.
+    pub fn set_layer_weight(
+        &mut self,
+        ecs_entity: EcsEntity,
+        layer: impl Into<String>,
+        weight: f32,
+    ) {
+        self.commands.push(AnimationCommand::SetLayerWeight {
+            ecs_entity,
+            layer: layer.into(),
+            weight,
+        });
+    }
+
+    /// Queues an enable/disable change for the named layer on the linked animator.
+    pub fn set_layer_enabled(
+        &mut self,
+        ecs_entity: EcsEntity,
+        layer: impl Into<String>,
+        enabled: bool,
+    ) {
+        self.commands.push(AnimationCommand::SetLayerEnabled {
+            ecs_entity,
+            layer: layer.into(),
+            enabled,
+        });
+    }
+
+    /// Queues a root-motion enable/disable change on the linked animator.
+    ///
+    /// Disabling clears extracted root-motion deltas.
+    pub fn set_root_motion(&mut self, ecs_entity: EcsEntity, enabled: bool) {
+        self.commands.push(AnimationCommand::SetRootMotion {
+            ecs_entity,
+            enabled,
+        });
+    }
+
+    /// Queues a reset of the linked animator's per-step and accumulated root-motion deltas.
+    pub fn reset_root_motion(&mut self, ecs_entity: EcsEntity) {
+        self.commands
+            .push(AnimationCommand::ResetRootMotion { ecs_entity });
+    }
+
     /// Number of queued commands not yet applied by the engine.
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -87,7 +150,11 @@ impl AnimationCommand {
             AnimationCommand::PlayClip { ecs_entity, .. }
             | AnimationCommand::CrossfadeToClip { ecs_entity, .. }
             | AnimationCommand::SetSpeed { ecs_entity, .. }
-            | AnimationCommand::StopClip { ecs_entity } => *ecs_entity,
+            | AnimationCommand::StopClip { ecs_entity }
+            | AnimationCommand::SetLayerWeight { ecs_entity, .. }
+            | AnimationCommand::SetLayerEnabled { ecs_entity, .. }
+            | AnimationCommand::SetRootMotion { ecs_entity, .. }
+            | AnimationCommand::ResetRootMotion { ecs_entity } => *ecs_entity,
         }
     }
 }

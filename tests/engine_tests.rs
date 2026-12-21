@@ -1745,3 +1745,167 @@ fn ecs_animation_play_command_starts_a_linked_clip() {
     assert!((engine.scene.local_position(object).x - 2.5).abs() < 1e-3);
     assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 2.5).abs() < 1e-3);
 }
+
+#[test]
+fn ecs_animation_commands_drive_layers_and_root_motion() {
+    let mut engine = Engine::new();
+    let root = engine.scene.create_game_object("Character");
+    let arm = engine.scene.create_child(root, "Arm").unwrap();
+
+    let mut base = AnimationClip::new("Run").with_looped(true);
+    base.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(10.0, 0.0, 0.0)),
+        ],
+    ));
+    base.add_track(AnimationTrack::position(
+        "Arm",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(2.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut upper = AnimationClip::new("Upper").with_looped(true);
+    upper.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(100.0, 0.0, 0.0)),
+        ],
+    ));
+    upper.add_track(AnimationTrack::position(
+        "Arm",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(20.0, 0.0, 0.0)),
+        ],
+    ));
+
+    let mut animator = Animator::from_clips([base, upper]);
+    animator.add_layer(
+        AnimationLayer::new("UpperLayer", "Upper")
+            .with_mask(["Arm"])
+            .with_weight(0.0),
+    );
+    engine.scene.get_mut(root).unwrap().add(animator);
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, root));
+
+    let issued = Rc::new(Cell::new(false));
+    let issued_flag = Rc::clone(&issued);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "enable_layer", move |world| {
+            if issued_flag.get() {
+                return;
+            }
+            issued_flag.set(true);
+            let commands = world
+                .resource_mut::<AnimationCommands>()
+                .expect("engine inserts AnimationCommands");
+            commands.set_layer_weight(ecs, "UpperLayer", 0.5);
+            commands.set_layer_enabled(ecs, "UpperLayer", true);
+            commands.set_layer_weight(ecs, "MissingLayer", 1.0);
+            commands.set_layer_enabled(ecs, "MissingLayer", true);
+        });
+    let rooted = Rc::new(Cell::new(false));
+    let rooted_flag = Rc::clone(&rooted);
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "enable_root_motion", move |world| {
+            if rooted_flag.get() {
+                return;
+            }
+            rooted_flag.set(true);
+            let commands = world
+                .resource_mut::<AnimationCommands>()
+                .expect("engine inserts AnimationCommands");
+            commands.set_root_motion(ecs, true);
+        });
+    let disabled = Rc::new(Cell::new(false));
+    let disabled_flag = Rc::clone(&disabled);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "disable_layer_later", move |world| {
+            if disabled_flag.get() {
+                return;
+            }
+            let time = world
+                .resource::<EcsTime>()
+                .map(|time| time.time)
+                .unwrap_or(0.0);
+            if time >= 0.55 {
+                disabled_flag.set(true);
+                if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                    commands.set_layer_enabled(ecs, "UpperLayer", false);
+                }
+            }
+        });
+
+    // Frame 1: Update sets the layer weight and FixedUpdate enables root motion. The base root
+    // track is stripped (delta x=2.5, total x=2.5); the masked layer drives only the Arm path.
+    engine.update(0.25);
+    {
+        let animator = engine.scene.get(root).unwrap().get::<Animator>().unwrap();
+        let layer = animator.layer("UpperLayer").unwrap();
+        assert_eq!(layer.weight, 0.5);
+        assert!(layer.enabled);
+        assert!(animator.layer("MissingLayer").is_none());
+        assert!(animator.is_root_motion_enabled());
+        assert!((animator.current_clip_time() - 0.25).abs() < 1e-4);
+        assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+        assert!(engine.scene.local_position(root).x.abs() < 1e-4);
+        assert!(
+            (engine.ecs.get::<Transform>(ecs).unwrap().local_position.x).abs() < 1e-4,
+            "stripped root motion must not move the linked ECS transform"
+        );
+        // Base Arm x=0.5; layer Arm x=5; weight 0.5 -> 2.75. Layer root track is masked out.
+        assert!((engine.scene.local_position(arm).x - 2.75).abs() < 1e-3);
+    }
+
+    // Frame 2: root motion accumulates to 5.0 and the blended Arm reaches 5.5.
+    engine.update(0.25);
+    {
+        let animator = engine.scene.get(root).unwrap().get::<Animator>().unwrap();
+        assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 5.0).abs() < 1e-4);
+        assert!((engine.scene.local_position(root).x).abs() < 1e-4);
+        assert!((engine.scene.local_position(arm).x - 5.5).abs() < 1e-3);
+    }
+
+    // Frame 3: Update disables the layer before animation steps. Base Arm reaches 1.2 and the
+    // disabled layer clock stays at 0.5 s while root motion continues to 6.0.
+    engine.update(0.1);
+    {
+        let animator = engine.scene.get(root).unwrap().get::<Animator>().unwrap();
+        let layer = animator.layer("UpperLayer").unwrap();
+        assert!(!layer.enabled);
+        assert!((animator.layer_time("UpperLayer").unwrap() - 0.5).abs() < 1e-4);
+        assert!((animator.root_motion_delta().position.x - 1.0).abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 6.0).abs() < 1e-4);
+        assert!((engine.scene.local_position(root).x).abs() < 1e-4);
+        assert!((engine.scene.local_position(arm).x - 1.2).abs() < 1e-3);
+    }
+
+    // Frame 4: a LateUpdate command resets the extracted motion after the animation step.
+    engine
+        .ecs
+        .add_named_system(STAGE_LATE_UPDATE, "reset_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.reset_root_motion(ecs);
+            }
+        });
+    engine.update(0.01);
+    {
+        let animator = engine.scene.get(root).unwrap().get::<Animator>().unwrap();
+        assert!(animator.is_root_motion_enabled());
+        assert!(animator.total_root_motion().is_zero());
+        assert!(animator.root_motion_delta().is_zero());
+    }
+    assert!(issued.get());
+    assert!(rooted.get());
+    assert!(disabled.get());
+}

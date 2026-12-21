@@ -5,6 +5,8 @@ pub mod clip;
 pub mod clip_file;
 pub mod commands;
 pub mod curve;
+pub mod layers;
+pub mod root_motion;
 pub mod timeline;
 
 pub use animator::{
@@ -21,6 +23,8 @@ pub use clip_file::{
 };
 pub use commands::AnimationCommands;
 pub use curve::{AnimationCurve, Keyframe, TangentMode};
+pub use layers::AnimationLayer;
+pub use root_motion::RootMotion;
 pub use timeline::{
     solve_two_bone_ik, step_director, step_playable_director, PlayableDirector, TimelineAsset,
     TimelineKind, TimelineTrack,

@@ -1,0 +1,160 @@
+use super::*;
+use crate::animation::clip::QuatKey;
+use crate::math::Quat;
+
+fn stride_clip(looped: bool) -> AnimationClip {
+    let mut clip = AnimationClip::new("Stride").with_looped(looped);
+    clip.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(10.0, 0.0, 0.0)),
+        ],
+    ));
+    clip.add_track(AnimationTrack::rotation(
+        "",
+        vec![
+            QuatKey::linear(0.0, Quat::IDENTITY),
+            QuatKey::linear(1.0, Quat::from_euler(Vec3::new(0.0, 90.0, 0.0))),
+        ],
+    ));
+    clip.add_track(AnimationTrack::scale(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ONE),
+            Vec3Key::linear(1.0, Vec3::splat(2.0)),
+        ],
+    ));
+    clip.add_track(AnimationTrack::position(
+        "Child",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(4.0, 0.0, 0.0)),
+        ],
+    ));
+    clip
+}
+
+fn rotation_angle(q: Quat) -> f32 {
+    q.angle(Quat::IDENTITY)
+}
+
+#[test]
+fn root_motion_offset_over_a_loop() {
+    let clip = stride_clip(true);
+    assert!(clip.has_root_track());
+
+    let half = clip.extract_root_motion(0.0, 0.5);
+    assert!((half.position.x - 5.0).abs() < 1e-4);
+    assert!((rotation_angle(half.rotation) - 45.0).abs() < 0.5);
+
+    // Crossing the loop point adds the end of the loop and the start of the next loop
+    // (2.5 + 2.5) without subtracting the end-to-start reset jump.
+    let wrapped = clip.extract_root_motion(0.75, 1.25);
+    assert!((wrapped.position.x - 5.0).abs() < 1e-3);
+    assert!((rotation_angle(wrapped.rotation) - 45.0).abs() < 0.5);
+
+    // Two full loops contribute twice the root displacement.
+    let two_loops = clip.extract_root_motion(0.0, 2.0);
+    assert!((two_loops.position.x - 20.0).abs() < 1e-3);
+    assert!((rotation_angle(two_loops.rotation) - 180.0).abs() < 0.5);
+
+    let (position, rotation) = half.apply_to(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY);
+    assert!((position.x - 6.0).abs() < 1e-3);
+    assert!((rotation.angle(Quat::IDENTITY) - 45.0).abs() < 0.5);
+
+    // The animator strips root tracks from the pose and exposes the extracted offset.
+    let mut scene = Scene::new("root_motion");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    scene.set_local_position(root, Vec3::new(1.0, 2.0, 3.0));
+    let mut animator = Animator::from_clip(stride_clip(true));
+    animator.set_root_motion(true);
+    assert!(animator.is_root_motion_enabled());
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!(scene.local_rotation(root).angle(Quat::IDENTITY) < 1e-3);
+    assert!((scene.local_scale(root).x - 1.25).abs() < 1e-4);
+    assert!((scene.local_position(child).x - 1.0).abs() < 1e-4);
+    assert!((animator.current_clip_time() - 0.25).abs() < 1e-4);
+    assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+    assert!((rotation_angle(animator.root_motion_delta().rotation) - 22.5).abs() < 0.5);
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+
+    // A 1.0 s step from 0.25 s wraps the clip: delta is a full loop (10), total is 12.5.
+    step_animator(&mut animator, &mut scene, root, 1.0);
+    assert!((animator.current_clip_time() - 0.25).abs() < 1e-4);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!(scene.local_rotation(root).angle(Quat::IDENTITY) < 1e-3);
+    assert!((scene.local_scale(root).x - 1.25).abs() < 1e-4);
+    assert!((scene.local_position(child).x - 1.0).abs() < 1e-4);
+    assert!((animator.root_motion_delta().position.x - 10.0).abs() < 1e-3);
+    assert!((rotation_angle(animator.root_motion_delta().rotation) - 90.0).abs() < 0.5);
+    assert!((animator.total_root_motion().position.x - 12.5).abs() < 1e-3);
+
+    let taken = animator.take_root_motion();
+    assert!((taken.position.x - 12.5).abs() < 1e-3);
+    assert!(animator.total_root_motion().is_zero());
+    assert!(animator.root_motion_delta().is_zero());
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+}
+
+#[test]
+fn clip_with_no_root_track_extracts_zero_and_keeps_child_pose() {
+    let mut clip = AnimationClip::new("ArmSwing").with_looped(true);
+    clip.add_track(AnimationTrack::position(
+        "Child",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(4.0, 0.0, 0.0)),
+        ],
+    ));
+    assert!(!clip.has_root_track());
+    assert!(clip.extract_root_motion(0.0, 1.0).is_zero());
+    assert!(clip.extract_root_motion(0.0, 5.0).is_zero());
+
+    let mut scene = Scene::new("no_root");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    scene.set_local_position(root, Vec3::new(2.0, 0.0, 0.0));
+    let mut animator = Animator::from_clip(clip);
+    animator.set_root_motion(true);
+    step_animator(&mut animator, &mut scene, root, 0.5);
+
+    assert!((scene.local_position(child).x - 2.0).abs() < 1e-4);
+    assert_eq!(scene.local_position(root), Vec3::new(2.0, 0.0, 0.0));
+    assert!(animator.root_motion_delta().is_zero());
+    assert!(animator.total_root_motion().is_zero());
+}
+
+#[test]
+fn non_looping_root_motion_clamps_at_the_end_and_resets() {
+    let clip = stride_clip(false);
+    let partial = clip.extract_root_motion(0.25, 0.75);
+    assert!((partial.position.x - 5.0).abs() < 1e-4);
+    let clamped = clip.extract_root_motion(0.5, 5.0);
+    assert!((clamped.position.x - 5.0).abs() < 1e-4);
+    assert!(clip.extract_root_motion(1.5, 2.0).is_zero());
+
+    let mut scene = Scene::new("non_loop");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    let mut animator = Animator::from_clip(stride_clip(false));
+    animator.set_root_motion(true);
+    step_animator(&mut animator, &mut scene, root, 0.5);
+    assert!((animator.total_root_motion().position.x - 5.0).abs() < 1e-4);
+    step_animator(&mut animator, &mut scene, root, 1.0);
+    assert!((animator.current_clip_time() - 1.0).abs() < 1e-4);
+    assert!((animator.total_root_motion().position.x - 10.0).abs() < 1e-3);
+    assert!((scene.local_position(child).x - 4.0).abs() < 1e-4);
+    step_animator(&mut animator, &mut scene, root, 0.5);
+    assert!((animator.root_motion_delta().position.x).abs() < 1e-4);
+    assert!((animator.total_root_motion().position.x - 10.0).abs() < 1e-3);
+
+    animator.reset_root_motion();
+    assert!(animator.total_root_motion().is_zero());
+    assert!(animator.root_motion_delta().is_zero());
+    assert!(animator.is_root_motion_enabled());
+}

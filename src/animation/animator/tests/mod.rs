@@ -4,7 +4,9 @@ use crate::core::{Entity, Scene};
 use crate::math::Vec3;
 
 mod clip_playback;
+mod layers;
 mod playback;
+mod root_motion;
 mod transitions;
 
 fn move_clip(name: &str, distance: f32, duration: f32, looped: bool) -> AnimationClip {

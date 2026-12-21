@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::animation::clip::AnimationClip;
+use crate::animation::layers::AnimationLayer;
+use crate::animation::root_motion::RootMotion;
 
 use super::controller::AnimatorController;
 use super::parameters::{AnimatorCondition, AnimatorParameterValue, ConditionMode};
@@ -28,6 +30,13 @@ pub struct Animator {
     /// [`Animator::play_clip`] and [`Animator::crossfade_to_clip`] update this field.
     #[serde(default)]
     pub start_clip: Option<String>,
+    /// Animation layers applied over the base pose in insertion order.
+    #[serde(default)]
+    pub layers: Vec<AnimationLayer>,
+    /// When true, direct clip playback extracts root motion from the active base clip and
+    /// strips tracks that target the root object from the posed transforms.
+    #[serde(default)]
+    pub root_motion_enabled: bool,
     #[serde(skip)]
     pub(super) params: HashMap<String, AnimatorParameterValue>,
     #[serde(skip)]
@@ -50,6 +59,12 @@ pub struct Animator {
     pub(super) clip_crossfade: Option<ClipCrossfade>,
     #[serde(skip)]
     pub(super) clip_started: bool,
+    #[serde(skip)]
+    pub(super) layer_times: BTreeMap<String, f32>,
+    #[serde(skip)]
+    pub(super) root_motion_delta: RootMotion,
+    #[serde(skip)]
+    pub(super) root_motion_total: RootMotion,
 }
 
 impl Animator {
@@ -62,6 +77,8 @@ impl Animator {
             speed: 1.0,
             clips: BTreeMap::new(),
             start_clip: None,
+            layers: Vec::new(),
+            root_motion_enabled: false,
             params: HashMap::new(),
             triggers: BTreeSet::new(),
             current_state: String::new(),
@@ -73,6 +90,9 @@ impl Animator {
             clip_time: 0.0,
             clip_crossfade: None,
             clip_started: false,
+            layer_times: BTreeMap::new(),
+            root_motion_delta: RootMotion::ZERO,
+            root_motion_total: RootMotion::ZERO,
         };
         animator.ensure_initialized();
         animator
@@ -140,11 +160,87 @@ impl Animator {
             self.current_clip = None;
             self.clip_time = 0.0;
             self.clip_crossfade = None;
+            self.root_motion_delta = RootMotion::ZERO;
+            self.root_motion_total = RootMotion::ZERO;
             if self.start_clip.as_deref() == Some(name) {
                 self.start_clip = None;
             }
         }
         removed
+    }
+
+    /// Adds or replaces an animation layer by name and resets its playback time to zero.
+    ///
+    /// Empty layer names become `"Layer"`. Weight and speed are clamped to their valid ranges.
+    /// Layers are applied in insertion order after the base animation.
+    pub fn add_layer(&mut self, mut layer: AnimationLayer) -> &mut Self {
+        let trimmed = layer.name.trim();
+        layer.name = if trimmed.is_empty() {
+            "Layer".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        layer.clip = layer.clip.trim().to_string();
+        layer.weight = layer.normalized_weight();
+        layer.speed = layer.normalized_speed();
+        let name = layer.name.clone();
+        if let Some(existing) = self.layers.iter_mut().find(|l| l.name == name) {
+            *existing = layer;
+        } else {
+            self.layers.push(layer);
+        }
+        self.layer_times.remove(&name);
+        self
+    }
+
+    /// Returns the layer named `name`, if present.
+    pub fn layer(&self, name: &str) -> Option<&AnimationLayer> {
+        self.layers.iter().find(|layer| layer.name == name)
+    }
+
+    /// Returns the layer named `name` mutably, if present.
+    pub fn layer_mut(&mut self, name: &str) -> Option<&mut AnimationLayer> {
+        self.layers.iter_mut().find(|layer| layer.name == name)
+    }
+
+    /// Removes the layer named `name` and its runtime playback time.
+    pub fn remove_layer(&mut self, name: &str) -> Option<AnimationLayer> {
+        let index = self.layers.iter().position(|layer| layer.name == name)?;
+        let removed = self.layers.remove(index);
+        self.layer_times.remove(name);
+        Some(removed)
+    }
+
+    /// Removes all layers and their runtime playback times.
+    pub fn clear_layers(&mut self) {
+        self.layers.clear();
+        self.layer_times.clear();
+    }
+
+    /// Sets the blend weight of the layer named `name` and returns true when it exists.
+    ///
+    /// Finite weights are clamped to `0.0..=1.0`; non-finite weights become `0.0`.
+    pub fn set_layer_weight(&mut self, name: &str, weight: f32) -> bool {
+        let Some(layer) = self.layers.iter_mut().find(|layer| layer.name == name) else {
+            return false;
+        };
+        layer.set_weight(weight);
+        true
+    }
+
+    /// Enables or disables the layer named `name` and returns true when it exists.
+    pub fn set_layer_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        let Some(layer) = self.layers.iter_mut().find(|layer| layer.name == name) else {
+            return false;
+        };
+        layer.enabled = enabled;
+        true
+    }
+
+    /// Playback time in seconds for the layer named `name`, or `None` when the layer has not
+    /// advanced or does not exist.
+    pub fn layer_time(&self, name: &str) -> Option<f32> {
+        self.layer_times.get(name).copied()
     }
 
     /// Returns the clip stored under `name`, if present.
@@ -167,6 +263,8 @@ impl Animator {
         // Direct clip playback takes over stepping, so a controller crossfade would only be
         // stale state that `is_crossfading` reports as active.
         self.crossfade = None;
+        self.root_motion_delta = RootMotion::ZERO;
+        self.root_motion_total = RootMotion::ZERO;
         true
     }
 
@@ -205,6 +303,8 @@ impl Animator {
         self.clip_started = true;
         self.start_clip = Some(name.to_string());
         self.crossfade = None;
+        self.root_motion_delta = RootMotion::ZERO;
+        self.root_motion_total = RootMotion::ZERO;
         true
     }
 
@@ -220,7 +320,52 @@ impl Animator {
         self.clip_started = true;
         self.start_clip = None;
         self.crossfade = None;
+        self.root_motion_delta = RootMotion::ZERO;
+        self.root_motion_total = RootMotion::ZERO;
         was_active
+    }
+
+    /// Enables or disables root-motion extraction for direct clip playback.
+    ///
+    /// Disabling clears [`Animator::root_motion_delta`] and [`Animator::total_root_motion`].
+    pub fn set_root_motion(&mut self, enabled: bool) -> &mut Self {
+        self.root_motion_enabled = enabled;
+        if !enabled {
+            self.root_motion_delta = RootMotion::ZERO;
+            self.root_motion_total = RootMotion::ZERO;
+        }
+        self
+    }
+
+    /// True when root-motion extraction is enabled.
+    pub fn is_root_motion_enabled(&self) -> bool {
+        self.root_motion_enabled
+    }
+
+    /// Root-motion delta extracted during the most recent [`step_animator`] call.
+    ///
+    /// [`step_animator`]: crate::animation::animator::step_animator
+    pub fn root_motion_delta(&self) -> RootMotion {
+        self.root_motion_delta
+    }
+
+    /// Root-motion delta accumulated since creation, the last clip change, or the last reset.
+    pub fn total_root_motion(&self) -> RootMotion {
+        self.root_motion_total
+    }
+
+    /// Returns the accumulated root motion and clears the accumulated and per-step deltas.
+    pub fn take_root_motion(&mut self) -> RootMotion {
+        let total = self.root_motion_total;
+        self.root_motion_delta = RootMotion::ZERO;
+        self.root_motion_total = RootMotion::ZERO;
+        total
+    }
+
+    /// Clears the per-step and accumulated root-motion deltas without changing the enabled flag.
+    pub fn reset_root_motion(&mut self) {
+        self.root_motion_delta = RootMotion::ZERO;
+        self.root_motion_total = RootMotion::ZERO;
     }
 
     /// Name of the clip currently played by direct clip playback, if any.

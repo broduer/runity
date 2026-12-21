@@ -1,4 +1,5 @@
-//! Animates an imported OBJ mesh with an external animation clip and writes a frame image.
+//! Animates an imported OBJ mesh with an external base clip plus a masked layer clip and
+//! writes a frame image.
 //!
 //! Run with: `cargo run --example animated_mesh`
 
@@ -42,7 +43,21 @@ fn main() -> Result<(), String> {
     let clip_path = out_dir.join("imported_bob.clip.json");
     save_animation_clip(&clip, &clip_path)?;
 
-    // The scene references the imported mesh and the external clip by asset path.
+    // The layered clip drives only rotation. It sits above the base clip with weight 0.5, so
+    // its twist blends with the base yaw while the base position and scale tracks stay intact.
+    let mut twist = AnimationClip::new("ImportedLayerTwist").with_looped(true);
+    twist.add_track(AnimationTrack::rotation(
+        "",
+        vec![
+            QuatKey::smooth(0.0, Quat::from_euler(Vec3::ZERO)),
+            QuatKey::smooth(0.5, Quat::from_euler(Vec3::new(0.0, 45.0, 0.0))),
+            QuatKey::smooth(1.0, Quat::from_euler(Vec3::ZERO)),
+        ],
+    ));
+    let layer_clip_path = out_dir.join("imported_layer.clip.json");
+    save_animation_clip(&twist, &layer_clip_path)?;
+
+    // The scene references the imported mesh, the base clip, and the layer clip by asset path.
     let mesh_path = root.join("tests/fixtures/obj/cube.obj");
     let mut scene = Scene::new("AnimatedMeshScene");
     let object = scene.create_game_object("Animated Imported Cube");
@@ -52,6 +67,18 @@ fn main() -> Result<(), String> {
             mesh_path.to_string_lossy().replace('\\', "/"),
         ));
         obj.add(ExternalAnimationClip::new("imported_bob.clip.json"));
+        obj.add(
+            ExternalAnimationClip::new("imported_layer.clip.json")
+                .with_name("ImportedLayerTwist")
+                .with_play_on_load(false),
+        );
+        let mut animator = Animator::new(AnimatorController::new("LayeredClipPlayer"));
+        animator.add_layer(
+            AnimationLayer::new("TwistLayer", "ImportedLayerTwist")
+                .with_mask([""])
+                .with_weight(0.5),
+        );
+        obj.add(animator);
     }
     let scene_path = out_dir.join("scene.scene.json");
     scene.save(&scene_path)?;
@@ -66,13 +93,20 @@ fn main() -> Result<(), String> {
         .get(loaded_object)
         .and_then(|obj| obj.get::<Animator>())
         .ok_or_else(|| "external clip did not attach an Animator".to_string())?;
+    let loaded_layer = loaded_animator
+        .layer("TwistLayer")
+        .ok_or_else(|| "TwistLayer missing after scene load".to_string())?;
     println!(
-        "loaded clip '{}' on imported mesh, current clip = {:?}",
+        "loaded base clip '{}' on imported mesh, current clip = {:?}",
         loaded_animator
             .clip("ImportedBob")
             .map(|clip| clip.name.as_str())
             .unwrap_or("missing"),
         loaded_animator.current_clip()
+    );
+    println!(
+        "loaded layer '{}' with clip '{}', weight {:.2}, mask {:?}",
+        loaded_layer.name, loaded_layer.clip, loaded_layer.weight, loaded_layer.mask
     );
 
     let mut engine = Engine::with_scene(loaded);
@@ -101,21 +135,29 @@ fn main() -> Result<(), String> {
     let position = engine.scene.local_position(object);
     let rotation = engine.scene.local_euler_angles(object);
     let scale = engine.scene.local_scale(object);
+    let layer = animator
+        .layer("TwistLayer")
+        .ok_or_else(|| "TwistLayer missing after update".to_string())?;
     println!(
-        "clip {} at {:.2}s: pos=({:.2}, {:.2}, {:.2}), yaw={:.1}, scale={:.2}",
+        "clip {} at {:.2}s with layer '{}' (weight {:.2}): pos=({:.2}, {:.2}, {:.2}), yaw={:.1}, scale={:.2}",
         animator.current_clip().unwrap_or("none"),
         animator.current_clip_time(),
+        layer.name,
+        layer.weight,
         position.x,
         position.y,
         position.z,
         rotation.y,
         scale.x
     );
+    // Base-only yaw at 0.4 s is 8.8 degrees; the 0.5-weight twist layer raises it above 10.
     if animator.current_clip() != Some("ImportedBob")
         || animator.current_clip_time() >= 1.0
         || position.y <= 0.01
+        || rotation.y <= 10.0
+        || layer.weight != 0.5
     {
-        return Err("imported mesh did not animate or loop from its external clip".to_string());
+        return Err("imported mesh did not animate, loop, or blend its layer clip".to_string());
     }
 
     let image = engine.render(640, 400)?;

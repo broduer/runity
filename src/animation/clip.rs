@@ -1,11 +1,14 @@
 //! Animation clips: keyed tracks that target objects by hierarchy path.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Entity, Scene};
 use crate::math::{Quat, Vec3};
 
 use super::curve::TangentMode;
+use super::root_motion::RootMotion;
 
 /// Resolves a path relative to `root` inside a scene.
 ///
@@ -519,6 +522,182 @@ impl AnimationClip {
         }
     }
 
+    /// Samples this clip at the normalized time `time`, applying only tracks whose target is in
+    /// `allowed` (when present) and skipping root-motion tracks (root position, rotation and Euler
+    /// channels) when `skip_root` is true. Root scale tracks still apply.
+    pub(crate) fn evaluate_filtered(
+        &self,
+        scene: &mut Scene,
+        root_entity: Entity,
+        time: f32,
+        allowed: Option<&BTreeSet<Entity>>,
+        skip_root: bool,
+    ) {
+        if !scene.contains(root_entity) {
+            return;
+        }
+        let t = self.normalize_time(time);
+        for track in &self.tracks {
+            let Some(target) = resolve_entity_path(scene, root_entity, &track.path) else {
+                continue;
+            };
+            if skip_root
+                && target == root_entity
+                && matches!(
+                    track.kind,
+                    TrackKind::Position | TrackKind::Rotation | TrackKind::Euler
+                )
+            {
+                continue;
+            }
+            if let Some(allowed) = allowed {
+                if !allowed.contains(&target) {
+                    continue;
+                }
+            }
+            if let Some(value) = track.evaluate(t) {
+                track.apply(value, scene, target);
+            }
+        }
+    }
+
+    /// True when the clip has a non-empty position, rotation or Euler track on the root path
+    /// (empty, `"."`, or `"/"`).
+    pub fn has_root_track(&self) -> bool {
+        self.has_root_track_for(None)
+    }
+
+    pub(crate) fn has_root_track_for(&self, root_name: Option<&str>) -> bool {
+        self.tracks.iter().any(|track| {
+            if !matches!(
+                track.kind,
+                TrackKind::Position | TrackKind::Rotation | TrackKind::Euler
+            ) || !is_root_track_path(&track.path, root_name)
+            {
+                return false;
+            }
+            match track.kind {
+                TrackKind::Rotation => !track.quat_keys.is_empty(),
+                _ => !track.vec3_keys.is_empty(),
+            }
+        })
+    }
+
+    /// Extracts root motion from the clip's root position and rotation tracks between clip
+    /// times `from` and `to`.
+    ///
+    /// A root track is a position, rotation or Euler track whose path targets the clip root
+    /// (`""`, `"."` or `"/"`). The returned translation is the accumulated root position delta
+    /// and the returned rotation is the accumulated local rotation delta. For looping clips the
+    /// range wraps across loop boundaries and each loop contributes its own motion without a
+    /// jump from the clip end back to the clip start. For non-looping clips times clamp to the
+    /// clip duration. A clip without root tracks returns [`RootMotion::ZERO`].
+    pub fn extract_root_motion(&self, from: f32, to: f32) -> RootMotion {
+        self.extract_root_motion_for(from, to, None)
+    }
+
+    pub(crate) fn extract_root_motion_for(
+        &self,
+        from: f32,
+        to: f32,
+        root_name: Option<&str>,
+    ) -> RootMotion {
+        let dur = self.duration();
+        if dur <= 0.0
+            || !from.is_finite()
+            || !to.is_finite()
+            || to <= from
+            || !self.has_root_track_for(root_name)
+        {
+            return RootMotion::ZERO;
+        }
+        if !self.looped {
+            let start = from.clamp(0.0, dur);
+            let end = to.clamp(0.0, dur);
+            if end <= start {
+                return RootMotion::ZERO;
+            }
+            return self.root_segment_delta(start, end, root_name);
+        }
+        let mut cur = from.rem_euclid(dur);
+        let mut remaining = to - from;
+        let mut total = RootMotion::ZERO;
+        let mut guard = 0u32;
+        while remaining > 1e-7 && guard < 100_000 {
+            let available = (dur - cur).max(0.0);
+            let step = remaining.min(available);
+            if step > 0.0 {
+                let end = cur + step;
+                total = total.then(self.root_segment_delta(cur, end, root_name));
+                remaining -= step;
+                cur = end;
+            }
+            if remaining > 1e-7 {
+                if cur >= dur - 1e-7 {
+                    cur = 0.0;
+                } else {
+                    break;
+                }
+            }
+            guard += 1;
+        }
+        total
+    }
+
+    fn root_pose_at(&self, time: f32, root_name: Option<&str>) -> (Option<Vec3>, Option<Quat>) {
+        if !time.is_finite() {
+            return (None, None);
+        }
+        let mut position = None;
+        let mut rotation = None;
+        for track in &self.tracks {
+            if !is_root_track_path(&track.path, root_name) {
+                continue;
+            }
+            match track.kind {
+                TrackKind::Position => {
+                    if let Some(value) = sample_vec3(&track.vec3_keys, time) {
+                        if value.is_finite() {
+                            position = Some(value);
+                        }
+                    }
+                }
+                TrackKind::Rotation => {
+                    if let Some(value) = sample_quat(&track.quat_keys, time) {
+                        if value.is_finite() {
+                            rotation = Some(value);
+                        }
+                    }
+                }
+                TrackKind::Euler => {
+                    if let Some(value) = sample_vec3(&track.vec3_keys, time) {
+                        if value.is_finite() {
+                            rotation = Some(Quat::from_euler(value));
+                        }
+                    }
+                }
+                TrackKind::Scale => {}
+            }
+        }
+        (position, rotation)
+    }
+
+    fn root_segment_delta(&self, from: f32, to: f32, root_name: Option<&str>) -> RootMotion {
+        let (from_position, from_rotation) = self.root_pose_at(from, root_name);
+        let (to_position, to_rotation) = self.root_pose_at(to, root_name);
+        let position = match (from_position, to_position) {
+            (Some(from), Some(to)) if from.is_finite() && to.is_finite() => to - from,
+            _ => Vec3::ZERO,
+        };
+        let rotation = match (from_rotation, to_rotation) {
+            (Some(from), Some(to)) if from.is_finite() && to.is_finite() => {
+                (to * from.inverse()).normalized()
+            }
+            _ => Quat::IDENTITY,
+        };
+        RootMotion { position, rotation }
+    }
+
     /// Entities touched by this clip's tracks when rooted at `root_entity`.
     pub fn affected_entities(&self, scene: &Scene, root_entity: Entity) -> Vec<Entity> {
         let mut out = Vec::new();
@@ -542,6 +721,24 @@ impl AnimationClip {
             .filter(|e| e.time.is_finite() && e.time > from + 1e-6 && e.time <= to + 1e-6)
             .cloned()
             .collect()
+    }
+}
+
+fn is_root_track_path(path: &str, root_name: Option<&str>) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
+        return true;
+    }
+    let mut segments = trimmed.split('/').filter(|s| !s.is_empty() && *s != ".");
+    let Some(first) = segments.next() else {
+        return true;
+    };
+    if segments.next().is_some() {
+        return false;
+    }
+    match root_name {
+        Some(name) => first == name,
+        None => false,
     }
 }
 

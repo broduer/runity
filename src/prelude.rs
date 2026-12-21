@@ -18,8 +18,8 @@ pub use crate::ai::{
 };
 pub use crate::animation::{
     load_animation_clip, save_animation_clip, AnimationClip, AnimationCommands, AnimationCurve,
-    AnimationEvent, Animator, AnimatorController, ExternalAnimationClip, Keyframe,
-    PlayableDirector, TimelineAsset, TimelineTrack,
+    AnimationEvent, AnimationLayer, Animator, AnimatorController, ExternalAnimationClip, Keyframe,
+    PlayableDirector, RootMotion, TimelineAsset, TimelineTrack,
 };
 pub use crate::assets::{
     load_obj, Asset, AssetBundle, AssetDatabase, AssetId, ExternalMesh, ObjModel, ProjectSettings,

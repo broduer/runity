@@ -1,9 +1,16 @@
-use crate::animation::clip::{collect_events_advanced, AnimationClip, AnimationEvent};
+use std::collections::BTreeSet;
+
+use crate::animation::clip::{
+    collect_events_advanced, resolve_entity_path, AnimationClip, AnimationEvent,
+};
+use crate::animation::root_motion::RootMotion;
 use crate::core::{Entity, Scene};
 
 use super::component::Animator;
 use super::parameters::AnimatorCondition;
-use super::pose::{apply_blended_pose, Crossfade};
+use super::pose::{
+    apply_blended_pose, apply_blended_pose_stripping_root, apply_layer_pose, Crossfade,
+};
 
 fn advance_time(
     clip: Option<&AnimationClip>,
@@ -61,12 +68,20 @@ fn step_clip_playback(
         animator.clip_crossfade = None;
         return events;
     };
-    let (time, advanced_events) = advance_time(
-        Some(&current_clip),
-        animator.clip_time,
-        delta_time * anim_speed,
-    );
+    let advance = delta_time * anim_speed;
+    let (time, advanced_events) = advance_time(Some(&current_clip), animator.clip_time, advance);
     events.extend(advanced_events);
+
+    if animator.root_motion_enabled {
+        let root_name = scene.get(root_entity).map(|object| object.name.clone());
+        let delta = current_clip.extract_root_motion_for(
+            animator.clip_time,
+            animator.clip_time + advance,
+            root_name.as_deref(),
+        );
+        animator.root_motion_delta = delta;
+        animator.root_motion_total = animator.root_motion_total.then(delta);
+    }
 
     let mut crossfade = animator.clip_crossfade.take();
     let from_missing = crossfade
@@ -96,15 +111,29 @@ fn step_clip_playback(
         } else {
             (cf.elapsed / cf.duration).clamp(0.0, 1.0)
         };
-        apply_blended_pose(
-            scene,
-            root_entity,
-            &animator.clips[&cf.from_clip],
-            cf.from_time,
-            &current_clip,
-            time,
-            alpha,
-        );
+        if animator.root_motion_enabled {
+            apply_blended_pose_stripping_root(
+                scene,
+                root_entity,
+                &animator.clips[&cf.from_clip],
+                cf.from_time,
+                &current_clip,
+                time,
+                alpha,
+            );
+        } else {
+            apply_blended_pose(
+                scene,
+                root_entity,
+                &animator.clips[&cf.from_clip],
+                cf.from_time,
+                &current_clip,
+                time,
+                alpha,
+            );
+        }
+    } else if animator.root_motion_enabled {
+        current_clip.evaluate_filtered(scene, root_entity, time, None, true);
     } else {
         current_clip.evaluate(scene, root_entity, time);
     }
@@ -113,41 +142,14 @@ fn step_clip_playback(
     events
 }
 
-/// Advances one animator by `dt`, applies its pose to the scene and returns the events fired.
-///
-/// The animator is attached to `root_entity`; clip track paths resolve relative to that object.
-/// Direct clip playback (started with [`Animator::play_clip`] or
-/// [`Animator::crossfade_to_clip`], or by an [`Animator::start_clip`] set from a loaded asset)
-/// takes priority while a clip is active. Otherwise the controller state machine advances.
-/// Inactive objects, disabled animators, and invalid `dt` values do not advance.
-pub fn step_animator(
+fn step_controller_playback(
     animator: &mut Animator,
     scene: &mut Scene,
     root_entity: Entity,
-    dt: f32,
+    delta_time: f32,
+    anim_speed: f32,
 ) -> Vec<AnimationEvent> {
     let mut events = Vec::new();
-    if !animator.enabled || !scene.contains(root_entity) || !scene.is_active(root_entity) {
-        return events;
-    }
-    animator.ensure_initialized();
-    let delta_time = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
-    let anim_speed = if animator.speed.is_finite() {
-        animator.speed.max(0.0)
-    } else {
-        0.0
-    };
-    if !animator.clip_started {
-        animator.clip_started = true;
-        if animator.current_clip.is_none() {
-            if let Some(name) = animator.start_clip.clone() {
-                let _ = animator.play_clip(&name);
-            }
-        }
-    }
-    if animator.current_clip.is_some() || animator.clip_crossfade.is_some() {
-        return step_clip_playback(animator, scene, root_entity, delta_time, anim_speed);
-    }
     let controller = animator.controller.clone();
     let Some(current) = controller.state(&animator.current_state).cloned() else {
         return events;
@@ -278,6 +280,119 @@ pub fn step_animator(
         }
         animator.crossfade = crossfade;
     }
+    events
+}
+
+fn step_layers(
+    animator: &mut Animator,
+    scene: &mut Scene,
+    root_entity: Entity,
+    delta_time: f32,
+    anim_speed: f32,
+) -> Vec<AnimationEvent> {
+    let mut events = Vec::new();
+    let layers = animator.layers.clone();
+    for layer in layers {
+        if !layer.enabled {
+            continue;
+        }
+        let Some(clip) = animator.clips.get(&layer.clip).cloned() else {
+            continue;
+        };
+        let previous = animator
+            .layer_times
+            .get(&layer.name)
+            .copied()
+            .unwrap_or(0.0);
+        let speed = layer.normalized_speed();
+        let (time, advanced) = advance_time(Some(&clip), previous, delta_time * anim_speed * speed);
+        events.extend(advanced);
+        animator.layer_times.insert(layer.name.clone(), time);
+
+        let weight = layer.normalized_weight();
+        if weight <= 0.0 {
+            continue;
+        }
+        let mask = if layer.mask.is_empty() {
+            None
+        } else {
+            let mut entities = BTreeSet::new();
+            for path in &layer.mask {
+                if let Some(entity) = resolve_entity_path(scene, root_entity, path) {
+                    entities.insert(entity);
+                }
+            }
+            if entities.is_empty() {
+                continue;
+            }
+            Some(entities)
+        };
+        apply_layer_pose(scene, root_entity, &clip, time, mask.as_ref(), weight);
+    }
+    events
+}
+
+/// Advances one animator by `dt`, applies its pose to the scene and returns the events fired.
+///
+/// The animator is attached to `root_entity`; clip track paths resolve relative to that object.
+/// Direct clip playback (started with [`Animator::play_clip`] or
+/// [`Animator::crossfade_to_clip`], or by an [`Animator::start_clip`] set from a loaded asset)
+/// takes priority while a clip is active. Otherwise the controller state machine advances.
+/// Enabled animation layers then blend their masked clips over the base pose in insertion order.
+/// When [`Animator::root_motion_enabled`] is true, direct clip playback extracts root motion and
+/// strips root tracks from the posed transforms. Inactive objects, disabled animators, and
+/// invalid `dt` values do not advance.
+pub fn step_animator(
+    animator: &mut Animator,
+    scene: &mut Scene,
+    root_entity: Entity,
+    dt: f32,
+) -> Vec<AnimationEvent> {
+    let mut events = Vec::new();
+    if !animator.enabled || !scene.contains(root_entity) || !scene.is_active(root_entity) {
+        animator.root_motion_delta = RootMotion::ZERO;
+        return events;
+    }
+    animator.ensure_initialized();
+    let delta_time = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let anim_speed = if animator.speed.is_finite() {
+        animator.speed.max(0.0)
+    } else {
+        0.0
+    };
+    animator.root_motion_delta = RootMotion::ZERO;
+    if !animator.clip_started {
+        animator.clip_started = true;
+        if animator.current_clip.is_none() {
+            if let Some(name) = animator.start_clip.clone() {
+                let _ = animator.play_clip(&name);
+            }
+        }
+    }
+    if animator.current_clip.is_some() || animator.clip_crossfade.is_some() {
+        events.extend(step_clip_playback(
+            animator,
+            scene,
+            root_entity,
+            delta_time,
+            anim_speed,
+        ));
+    } else {
+        events.extend(step_controller_playback(
+            animator,
+            scene,
+            root_entity,
+            delta_time,
+            anim_speed,
+        ));
+    }
+    events.extend(step_layers(
+        animator,
+        scene,
+        root_entity,
+        delta_time,
+        anim_speed,
+    ));
     events
 }
 

@@ -1010,6 +1010,18 @@ impl Engine {
                 AnimationCommand::StopClip { .. } => {
                     animator.stop_clip();
                 }
+                AnimationCommand::SetLayerWeight { layer, weight, .. } => {
+                    animator.set_layer_weight(&layer, weight);
+                }
+                AnimationCommand::SetLayerEnabled { layer, enabled, .. } => {
+                    animator.set_layer_enabled(&layer, enabled);
+                }
+                AnimationCommand::SetRootMotion { enabled, .. } => {
+                    animator.set_root_motion(enabled);
+                }
+                AnimationCommand::ResetRootMotion { .. } => {
+                    animator.reset_root_motion();
+                }
             }
         }
     }
