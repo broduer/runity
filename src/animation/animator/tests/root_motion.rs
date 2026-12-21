@@ -399,3 +399,104 @@ fn state_machine_transition_blends_root_motion() {
     assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
     assert!(animator.root_motion_delta().is_zero());
 }
+
+#[test]
+fn tiny_root_motion_is_queued_and_sliced() {
+    let mut clip = AnimationClip::new("Tiny").with_looped(true);
+    clip.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(0.0004, 0.0, 0.0)),
+        ],
+    ));
+    clip.add_track(AnimationTrack::rotation(
+        "",
+        vec![
+            QuatKey::linear(0.0, Quat::IDENTITY),
+            QuatKey::linear(1.0, Quat::from_euler(Vec3::new(0.0, 0.1, 0.0))),
+        ],
+    ));
+    let mut scene = Scene::new("tiny_root");
+    let root = scene.create_game_object("Root");
+    let mut animator = Animator::from_clip(clip);
+    animator.set_root_motion(true);
+
+    step_animator(&mut animator, &mut scene, root, 0.001);
+    let delta = animator.root_motion_delta();
+    let quaternion_offset =
+        delta.rotation.x.abs() + delta.rotation.y.abs() + delta.rotation.z.abs();
+    assert!(delta.position.x > 0.0 && delta.position.x < 1e-6);
+    assert!(quaternion_offset > 0.0);
+    assert!(delta.is_zero(), "tiny delta is below the tolerance helper");
+    assert!(delta.has_motion());
+    assert!(animator.root_motion_pending_time > 0.0);
+
+    let slice = animator.take_root_motion_slice(0.001);
+    let slice_offset = slice.rotation.x.abs() + slice.rotation.y.abs() + slice.rotation.z.abs();
+    assert!((slice.position.x - delta.position.x).abs() < 1e-10);
+    assert!(slice_offset > 0.0);
+    assert!(!animator.total_root_motion().has_motion());
+    assert_eq!(animator.root_motion_pending_time, 0.0);
+    assert!(animator.take_root_motion_slice(0.001).is_zero());
+}
+
+#[test]
+fn slice_guards_and_clear_paths_reset_pending_time() {
+    let mut scene = Scene::new("root_guards");
+    let root = scene.create_game_object("Root");
+    let mut animator = Animator::from_clip(stride_clip(true));
+    animator.add_clip_named("Other", stride_clip(true));
+    animator.set_root_motion(true);
+
+    {
+        let mut queue_one_frame = |animator: &mut Animator| {
+            step_animator(animator, &mut scene, root, 0.25);
+            assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+        };
+
+        queue_one_frame(&mut animator);
+        assert!(animator.take_root_motion_slice(0.0).is_zero());
+        assert!(animator.take_root_motion_slice(-0.125).is_zero());
+        assert!(animator.take_root_motion_slice(f32::NAN).is_zero());
+        assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+        animator.root_motion_pending_time = f32::NAN;
+        let slice = animator.take_root_motion_slice(0.125);
+        assert!((slice.position.x - 2.5).abs() < 1e-4);
+        assert!(!animator.total_root_motion().has_motion());
+        assert_eq!(animator.root_motion_pending_time, 0.0);
+
+        queue_one_frame(&mut animator);
+        assert!(animator.play_clip("Other"));
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        queue_one_frame(&mut animator);
+        assert!(animator.crossfade_to_clip("Stride", 1.0));
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        queue_one_frame(&mut animator);
+        assert!(animator.stop_clip());
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        assert!(animator.play_clip("Stride"));
+        queue_one_frame(&mut animator);
+        animator.set_root_motion(false);
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        animator.set_root_motion(true);
+        queue_one_frame(&mut animator);
+        let taken = animator.take_root_motion();
+        assert!((taken.position.x - 2.5).abs() < 1e-4);
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        assert!(animator.play_clip("Other"));
+        queue_one_frame(&mut animator);
+        assert!(animator.remove_clip("Other").is_some());
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+
+        assert!(animator.play_clip("Stride"));
+        queue_one_frame(&mut animator);
+        animator.reset_root_motion();
+        assert!(animator.take_root_motion_slice(0.125).is_zero());
+    }
+}

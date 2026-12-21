@@ -1080,7 +1080,7 @@ impl Engine {
         else {
             return;
         };
-        if delta.is_zero() {
+        if !delta.has_motion() {
             return;
         }
         let rotation = self.scene.rotation(scene_entity);

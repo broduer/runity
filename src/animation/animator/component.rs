@@ -376,6 +376,9 @@ impl Animator {
     /// Root-motion delta extracted during the most recent [`step_animator`] call for direct
     /// clip playback or the active controller state.
     ///
+    /// A full slice consumption through the engine clears this delta; a partial slice leaves it
+    /// unchanged while reducing [`Animator::total_root_motion`].
+    ///
     /// [`step_animator`]: crate::animation::animator::step_animator
     pub fn root_motion_delta(&self) -> RootMotion {
         self.root_motion_delta
@@ -404,21 +407,52 @@ impl Animator {
         self.clear_root_motion();
     }
 
+    /// Records the delta extracted by one [`step_animator`] call and adds its scaled time `dt`
+    /// to the pending root-motion queue. Exact neutral deltas do not extend pending time.
+    ///
+    /// [`step_animator`]: crate::animation::animator::step_animator
+    pub(super) fn record_root_motion(&mut self, delta: RootMotion, dt: f32) {
+        if !self.root_motion_enabled {
+            return;
+        }
+        self.root_motion_delta = delta;
+        if !delta.has_motion() {
+            return;
+        }
+        self.root_motion_total = self.root_motion_total.then(delta);
+        if dt.is_finite() && dt > 0.0 {
+            self.root_motion_pending_time += dt;
+            if !self.root_motion_pending_time.is_finite() {
+                self.root_motion_pending_time = 0.0;
+            }
+        }
+    }
+
     /// Removes a slice of accumulated root motion for one application step of duration `dt`.
     ///
     /// The slice covers `min(dt, pending_time) / pending_time` of the accumulated translation
     /// and rotation. A full consumption clears the per-step delta and accumulated motion; a
     /// partial consumption leaves the remainder for later steps. Non-positive or non-finite
-    /// `dt` leaves the pending motion unchanged.
+    /// `dt` leaves the pending motion unchanged. Pending motion without usable pending time is
+    /// consumed as one full slice.
     pub(crate) fn take_root_motion_slice(&mut self, dt: f32) -> RootMotion {
-        if self.root_motion_pending_time <= 0.0 || self.root_motion_total.is_zero() {
+        if !self.root_motion_total.has_motion() {
             self.root_motion_pending_time = 0.0;
             return RootMotion::ZERO;
         }
         if !dt.is_finite() || dt <= 0.0 {
             return RootMotion::ZERO;
         }
-        let fraction = (dt / self.root_motion_pending_time).clamp(0.0, 1.0);
+        let pending = self.root_motion_pending_time;
+        if !pending.is_finite() || pending <= 0.0 {
+            let delta = self.root_motion_total;
+            self.clear_root_motion();
+            return delta;
+        }
+        let fraction = (dt / pending).clamp(0.0, 1.0);
+        if fraction <= 0.0 {
+            return RootMotion::ZERO;
+        }
         if fraction >= 1.0 - 1e-6 {
             let delta = self.root_motion_total;
             self.clear_root_motion();
@@ -430,7 +464,7 @@ impl Animator {
             position: total.position - slice.position,
             rotation: (total.rotation * slice.rotation.inverse()).normalized(),
         };
-        self.root_motion_pending_time = (self.root_motion_pending_time - dt).max(0.0);
+        self.root_motion_pending_time = (pending - dt).max(0.0);
         slice
     }
 

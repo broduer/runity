@@ -36,6 +36,18 @@ impl RootMotion {
         self.position.magnitude() < 1e-6 && self.rotation.angle(Quat::IDENTITY) < 1e-3
     }
 
+    /// Returns true when the delta is not the exact neutral value (zero translation and identity
+    /// rotation, including the negated identity quaternion).
+    pub(crate) fn has_motion(self) -> bool {
+        self.position.x != 0.0
+            || self.position.y != 0.0
+            || self.position.z != 0.0
+            || self.rotation.x != 0.0
+            || self.rotation.y != 0.0
+            || self.rotation.z != 0.0
+            || (self.rotation.w != 1.0 && self.rotation.w != -1.0)
+    }
+
     /// Blends two deltas: `from` at `alpha = 0` to `to` at `alpha = 1`.
     ///
     /// Non-finite alpha values behave like `0.0`.
@@ -52,8 +64,10 @@ impl RootMotion {
     }
 
     /// Returns this delta scaled by `factor`: translation is multiplied by `factor` and the
-    /// rotation covers that fraction of the rotation angle. Non-finite factors are treated as
-    /// `0.0`.
+    /// rotation is raised to `factor`, so fractional factors rotate by that fraction of the
+    /// angle and factors above `1.0` extrapolate it. Negative factors reverse the translation
+    /// and rotate by the negative fraction of the angle. Non-finite factors return
+    /// [`RootMotion::ZERO`].
     pub fn scaled(self, factor: f32) -> RootMotion {
         let factor = if factor.is_finite() { factor } else { 0.0 };
         RootMotion {
@@ -90,8 +104,8 @@ pub(crate) fn quat_power(q: Quat, power: f32) -> Quat {
         return Quat::IDENTITY;
     }
     let axis = Vec3::new(q.x / sin_half, q.y / sin_half, q.z / sin_half);
-    let angle_deg = 2.0 * w.acos() * Mathf::RAD2DEG;
-    Quat::from_axis_angle(axis, angle_deg * (power % 360.0))
+    let angle_deg = (2.0 * w.acos() * Mathf::RAD2DEG * power) % 360.0;
+    Quat::from_axis_angle(axis, angle_deg)
 }
 
 #[cfg(test)]
@@ -118,6 +132,22 @@ mod tests {
         let combined = quarter.then(rest);
         assert!((combined.position.x - 10.0).abs() < 1e-4);
         assert!((combined.rotation.angle(Quat::IDENTITY) - 90.0).abs() < 1e-2);
+
+        let doubled = total.scaled(2.0);
+        assert!((doubled.position.x - 20.0).abs() < 1e-4);
+        assert!((doubled.rotation.angle(Quat::IDENTITY) - 180.0).abs() < 1e-2);
+        let reversed = total.scaled(-0.5);
+        assert!((reversed.position.x + 5.0).abs() < 1e-4);
+        assert!((reversed.rotation.angle(Quat::IDENTITY) - 45.0).abs() < 1e-2);
         assert!(total.scaled(f32::NAN).is_zero());
+        assert!(!RootMotion::ZERO.has_motion());
+        assert!(
+            RootMotion {
+                rotation: Quat::new(0.0, 0.0, 0.0, -1.0),
+                ..RootMotion::ZERO
+            }
+            .has_motion()
+                == false
+        );
     }
 }
