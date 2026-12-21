@@ -240,9 +240,10 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 - Create: `src/ecs/mod.rs`
 
 **Interfaces:**
-- `EcsEntity { index, generation }`, `EcsWorld` (`spawn`, `spawn_batch`, `despawn`, `exists`, `alive_count`, `insert`, `remove`, `get`, `get_mut`, `has`, `for_each_mut`, `for_each`, `for_each2_mut`, `for_each2`, `for_each3_mut`, `insert_resource`, `resource`, `resource_mut`, `add_system`, `run_systems`), `SystemStage` alias; stale entity handles never access reused slots.
+- `EcsEntity { index, generation }`, `EcsWorld` (`spawn`, `spawn_batch`, `despawn`, `exists`, `alive_count`, `insert`, `remove`, `get`, `get_mut`, `has`, `for_each_mut`, `for_each`, `for_each2_mut`, `for_each2`, `for_each3_mut`, `insert_resource`, `resource`, `resource_mut`, `add_system`, `add_named_system`, `run_systems`, `run_stage`), `SystemStage` alias, stage constants `STAGE_INIT`, `STAGE_UPDATE`, `STAGE_FIXED_UPDATE`, `STAGE_LATE_UPDATE`, `SceneLink { entity }`, `EcsTime { delta_time, frame_delta_time, time, fixed_delta_time, fixed_time }`; stale entity handles never access reused slots.
+- `Engine` integration: `Engine::ecs`, `spawn_ecs_object`, `link_ecs_entity`, `despawn_ecs_object`, `ecs_scene_entity`, `ecs_scene_mut`, `scene_ecs_entity`, `sync_ecs_to_scene`, `sync_scene_to_ecs`; linked entities use core `Transform` for local TRS and scene objects keep rendering/physics components.
 
-- [x] **Step 1:** Tests: spawn/despawn generations, stale handles, components/resources, query callbacks visit exactly matching entities, systems run in order and share resources, remove last component.
+- [x] **Step 1:** Tests: spawn/despawn generations, stale handles, components/resources, query callbacks visit exactly matching entities, systems run in order and share resources, remove last component; engine stage order with `EcsTime`, transform bridge to scene and rendering, physics pose sync back to ECS, link cleanup both directions, relinking and plain system-spawned entities.
 - [x] **Step 2:** Implement storage/query engine and scheduler.
 - [x] **Step 3:** Verify with `cargo test --lib ecs`.
 
@@ -269,8 +270,8 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 
 **Interfaces:**
 - `Behaviour` trait callbacks: `awake`, `on_enable`, `start`, `update`, `fixed_update`, `late_update`, `on_disable`, `on_destroy`, `on_collision_enter/exit`, `on_trigger_enter/exit`, `on_collision_enter_2d/on_trigger_enter_2d`, `on_animation_event`, `on_ui_event`, `on_rpc`, `on_application_quit`.
-- `Engine { scene, time, input, assets, prefs, events, rng, audio, render_settings, physics_settings, physics2d_settings, ui, network, logs }` with private `scripts`, `coroutines`, runtimes; constructors `new`, `with_scene`; `add_behaviour`, `remove_behaviour`, `start_coroutine`, `stop_coroutine`, `destroy`, `instantiate`, `create_primitive`, `create_camera`, `create_light`, `active_camera`, `render_cameras`, `render` (all active enabled cameras in ascending `Camera::depth` order, composited by viewport with depth-tested UI and a final overlay pass; active-camera depth feeds depth-aware UI picking), `update(dt)`, `run_for(seconds, step)`, `quit`.
-- Fixed-step accumulator capped at `max_fixed_steps`; deterministic order: UI events → lifecycle → Update → fixed loop (FixedUpdate + physics + callbacks) → animation/timeline/AI/particles/trails/video/network/coroutines/offline audio mix → LateUpdate → deferred destroy → input frame end.
+- `Engine { scene, ecs, time, input, assets, prefs, events, rng, audio, render_settings, physics_settings, physics2d_settings, ui, network, logs }` with private `scripts`, `coroutines`, runtimes, ECS link table; constructors `new`, `with_scene`; `add_behaviour`, `remove_behaviour`, `start_coroutine`, `stop_coroutine`, `destroy`, `instantiate`, `create_primitive`, `create_camera`, `create_light`, `spawn_ecs_object`, `link_ecs_entity`, `despawn_ecs_object`, `ecs_scene_entity`, `ecs_scene_mut`, `scene_ecs_entity`, `sync_ecs_to_scene`, `sync_scene_to_ecs`, `active_camera`, `render_cameras`, `render` (all active enabled cameras in ascending `Camera::depth` order, composited by viewport with depth-tested UI and a final overlay pass; active-camera depth feeds depth-aware UI picking), `update(dt)`, `run_for(seconds, step)`, `quit`.
+- Fixed-step accumulator capped at `max_fixed_steps`; deterministic order: UI events → lifecycle → ECS Init (first frame) → script Update → ECS Update → fixed loop (script FixedUpdate → ECS FixedUpdate → physics + callbacks → scene-to-ECS sync) → animation/timeline/AI/particles/trails/video/network/coroutines/offline audio mix → script LateUpdate → ECS LateUpdate → deferred destroy → scene-to-ECS sync → input frame end. Scene and ECS transforms sync before and after each ECS stage.
 - Prelude re-exports all public modules without name collisions.
 
 - [x] **Step 1:** Tests: lifecycle order on first tick and enable/disable; inactive object scripts wait; fixed update count for given time and frame-spike cap; script-driven movement and destroy; coroutine wait; UI click callback; collision callback via falling body; quit calls `on_application_quit`; engine render produces image.
@@ -281,7 +282,7 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 ### Task 15: Editor core, CLI, showcase, docs
 
 **Files:**
-- Create: `src/editor/` (submodules), `src/bin/runity/main.rs` (+ submodules), `README.md`, `examples/hello_runity.rs`; update `Cargo.toml` bin section; generate `showcase/` artifacts.
+- Create: `src/editor/` (submodules), `src/bin/runity/main.rs` (+ submodules), `README.md`, `examples/hello_runity.rs`, `examples/ecs_game.rs`; update `Cargo.toml` bin section; generate `showcase/` artifacts.
 
 **Interfaces:**
 - `Editor { engine, mode, selected, undo/redo stacks }` with `new`, `select`, `edit_scene(label, f)` (undoable snapshot diff), `undo`, `redo`, `play`, `pause`, `resume`, `step`, `stop`, `move_selected`, `rotate_selected`, `scale_selected`, `rename_selected`, `duplicate_selected`, `delete_selected`, `create_object`, `hierarchy`, `inspector`, `save_scene`, `open_scene`; `EditorMode::{Edit, Playing, Paused}`, `HierarchyNode`, `InspectorModel`.

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use runity::core::*;
+use runity::ecs::*;
 use runity::engine::*;
 use runity::math::*;
 use runity::physics::*;
@@ -1103,4 +1104,373 @@ fn screen_space_overlay_draws_once_after_all_cameras() {
         engine.last_render_stats.ui_elements, 1,
         "overlay UI is drawn once, not once per camera"
     );
+}
+
+#[test]
+fn ecs_stages_run_in_engine_order_with_ecs_time_resource() {
+    let mut engine = Engine::new();
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let script_entity = engine.scene.create_game_object("Script");
+    assert!(engine.add_behaviour(script_entity, Recorder::new("S", &log)));
+    let samples: Rc<RefCell<Vec<(&'static str, EcsTime)>>> = Rc::new(RefCell::new(Vec::new()));
+    for (stage, name, label) in [
+        (STAGE_INIT, "init", "init"),
+        (STAGE_UPDATE, "update_a", "update_a"),
+        (STAGE_UPDATE, "update_b", "update_b"),
+        (STAGE_FIXED_UPDATE, "fixed", "fixed"),
+        (STAGE_LATE_UPDATE, "late", "late"),
+    ] {
+        let log = Rc::clone(&log);
+        let samples = Rc::clone(&samples);
+        engine.ecs.add_named_system(stage, name, move |world| {
+            log.borrow_mut().push(format!("ecs:{label}"));
+            let time = world.resource::<EcsTime>().copied().unwrap_or_default();
+            samples.borrow_mut().push((label, time));
+        });
+    }
+
+    engine.update(0.04);
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "S:awake",
+            "S:enable",
+            "S:start",
+            "ecs:init",
+            "S:update",
+            "ecs:update_a",
+            "ecs:update_b",
+            "S:fixed",
+            "ecs:fixed",
+            "S:fixed",
+            "ecs:fixed",
+            "S:late",
+            "ecs:late"
+        ]
+    );
+    {
+        let s = samples.borrow();
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[0].0, "init");
+        assert_eq!(s[0].1.delta_time, 0.04);
+        assert_eq!(s[0].1.frame_delta_time, 0.04);
+        assert_eq!(s[0].1.time, 0.04);
+        assert_eq!(s[0].1.fixed_delta_time, 0.02);
+        assert_eq!(s[0].1.fixed_time, 0.0);
+        assert_eq!(s[1].0, "update_a");
+        assert_eq!(s[1].1.delta_time, 0.04);
+        assert_eq!(s[2].0, "update_b");
+        assert_eq!(s[2].1.frame_delta_time, 0.04);
+        assert_eq!(s[3].0, "fixed");
+        assert_eq!(s[3].1.delta_time, 0.02);
+        assert_eq!(s[3].1.frame_delta_time, 0.04);
+        assert_eq!(s[3].1.fixed_time, 0.02);
+        assert_eq!(s[4].0, "fixed");
+        assert_eq!(s[4].1.delta_time, 0.02);
+        assert_eq!(s[4].1.fixed_time, 0.04);
+        assert_eq!(s[5].0, "late");
+        assert_eq!(s[5].1.delta_time, 0.04);
+        assert_eq!(s[5].1.time, 0.04);
+    }
+
+    // Init runs once; a short frame runs no fixed step; Update order and time stay consistent.
+    log.borrow_mut().clear();
+    engine.update(0.01);
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "S:update",
+            "ecs:update_a",
+            "ecs:update_b",
+            "S:late",
+            "ecs:late"
+        ]
+    );
+    {
+        let s = samples.borrow();
+        assert_eq!(s.len(), 9);
+        assert_eq!(s[6].0, "update_a");
+        assert_eq!(s[6].1.delta_time, 0.01);
+        assert!((s[6].1.time - 0.05).abs() < 1e-5);
+        assert_eq!(s[7].0, "update_b");
+        assert_eq!(s[8].0, "late");
+        assert_eq!(s[8].1.delta_time, 0.01);
+        assert_eq!(s[8].1.fixed_time, 0.04);
+    }
+
+    // The next frame crosses one fixed boundary and runs FixedUpdate once before LateUpdate.
+    log.borrow_mut().clear();
+    engine.update(0.02);
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "S:update",
+            "ecs:update_a",
+            "ecs:update_b",
+            "S:fixed",
+            "ecs:fixed",
+            "S:late",
+            "ecs:late"
+        ]
+    );
+    let s = samples.borrow();
+    assert_eq!(s.len(), 13);
+    assert_eq!(s[9].0, "update_a");
+    assert_eq!(s[10].0, "update_b");
+    assert_eq!(s[11].0, "fixed");
+    assert_eq!(s[11].1.delta_time, 0.02);
+    assert_eq!(s[11].1.fixed_time, 0.06);
+    assert_eq!(s[12].0, "late");
+    assert!((s[12].1.time - 0.07).abs() < 1e-5);
+}
+
+#[test]
+fn ecs_transform_bridge_drives_scene_and_rendering() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.scene.look_at(camera, Vec3::ZERO, Vec3::UP);
+    let cube = engine.create_primitive(Primitive::Cube, "Bridge Cube");
+    assert_eq!(engine.scene.local_position(cube), Vec3::ZERO);
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, cube));
+    assert_eq!(engine.ecs_scene_entity(ecs), Some(cube));
+    assert_eq!(engine.scene_ecs_entity(cube), Some(ecs));
+    assert_eq!(
+        engine.ecs.get::<SceneLink>(ecs),
+        Some(&SceneLink { entity: cube })
+    );
+    assert!(engine.ecs_scene_mut(ecs).unwrap().has::<MeshRenderer>());
+    assert!(engine.ecs.get::<Transform>(ecs).is_some());
+    assert!(!engine.link_ecs_entity(EcsEntity::new(99, 1), cube));
+    assert!(!engine.link_ecs_entity(ecs, 9999));
+
+    let before = engine.render(64, 64).unwrap();
+    assert!(
+        engine.last_render_stats.visible_objects >= 1
+            && engine.last_render_stats.triangles_rasterized > 0,
+        "linked scene object must render: {:?}",
+        engine.last_render_stats
+    );
+
+    // Scene changes copy into the linked ECS Transform.
+    engine
+        .scene
+        .set_local_position(cube, Vec3::new(2.0, 3.0, 0.0));
+    engine.scene.set_local_scale(cube, Vec3::splat(2.0));
+    engine.sync_scene_to_ecs();
+    let transform = engine.ecs.get::<Transform>(ecs).cloned().unwrap();
+    assert_eq!(transform.local_position, Vec3::new(2.0, 3.0, 0.0));
+    assert_eq!(transform.local_scale, Vec3::splat(2.0));
+
+    // ECS changes copy into the scene object, preserving the rest of the local pose.
+    {
+        let transform = engine.ecs.get_mut::<Transform>(ecs).unwrap();
+        transform.local_position = Vec3::new(-1.0, 0.5, 0.0);
+        transform.local_rotation = Quat::from_euler(Vec3::new(0.0, 35.0, 0.0));
+    }
+    engine.sync_ecs_to_scene();
+    assert_eq!(engine.scene.local_position(cube), Vec3::new(-1.0, 0.5, 0.0));
+    assert_eq!(engine.scene.local_scale(cube), Vec3::splat(2.0));
+    let expected_rotation = Quat::from_euler(Vec3::new(0.0, 35.0, 0.0)).normalized();
+    assert!(
+        engine
+            .scene
+            .local_rotation(cube)
+            .dot(expected_rotation)
+            .abs()
+            > 0.999
+    );
+
+    // An Update system moves the linked entity, and rendering follows the scene object.
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "mover", move |world| {
+            world.for_each_mut::<Transform>(|entity, transform| {
+                if entity == ecs {
+                    transform.local_position.x += 15.0;
+                }
+            });
+        });
+    engine.update(0.01);
+    assert_eq!(engine.scene.local_position(cube).x, 14.0);
+    let after = engine.render(64, 64).unwrap();
+    assert_eq!(
+        engine.last_render_stats.triangles_rasterized, 0,
+        "object moved out of view must not rasterize: {:?}",
+        engine.last_render_stats
+    );
+    assert_ne!(before.pixels, after.pixels);
+
+    // Removing SceneLink unlinks without destroying either side.
+    assert!(engine.ecs.remove::<SceneLink>(ecs).is_some());
+    engine.sync_ecs_to_scene();
+    assert!(engine.scene.contains(cube));
+    assert!(engine.ecs.exists(ecs));
+    assert_eq!(engine.ecs_scene_entity(ecs), None);
+    assert_eq!(engine.scene_ecs_entity(cube), None);
+}
+
+#[test]
+fn ecs_bridge_syncs_physics_pose_back_to_ecs() {
+    let mut engine = Engine::new();
+    let ground = engine.create_primitive(Primitive::Plane, "Ground");
+    engine.scene.get_mut(ground).unwrap().add(Collider::plane());
+
+    let cube = engine.create_primitive(Primitive::Cube, "Falling Cube");
+    engine
+        .scene
+        .set_local_position(cube, Vec3::new(1.0, 4.0, 0.0));
+    {
+        let object = engine.scene.get_mut(cube).unwrap();
+        object.add(Rigidbody::dynamic(1.0));
+        object.add(Collider::box_collider(Vec3::ONE));
+    }
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, cube));
+    assert_eq!(
+        engine.ecs.get::<Transform>(ecs).unwrap().local_position,
+        Vec3::new(1.0, 4.0, 0.0)
+    );
+
+    engine.run_for(1.2, 1.0 / 60.0);
+    let scene_pos = engine.scene.local_position(cube);
+    let ecs_pos = engine.ecs.get::<Transform>(ecs).unwrap().local_position;
+    assert!(
+        scene_pos.y < 1.0,
+        "cube must fall near the ground: {scene_pos:?}"
+    );
+    assert!(
+        scene_pos.y > 0.3,
+        "cube must rest on the ground: {scene_pos:?}"
+    );
+    assert!((scene_pos.x - 1.0).abs() < 1e-3, "{scene_pos:?}");
+    assert!((ecs_pos.x - scene_pos.x).abs() < 1e-4);
+    assert!((ecs_pos.y - scene_pos.y).abs() < 1e-4);
+    assert!((ecs_pos.z - scene_pos.z).abs() < 1e-4);
+
+    // Moving the ECS Transform moves the physics body; physics then steps from the new pose.
+    engine.ecs.get_mut::<Transform>(ecs).unwrap().local_position = Vec3::new(2.5, 3.0, 0.0);
+    engine.sync_ecs_to_scene();
+    assert_eq!(engine.scene.local_position(cube), Vec3::new(2.5, 3.0, 0.0));
+    engine.run_for(0.4, 1.0 / 60.0);
+    let ecs_pos = engine.ecs.get::<Transform>(ecs).unwrap().local_position;
+    assert!(
+        ecs_pos.x > 2.0,
+        "physics keeps the ECS-placed x: {ecs_pos:?}"
+    );
+    assert!(
+        ecs_pos.y < 3.0,
+        "physics continues to fall from the ECS pose: {ecs_pos:?}"
+    );
+    let scene_pos = engine.scene.local_position(cube);
+    assert!((ecs_pos.x - scene_pos.x).abs() < 1e-4);
+    assert!((ecs_pos.y - scene_pos.y).abs() < 1e-4);
+}
+
+#[test]
+fn ecs_bridge_cleans_up_despawns_and_scene_destruction() {
+    let mut engine = Engine::new();
+
+    // spawn_ecs_object creates both sides and links them.
+    let ecs_a = engine.spawn_ecs_object("A");
+    let scene_a = engine.ecs_scene_entity(ecs_a).expect("linked scene object");
+    assert!(engine.scene.contains(scene_a));
+    assert_eq!(engine.scene_ecs_entity(scene_a), Some(ecs_a));
+
+    // Raw ECS despawn destroys the linked scene object on sync.
+    assert!(engine.ecs.despawn(ecs_a));
+    engine.sync_ecs_to_scene();
+    assert!(!engine.scene.contains(scene_a));
+    assert_eq!(engine.ecs_scene_entity(ecs_a), None);
+
+    // Engine scene destruction despawns the linked ECS entity immediately.
+    let ecs_b = engine.spawn_ecs_object("B");
+    let scene_b = engine.ecs_scene_entity(ecs_b).unwrap();
+    engine.destroy_immediate(scene_b);
+    assert!(!engine.ecs.exists(ecs_b));
+    assert_eq!(engine.scene_ecs_entity(scene_b), None);
+
+    // Raw Scene::destroy is reconciled on the next sync_scene_to_ecs.
+    let ecs_f = engine.spawn_ecs_object("F");
+    let scene_f = engine.ecs_scene_entity(ecs_f).unwrap();
+    assert!(engine.scene.destroy(scene_f));
+    engine.sync_scene_to_ecs();
+    assert!(!engine.ecs.exists(ecs_f));
+
+    // Deferred Engine::destroy also despawns the linked ECS entity at frame end.
+    let ecs_c = engine.spawn_ecs_object("C");
+    let scene_c = engine.ecs_scene_entity(ecs_c).unwrap();
+    engine.destroy(scene_c);
+    engine.update(0.01);
+    assert!(!engine.scene.contains(scene_c));
+    assert!(!engine.ecs.exists(ecs_c));
+
+    // An ECS system can despawn a linked entity; the bridge removes the scene object.
+    let ecs_d = engine.spawn_ecs_object("D");
+    let scene_d = engine.ecs_scene_entity(ecs_d).unwrap();
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "despawner", move |world| {
+            world.despawn(ecs_d);
+        });
+    engine.update(0.01);
+    assert!(!engine.ecs.exists(ecs_d));
+    assert!(!engine.scene.contains(scene_d));
+
+    // despawn_ecs_object destroys both sides and rejects stale handles.
+    let ecs_e = engine.spawn_ecs_object("E");
+    let scene_e = engine.ecs_scene_entity(ecs_e).unwrap();
+    assert!(engine.despawn_ecs_object(ecs_e));
+    assert!(!engine.scene.contains(scene_e));
+    assert!(!engine.ecs.exists(ecs_e));
+    assert!(!engine.despawn_ecs_object(ecs_e));
+}
+
+#[test]
+fn ecs_bridge_spawns_and_relinks_cleanly() {
+    let mut engine = Engine::new();
+    let first = engine.create_primitive(Primitive::Cube, "First");
+    let second = engine.create_primitive(Primitive::Cube, "Second");
+    engine
+        .scene
+        .set_local_position(first, Vec3::new(1.0, 0.0, 0.0));
+    engine
+        .scene
+        .set_local_position(second, Vec3::new(2.0, 0.0, 0.0));
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, first));
+    assert_eq!(
+        engine.ecs.get::<Transform>(ecs).unwrap().local_position,
+        Vec3::new(1.0, 0.0, 0.0)
+    );
+
+    // Relinking the ECS entity leaves the old scene object alive and copies the new pose.
+    assert!(engine.link_ecs_entity(ecs, second));
+    assert!(engine.scene.contains(first));
+    assert_eq!(engine.ecs_scene_entity(ecs), Some(second));
+    assert_eq!(engine.scene_ecs_entity(first), None);
+    assert_eq!(
+        engine.ecs.get::<Transform>(ecs).unwrap().local_position,
+        Vec3::new(2.0, 0.0, 0.0)
+    );
+
+    // Linking a second ECS entity to the same scene object unlinks the first without despawning it.
+    let other = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(other, second));
+    assert!(engine.ecs.exists(ecs));
+    assert!(engine.ecs.get::<SceneLink>(ecs).is_none());
+    assert_eq!(engine.ecs_scene_entity(ecs), None);
+    assert_eq!(engine.ecs_scene_entity(other), Some(second));
+    assert_eq!(engine.scene_ecs_entity(second), Some(other));
+
+    // A system-spawned plain ECS entity is untouched by the scene bridge and coexists with links.
+    engine.ecs.add_named_system(STAGE_UPDATE, "spawn", |world| {
+        let spawned = world.spawn();
+        world.insert(spawned, Transform::default());
+    });
+    engine.update(0.01);
+    assert_eq!(engine.ecs.alive_count(), 3);
+    assert_eq!(engine.scene.object_count(), 2);
+    assert_eq!(engine.ecs_scene_entity(other), Some(second));
 }

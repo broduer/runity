@@ -15,7 +15,7 @@ pub(crate) fn print_features() {
         ("ui", "Overlay, camera-viewport ScreenSpaceCamera honoring plane distance, and projected world-space Canvas with depth-tested rendering, depth-aware picking, world-canvas depth ordering, scale factor, RectTransform anchors, layout groups, fitters, widgets, Image/RawImage/Text bitmap font, Mask, RectMask2D, pointer/keyboard events"),
         ("tilemap", "Grid, tile layers, TilemapRenderer, TilemapCollider, solid-tile 2D physics and raycasts"),
         ("terrain", "Heightfields, layers, splat painting, raise/smooth/flatten brushes, mesh generation, transform-aware raycasts, exact height sampling and ground contacts"),
-        ("ecs", "DOTS-style entities with generations, sparse-set components, resources, systems"),
+        ("ecs", "DOTS-style entities with generations, sparse-set components, resources, staged systems, engine Init/Update/FixedUpdate/LateUpdate stages, EcsTime, and linked scene transforms for rendering and physics"),
         ("assets", "AssetDatabase, labels, project settings, prefabs, scene helpers, checksummed asset bundles, OBJ/MTL import with PNG texture links, external mesh path resolution for scenes and prefabs"),
         ("networking", "Transport trait, in-memory hub, server/client/host roles, snapshots, prefab spawning, ownership, RPC relay, NetworkTransform"),
         ("video", "Frame-sequence VideoClip and VideoPlayer targeting RawImage"),

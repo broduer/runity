@@ -7,9 +7,10 @@ use crate::animation::{self, AnimationEvent};
 use crate::assets::AssetDatabase;
 use crate::audio::AudioEngine;
 use crate::core::{
-    CoroutineAction, CoroutineHandle, Entity, EventBus, Input, LogBuffer, PlayerPrefs, Prefab,
-    Scene, Time,
+    CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, LogBuffer, PlayerPrefs,
+    Prefab, Scene, Time, Transform,
 };
+use crate::ecs::{self, EcsEntity, EcsTime, EcsWorld, SceneLink};
 use crate::math::{Color, Mat4, Rng, Vec2, Vec3};
 use crate::networking::{self, NetworkEvent, NetworkRuntime, RpcCall};
 use crate::particles;
@@ -214,6 +215,10 @@ pub enum Primitive {
 pub struct Engine {
     /// The active scene that owns all entities and components.
     pub scene: Scene,
+    /// The entity component system world. Systems registered in [`ecs::STAGE_INIT`],
+    /// [`ecs::STAGE_UPDATE`], [`ecs::STAGE_FIXED_UPDATE`] and [`ecs::STAGE_LATE_UPDATE`] run
+    /// as part of [`Engine::update`] and share the [`EcsTime`] resource.
+    pub ecs: EcsWorld,
     /// Frame clock, time scale and fixed-step accumulator.
     pub time: Time,
     /// Keyboard, mouse and touch input state for the current frame.
@@ -262,6 +267,8 @@ pub struct Engine {
     physics_runtime: PhysicsRuntime,
     physics2d_runtime: Physics2DRuntime,
     pending_destroy: Vec<Entity>,
+    ecs_initialized: bool,
+    ecs_links: HashMap<EcsEntity, Entity>,
     /// World-surface depth cache from the most recent render of the preferred camera, used for
     /// depth-aware UI picking in the next update.
     ui_occlusion: UiDepthCache,
@@ -283,6 +290,7 @@ impl Engine {
     pub fn with_scene(scene: Scene) -> Self {
         Self {
             scene,
+            ecs: EcsWorld::new(),
             time: Time::default(),
             input: Input::new(),
             assets: AssetDatabase::new("assets"),
@@ -309,6 +317,8 @@ impl Engine {
             physics_runtime: PhysicsRuntime::default(),
             physics2d_runtime: Physics2DRuntime::default(),
             pending_destroy: Vec::new(),
+            ecs_initialized: false,
+            ecs_links: HashMap::new(),
             ui_occlusion: UiDepthCache::default(),
         }
     }
@@ -591,6 +601,18 @@ impl Engine {
             self.scripts.remove(&e);
         }
         self.scene.destroy(entity);
+        for &destroyed_scene in &all {
+            let linked: Vec<EcsEntity> = self
+                .ecs_links
+                .iter()
+                .filter(|(_, &scene_entity)| scene_entity == destroyed_scene)
+                .map(|(&ecs_entity, _)| ecs_entity)
+                .collect();
+            for ecs_entity in linked {
+                self.ecs_links.remove(&ecs_entity);
+                self.ecs.despawn(ecs_entity);
+            }
+        }
         self.pending_destroy.retain(|&e| self.scene.contains(e));
     }
 
@@ -679,6 +701,216 @@ impl Engine {
         entity
     }
 
+    // ------------------------------------------------------------- ECS bridge
+
+    /// Creates an ECS entity and a linked scene object named `name`, returning the ECS entity.
+    ///
+    /// The ECS entity receives [`SceneLink`] and a [`Transform`] copied from the new scene
+    /// object. Use [`Engine::ecs_scene_entity`] or [`Engine::ecs_scene_mut`] to add rendering or
+    /// physics components to the scene object.
+    pub fn spawn_ecs_object(&mut self, name: impl Into<String>) -> EcsEntity {
+        let scene_entity = self.scene.create_game_object(name);
+        let ecs_entity = self.ecs.spawn();
+        self.link_ecs_entity(ecs_entity, scene_entity);
+        ecs_entity
+    }
+
+    /// Links a live ECS entity to an existing scene object and seeds its [`Transform`] from the
+    /// object's local transform. Returns `false` when either handle is invalid.
+    ///
+    /// Links are one-to-one. If the ECS entity was linked before, the old scene object stays
+    /// alive and keeps its current pose. If the scene object was linked before, the other ECS
+    /// entity is unlinked but stays alive. The ECS entity gets [`SceneLink`] and [`Transform`].
+    pub fn link_ecs_entity(&mut self, ecs_entity: EcsEntity, scene_entity: Entity) -> bool {
+        if !self.ecs.exists(ecs_entity) || !self.scene.contains(scene_entity) {
+            return false;
+        }
+        self.ecs_links.remove(&ecs_entity);
+        let previous: Vec<EcsEntity> = self
+            .ecs_links
+            .iter()
+            .filter(|(_, &scene)| scene == scene_entity)
+            .map(|(&ecs_entity, _)| ecs_entity)
+            .collect();
+        for other in previous {
+            self.ecs_links.remove(&other);
+            let _ = self.ecs.remove::<SceneLink>(other);
+        }
+        let Some(transform) = self
+            .scene
+            .get(scene_entity)
+            .map(|obj| obj.transform.clone())
+        else {
+            return false;
+        };
+        self.ecs_links.insert(ecs_entity, scene_entity);
+        self.ecs.insert(
+            ecs_entity,
+            SceneLink {
+                entity: scene_entity,
+            },
+        );
+        self.ecs.insert(ecs_entity, transform);
+        true
+    }
+
+    /// Despawns an ECS entity and immediately destroys its linked scene object, if any.
+    ///
+    /// Returns `false` when the ECS entity is not alive. A stale handle does not destroy a
+    /// scene object.
+    pub fn despawn_ecs_object(&mut self, ecs_entity: EcsEntity) -> bool {
+        if !self.ecs.exists(ecs_entity) {
+            return false;
+        }
+        let scene_entity = self.ecs_links.remove(&ecs_entity);
+        self.ecs.despawn(ecs_entity);
+        if let Some(scene_entity) = scene_entity {
+            if self.scene.contains(scene_entity) {
+                self.destroy_immediate(scene_entity);
+            }
+        }
+        true
+    }
+
+    /// Returns the live scene object linked to `ecs_entity`, if the link is still valid.
+    pub fn ecs_scene_entity(&self, ecs_entity: EcsEntity) -> Option<Entity> {
+        let scene_entity = *self.ecs_links.get(&ecs_entity)?;
+        if !self.ecs.exists(ecs_entity) || !self.scene.contains(scene_entity) {
+            return None;
+        }
+        let link = self.ecs.get::<SceneLink>(ecs_entity)?;
+        if link.entity != scene_entity {
+            return None;
+        }
+        Some(scene_entity)
+    }
+
+    /// Mutably borrows the scene object linked to `ecs_entity`.
+    pub fn ecs_scene_mut(&mut self, ecs_entity: EcsEntity) -> Option<&mut GameObject> {
+        let scene_entity = self.ecs_scene_entity(ecs_entity)?;
+        self.scene.get_mut(scene_entity)
+    }
+
+    /// Returns the live ECS entity linked to `scene_entity`, if any.
+    pub fn scene_ecs_entity(&self, scene_entity: Entity) -> Option<EcsEntity> {
+        let (&ecs_entity, _) = self
+            .ecs_links
+            .iter()
+            .find(|(_, &scene)| scene == scene_entity)?;
+        if self.ecs_scene_entity(ecs_entity) == Some(scene_entity) {
+            Some(ecs_entity)
+        } else {
+            None
+        }
+    }
+
+    /// Reconciles the link table and applies linked ECS [`Transform`] values to scene objects.
+    ///
+    /// A despawned ECS entity destroys its linked scene object. A destroyed scene object removes
+    /// [`SceneLink`] from its ECS entity and despawns it. Removing [`SceneLink`] from a live ECS
+    /// entity unlinks it without destroying its scene object. Linked entities without a
+    /// [`Transform`] get one copied from the scene object.
+    pub fn sync_ecs_to_scene(&mut self) {
+        let entries = self.reconcile_ecs_links();
+        for (ecs_entity, scene_entity) in entries {
+            let transform = if let Some(transform) = self.ecs.get::<Transform>(ecs_entity).cloned()
+            {
+                transform
+            } else {
+                let Some(transform) = self
+                    .scene
+                    .get(scene_entity)
+                    .map(|obj| obj.transform.clone())
+                else {
+                    continue;
+                };
+                self.ecs.insert(ecs_entity, transform.clone());
+                transform
+            };
+            self.scene
+                .set_local_position(scene_entity, transform.local_position);
+            self.scene
+                .set_local_rotation(scene_entity, transform.local_rotation);
+            self.scene
+                .set_local_scale(scene_entity, transform.local_scale);
+        }
+    }
+
+    /// Reconciles the link table and copies scene object local transforms into linked ECS
+    /// [`Transform`] components.
+    ///
+    /// Use this after moving scene objects or after physics steps so ECS systems see the new
+    /// poses. Link cleanup matches [`Engine::sync_ecs_to_scene`].
+    pub fn sync_scene_to_ecs(&mut self) {
+        let entries = self.reconcile_ecs_links();
+        for (ecs_entity, scene_entity) in entries {
+            let Some((position, rotation, scale)) = self.scene.get(scene_entity).map(|obj| {
+                (
+                    obj.transform.local_position,
+                    obj.transform.local_rotation,
+                    obj.transform.local_scale,
+                )
+            }) else {
+                continue;
+            };
+            if let Some(transform) = self.ecs.get_mut::<Transform>(ecs_entity) {
+                transform.local_position = position;
+                transform.local_rotation = rotation;
+                transform.local_scale = scale;
+            } else if let Some(transform) = self
+                .scene
+                .get(scene_entity)
+                .map(|obj| obj.transform.clone())
+            {
+                self.ecs.insert(ecs_entity, transform);
+            }
+        }
+    }
+
+    fn reconcile_ecs_links(&mut self) -> Vec<(EcsEntity, Entity)> {
+        let entries: Vec<(EcsEntity, Entity)> = self
+            .ecs_links
+            .iter()
+            .map(|(&ecs_entity, &scene_entity)| (ecs_entity, scene_entity))
+            .collect();
+        let mut valid = Vec::new();
+        for (ecs_entity, scene_entity) in entries {
+            if !self.ecs.exists(ecs_entity) {
+                self.ecs_links.remove(&ecs_entity);
+                if self.scene.contains(scene_entity) {
+                    self.destroy_immediate(scene_entity);
+                }
+                continue;
+            }
+            if !self.scene.contains(scene_entity) {
+                self.ecs_links.remove(&ecs_entity);
+                self.ecs.despawn(ecs_entity);
+                continue;
+            }
+            match self.ecs.get::<SceneLink>(ecs_entity).copied() {
+                Some(link) if link.entity == scene_entity => {
+                    valid.push((ecs_entity, scene_entity));
+                }
+                _ => {
+                    self.ecs_links.remove(&ecs_entity);
+                    let _ = self.ecs.remove::<SceneLink>(ecs_entity);
+                }
+            }
+        }
+        valid
+    }
+
+    fn set_ecs_time(&mut self, delta_time: f32) {
+        let time = EcsTime {
+            delta_time,
+            frame_delta_time: self.time.delta_time,
+            time: self.time.time,
+            fixed_delta_time: self.time.fixed_delta_time,
+            fixed_time: self.time.fixed_time,
+        };
+        self.ecs.insert_resource(time);
+    }
+
     // ------------------------------------------------------------- frame loop
 
     /// Requests application quit: calls `on_application_quit` on all active scripts and sets
@@ -701,10 +933,12 @@ impl Engine {
 
     /// Runs one frame with raw delta time `dt` (seconds).
     ///
-    /// Order: UI events -> lifecycle (Awake/OnEnable/Start) -> Update -> fixed loop
-    /// (FixedUpdate, physics, collision callbacks) -> animation/timeline -> AI -> particles ->
-    /// trails -> video -> network -> coroutines -> audio mix -> LateUpdate -> deferred destroy ->
-    /// input end.
+    /// Order: UI events -> lifecycle (Awake/OnEnable/Start) -> ECS Init (first frame only) ->
+    /// script Update -> ECS Update -> fixed loop (script FixedUpdate, ECS FixedUpdate, physics,
+    /// collision callbacks) -> animation/timeline -> AI -> particles -> trails -> video ->
+    /// network -> coroutines -> audio mix -> script LateUpdate -> ECS LateUpdate -> deferred
+    /// destroy -> input end. Scene transforms and linked ECS [`Transform`] components sync
+    /// before and after each ECS stage, and after physics and destruction.
     pub fn update(&mut self, dt: f32) {
         self.time.begin_frame(dt);
         let scaled_dt = self.time.delta_time;
@@ -763,10 +997,24 @@ impl Engine {
         // Lifecycle: Awake, OnEnable, Start.
         self.process_lifecycle();
 
+        // ECS Init runs once per engine, after lifecycle scripts have created any links.
+        if !self.ecs_initialized {
+            self.ecs_initialized = true;
+            self.sync_scene_to_ecs();
+            let delta_time = self.time.delta_time;
+            self.set_ecs_time(delta_time);
+            self.ecs.run_stage(ecs::STAGE_INIT);
+            self.sync_ecs_to_scene();
+        }
+
         // Update.
         for entity in self.script_entities() {
             self.dispatch_entity(entity, |behaviour, eng, e| behaviour.update(eng, e));
         }
+        self.sync_scene_to_ecs();
+        self.set_ecs_time(scaled_dt);
+        self.ecs.run_stage(ecs::STAGE_UPDATE);
+        self.sync_ecs_to_scene();
 
         // Fixed timestep loop.
         let mut fixed_steps = 0u32;
@@ -779,6 +1027,10 @@ impl Engine {
             for entity in self.script_entities() {
                 self.dispatch_entity(entity, |behaviour, eng, e| behaviour.fixed_update(eng, e));
             }
+            self.sync_scene_to_ecs();
+            self.set_ecs_time(fixed_dt);
+            self.ecs.run_stage(ecs::STAGE_FIXED_UPDATE);
+            self.sync_ecs_to_scene();
             let events = step_physics(
                 &mut self.scene,
                 &self.physics_settings,
@@ -793,6 +1045,7 @@ impl Engine {
                 fixed_dt,
             );
             self.dispatch_physics2d_events(&events2d);
+            self.sync_scene_to_ecs();
         }
 
         // Animation and timelines.
@@ -856,9 +1109,14 @@ impl Engine {
         for entity in self.script_entities() {
             self.dispatch_entity(entity, |behaviour, eng, e| behaviour.late_update(eng, e));
         }
+        self.sync_scene_to_ecs();
+        self.set_ecs_time(scaled_dt);
+        self.ecs.run_stage(ecs::STAGE_LATE_UPDATE);
+        self.sync_ecs_to_scene();
 
         // Deferred destruction and input frame transition.
         self.flush_destroyed();
+        self.sync_scene_to_ecs();
         self.input.end_frame();
     }
 

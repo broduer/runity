@@ -7,6 +7,8 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
+use crate::core::Entity;
+
 /// A generational entity handle. Handles whose entity was despawned (or whose slot was
 /// reused) compare unequal to the new entity and never access its data.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -35,6 +37,40 @@ pub const STAGE_UPDATE: &str = "Update";
 pub const STAGE_FIXED_UPDATE: &str = "FixedUpdate";
 /// Stage name for late-update systems that run after [`STAGE_UPDATE`].
 pub const STAGE_LATE_UPDATE: &str = "LateUpdate";
+
+/// ECS component that links an entity to a scene object for the engine bridge.
+///
+/// The engine creates links with [`crate::engine::Engine::link_ecs_entity`] or
+/// [`crate::engine::Engine::spawn_ecs_object`]. Linked entities use the core
+/// [`crate::core::Transform`] component as their local pose; the engine synchronizes it with the scene
+/// object's transform so rendering and physics components on the scene object follow ECS
+/// changes. Removing this component from an entity unlinks it on the next sync without
+/// destroying the scene object.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SceneLink {
+    /// Scene object entity driven by this ECS entity.
+    pub entity: Entity,
+}
+
+/// Frame and fixed-step timing resource inserted by [`crate::engine::Engine`] before each stage.
+///
+/// `delta_time` is the step length for the stage being run: the scaled frame delta for
+/// `Init`, `Update` and `LateUpdate`, or the fixed step length for `FixedUpdate`.
+/// `frame_delta_time` is always the scaled frame delta, `time` is the engine's scaled frame
+/// time, and `fixed_delta_time` and `fixed_time` mirror [`crate::core::Time`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct EcsTime {
+    /// Step length in seconds for the current stage.
+    pub delta_time: f32,
+    /// Scaled delta time of the current frame in seconds.
+    pub frame_delta_time: f32,
+    /// Scaled engine time at the current frame in seconds.
+    pub time: f32,
+    /// Configured fixed timestep in seconds.
+    pub fixed_delta_time: f32,
+    /// Scaled fixed time simulated so far in seconds.
+    pub fixed_time: f32,
+}
 
 struct Slot {
     generation: u32,

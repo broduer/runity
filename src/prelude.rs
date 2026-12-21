@@ -28,7 +28,10 @@ pub use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, KeyCode, MouseButton,
     PlayerPrefs, Prefab, Scene, Time, Transform, UnityEvent,
 };
-pub use crate::ecs::{EcsEntity, EcsWorld, SystemStage};
+pub use crate::ecs::{
+    EcsEntity, EcsTime, EcsWorld, SceneLink, SystemStage, STAGE_FIXED_UPDATE, STAGE_INIT,
+    STAGE_LATE_UPDATE, STAGE_UPDATE,
+};
 pub use crate::editor::{Editor, EditorMode};
 pub use crate::engine::{Behaviour, Engine, Primitive};
 pub use crate::math::{Color, Mat4, Quat, Rect, Rng, Vec2, Vec3, Vec4};
