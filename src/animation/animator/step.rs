@@ -62,6 +62,74 @@ fn extract_clip_root_motion(
     }
 }
 
+fn root_motion_name(animator: &Animator, scene: &Scene, root_entity: Entity) -> Option<String> {
+    if animator.root_motion_enabled {
+        scene.get(root_entity).map(|object| object.name.clone())
+    } else {
+        None
+    }
+}
+
+fn clip_root_motion(
+    clip: Option<&AnimationClip>,
+    from: f32,
+    to: f32,
+    root_name: Option<&str>,
+) -> RootMotion {
+    clip.map(|clip| extract_clip_root_motion(clip, from, to, root_name))
+        .unwrap_or(RootMotion::ZERO)
+}
+
+fn record_root_motion(animator: &mut Animator, delta: RootMotion) {
+    if animator.root_motion_enabled {
+        animator.root_motion_delta = delta;
+        animator.root_motion_total = animator.root_motion_total.then(delta);
+    }
+}
+
+fn apply_pose(
+    scene: &mut Scene,
+    root_entity: Entity,
+    from: Option<(&AnimationClip, f32)>,
+    to: Option<(&AnimationClip, f32)>,
+    alpha: f32,
+    strip_root: bool,
+) {
+    match (from, to) {
+        (Some((from_clip, from_time)), Some((to_clip, to_time))) => {
+            if strip_root {
+                apply_blended_pose_stripping_root(
+                    scene,
+                    root_entity,
+                    from_clip,
+                    from_time,
+                    to_clip,
+                    to_time,
+                    alpha,
+                );
+            } else {
+                apply_blended_pose(
+                    scene,
+                    root_entity,
+                    from_clip,
+                    from_time,
+                    to_clip,
+                    to_time,
+                    alpha,
+                );
+            }
+        }
+        (None, Some((clip, time))) | (Some((clip, time)), None) => {
+            if strip_root {
+                clip.evaluate_filtered(scene, root_entity, time, None, true);
+            } else {
+                clip.evaluate(scene, root_entity, time);
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 fn step_clip_playback(
     animator: &mut Animator,
     scene: &mut Scene,
@@ -84,14 +152,10 @@ fn step_clip_playback(
     let (time, advanced_events) = advance_time(Some(&current_clip), animator.clip_time, advance);
     events.extend(advanced_events);
 
-    let root_name = if animator.root_motion_enabled {
-        scene.get(root_entity).map(|object| object.name.clone())
-    } else {
-        None
-    };
+    let root_name = root_motion_name(animator, scene, root_entity);
     let current_root_delta = if animator.root_motion_enabled {
-        extract_clip_root_motion(
-            &current_clip,
+        clip_root_motion(
+            Some(&current_clip),
             animator.clip_time,
             animator.clip_time + advance,
             root_name.as_deref(),
@@ -115,8 +179,8 @@ fn step_clip_playback(
             cf.from_time = from_time;
             cf.elapsed += advance;
             if animator.root_motion_enabled {
-                let from_delta = extract_clip_root_motion(
-                    &from_clip,
+                let from_delta = clip_root_motion(
+                    Some(&from_clip),
                     old_from_time,
                     old_from_time + advance,
                     root_name.as_deref(),
@@ -130,10 +194,7 @@ fn step_clip_playback(
             }
         }
     }
-    if animator.root_motion_enabled {
-        animator.root_motion_delta = root_delta;
-        animator.root_motion_total = animator.root_motion_total.then(root_delta);
-    }
+    record_root_motion(animator, root_delta);
     let finished = match &crossfade {
         Some(cf) => cf.elapsed >= cf.duration || cf.duration <= 0.0,
         None => true,
@@ -141,37 +202,30 @@ fn step_clip_playback(
 
     // Sample the final blended pose at alpha 1 before dropping the crossfade, so tracks that
     // exist only in the outgoing clip still reach their value at the end of the fade.
+    let strip_root = animator.root_motion_enabled;
     if let Some(cf) = &crossfade {
         let alpha = if cf.duration <= 0.0 {
             1.0
         } else {
             (cf.elapsed / cf.duration).clamp(0.0, 1.0)
         };
-        if animator.root_motion_enabled {
-            apply_blended_pose_stripping_root(
-                scene,
-                root_entity,
-                &animator.clips[&cf.from_clip],
-                cf.from_time,
-                &current_clip,
-                time,
-                alpha,
-            );
-        } else {
-            apply_blended_pose(
-                scene,
-                root_entity,
-                &animator.clips[&cf.from_clip],
-                cf.from_time,
-                &current_clip,
-                time,
-                alpha,
-            );
-        }
-    } else if animator.root_motion_enabled {
-        current_clip.evaluate_filtered(scene, root_entity, time, None, true);
+        apply_pose(
+            scene,
+            root_entity,
+            Some((&animator.clips[&cf.from_clip], cf.from_time)),
+            Some((&current_clip, time)),
+            alpha,
+            strip_root,
+        );
     } else {
-        current_clip.evaluate(scene, root_entity, time);
+        apply_pose(
+            scene,
+            root_entity,
+            None,
+            Some((&current_clip, time)),
+            1.0,
+            strip_root,
+        );
     }
     animator.clip_time = time;
     animator.clip_crossfade = if finished { None } else { crossfade };
@@ -202,24 +256,14 @@ fn step_controller_playback(
         advance_time(current.clip.as_ref(), animator.current_time, state_advance);
     events.extend(advanced_events);
 
-    let root_name = if animator.root_motion_enabled {
-        scene.get(root_entity).map(|object| object.name.clone())
-    } else {
-        None
-    };
+    let root_name = root_motion_name(animator, scene, root_entity);
     let mut root_delta = if animator.root_motion_enabled {
-        current
-            .clip
-            .as_ref()
-            .map(|clip| {
-                extract_clip_root_motion(
-                    clip,
-                    animator.current_time,
-                    animator.current_time + state_advance,
-                    root_name.as_deref(),
-                )
-            })
-            .unwrap_or(RootMotion::ZERO)
+        clip_root_motion(
+            current.clip.as_ref(),
+            animator.current_time,
+            animator.current_time + state_advance,
+            root_name.as_deref(),
+        )
     } else {
         RootMotion::ZERO
     };
@@ -245,8 +289,8 @@ fn step_controller_playback(
         cf.elapsed += delta_time * anim_speed;
         if animator.root_motion_enabled {
             if let Some(from_clip) = from_state.and_then(|s| s.clip.as_ref()) {
-                let from_delta = extract_clip_root_motion(
-                    from_clip,
+                let from_delta = clip_root_motion(
+                    Some(from_clip),
                     old_from_time,
                     old_from_time + from_advance,
                     root_name.as_deref(),
@@ -263,62 +307,36 @@ fn step_controller_playback(
             crossfade = None;
         }
     }
-    if animator.root_motion_enabled {
-        animator.root_motion_delta = root_delta;
-        animator.root_motion_total = animator.root_motion_total.then(root_delta);
-    }
+    record_root_motion(animator, root_delta);
 
     // Apply the current pose (blended when crossfading).
+    let strip_root = animator.root_motion_enabled;
     if let Some(cf) = &crossfade {
         let from_clip = controller
             .state(&cf.from_state)
             .and_then(|s| s.clip.as_ref());
-        if let (Some(from_clip), Some(to_clip)) = (from_clip, current.clip.as_ref()) {
-            let alpha = if cf.duration > 0.0 {
-                (cf.elapsed / cf.duration).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if animator.root_motion_enabled {
-                apply_blended_pose_stripping_root(
-                    scene,
-                    root_entity,
-                    from_clip,
-                    cf.from_time,
-                    to_clip,
-                    time,
-                    alpha,
-                );
-            } else {
-                apply_blended_pose(
-                    scene,
-                    root_entity,
-                    from_clip,
-                    cf.from_time,
-                    to_clip,
-                    time,
-                    alpha,
-                );
-            }
-        } else if let Some(to_clip) = current.clip.as_ref() {
-            if animator.root_motion_enabled {
-                to_clip.evaluate_filtered(scene, root_entity, time, None, true);
-            } else {
-                to_clip.evaluate(scene, root_entity, time);
-            }
-        } else if let Some(from_clip) = from_clip {
-            if animator.root_motion_enabled {
-                from_clip.evaluate_filtered(scene, root_entity, cf.from_time, None, true);
-            } else {
-                from_clip.evaluate(scene, root_entity, cf.from_time);
-            }
-        }
-    } else if let Some(clip) = current.clip.as_ref() {
-        if animator.root_motion_enabled {
-            clip.evaluate_filtered(scene, root_entity, time, None, true);
+        let alpha = if cf.duration > 0.0 {
+            (cf.elapsed / cf.duration).clamp(0.0, 1.0)
         } else {
-            clip.evaluate(scene, root_entity, time);
-        }
+            1.0
+        };
+        apply_pose(
+            scene,
+            root_entity,
+            from_clip.map(|clip| (clip, cf.from_time)),
+            current.clip.as_ref().map(|clip| (clip, time)),
+            alpha,
+            strip_root,
+        );
+    } else {
+        apply_pose(
+            scene,
+            root_entity,
+            None,
+            current.clip.as_ref().map(|clip| (clip, time)),
+            1.0,
+            strip_root,
+        );
     }
 
     // Check transitions leaving the active state.
@@ -366,11 +384,14 @@ fn step_controller_playback(
         };
         if fade_duration <= 0.0 {
             if let Some(dest_clip) = controller.state(&destination).and_then(|s| s.clip.as_ref()) {
-                if animator.root_motion_enabled {
-                    dest_clip.evaluate_filtered(scene, root_entity, 0.0, None, true);
-                } else {
-                    dest_clip.evaluate(scene, root_entity, 0.0);
-                }
+                apply_pose(
+                    scene,
+                    root_entity,
+                    None,
+                    Some((dest_clip, 0.0)),
+                    1.0,
+                    animator.root_motion_enabled,
+                );
             }
         }
     } else {
@@ -526,9 +547,6 @@ pub fn step_animators(scene: &mut Scene, dt: f32) -> Vec<(Entity, AnimationEvent
     let mut entities: Vec<Entity> = Vec::new();
     scene.walk(|entity, _| entities.push(entity));
     for entity in entities {
-        if !scene.is_active(entity) {
-            continue;
-        }
         let Some(mut animator) = scene.get(entity).and_then(|o| o.get::<Animator>()).cloned()
         else {
             continue;

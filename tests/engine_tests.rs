@@ -1932,15 +1932,20 @@ fn ecs_animation_commands_drive_layers_and_root_motion() {
     assert!(disabled.get());
 }
 
-fn root_walk_clip() -> AnimationClip {
-    let mut clip = AnimationClip::new("Walk").with_looped(true);
+fn root_move_clip(name: &str, distance: f32) -> AnimationClip {
+    let mut clip = AnimationClip::new(name).with_looped(true);
     clip.add_track(AnimationTrack::position(
         "",
         vec![
             Vec3Key::linear(0.0, Vec3::ZERO),
-            Vec3Key::linear(1.0, Vec3::new(16.0, 0.0, 0.0)),
+            Vec3Key::linear(1.0, Vec3::new(distance, 0.0, 0.0)),
         ],
     ));
+    clip
+}
+
+fn root_walk_clip() -> AnimationClip {
+    let mut clip = root_move_clip("Walk", 16.0);
     clip.add_track(AnimationTrack::rotation(
         "",
         vec![
@@ -1949,6 +1954,23 @@ fn root_walk_clip() -> AnimationClip {
         ],
     ));
     clip
+}
+
+fn spawn_root_walker(
+    engine: &mut Engine,
+    animator: Animator,
+    position: Vec3,
+) -> (Entity, EcsEntity) {
+    let walker = engine.scene.create_game_object("Walker");
+    engine.scene.set_position(walker, position);
+    {
+        let object = engine.scene.get_mut(walker).unwrap();
+        object.add(CharacterController::new(0.5, 2.0));
+        object.add(animator);
+    }
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, walker));
+    (walker, ecs)
 }
 
 #[test]
@@ -1966,17 +1988,9 @@ fn ecs_apply_root_motion_moves_linked_character_over_fixed_steps() {
         .unwrap()
         .add(Collider::box_collider(Vec3::new(1.0, 2.0, 2.0)));
 
-    let walker = engine.scene.create_game_object("Walker");
-    engine.scene.set_position(walker, Vec3::new(0.0, 1.0, 0.0));
-    {
-        let object = engine.scene.get_mut(walker).unwrap();
-        object.add(CharacterController::new(0.5, 2.0));
-        let mut animator = Animator::from_clip(root_walk_clip());
-        animator.set_root_motion(true);
-        object.add(animator);
-    }
-    let ecs = engine.ecs.spawn();
-    assert!(engine.link_ecs_entity(ecs, walker));
+    let mut animator = Animator::from_clip(root_walk_clip());
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
     engine
         .ecs
         .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
@@ -2062,17 +2076,9 @@ fn ecs_reset_root_motion_clears_pending_linked_motion() {
     engine.time.fixed_delta_time = 0.125;
     engine.time.max_fixed_steps = 8;
 
-    let walker = engine.scene.create_game_object("Walker");
-    engine.scene.set_position(walker, Vec3::new(0.0, 1.0, 0.0));
-    {
-        let object = engine.scene.get_mut(walker).unwrap();
-        object.add(CharacterController::new(0.5, 2.0));
-        let mut animator = Animator::from_clip(root_walk_clip());
-        animator.set_root_motion(true);
-        object.add(animator);
-    }
-    let ecs = engine.ecs.spawn();
-    assert!(engine.link_ecs_entity(ecs, walker));
+    let mut animator = Animator::from_clip(root_walk_clip());
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
     engine
         .ecs
         .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
@@ -2133,4 +2139,237 @@ fn ecs_reset_root_motion_clears_pending_linked_motion() {
     engine.update(0.125);
     assert!((engine.scene.local_position(walker).x - 10.0).abs() < 1e-2);
     assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 10.0).abs() < 1e-2);
+}
+
+#[test]
+fn ecs_controller_state_root_motion_moves_linked_character() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.125;
+    engine.time.max_fixed_steps = 8;
+
+    let mut controller = AnimatorController::new("Locomotion");
+    controller.add_parameter(AnimatorParameter::bool("run", false));
+    controller.add_state(AnimatorState::new(
+        "Walk",
+        Some(root_move_clip("Walk", 16.0)),
+    ));
+    controller.add_state(AnimatorState::new("Run", Some(root_move_clip("Run", 32.0))));
+    controller.add_transition(
+        "Walk",
+        AnimatorTransition::new("Run")
+            .with_condition(AnimatorCondition::if_set("run"))
+            .with_duration(0.5),
+    );
+    let mut animator = Animator::new(controller);
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+
+    // Frame 1: Walk extracts 2.0 with no pending motion to apply yet.
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert_eq!(animator.current_state(), "Walk");
+        assert!(engine.scene.local_position(walker).x.abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+    // Frame 2: the fixed step applies frame 1's Walk motion and the state keeps walking.
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-2);
+
+    // Frame 3: trigger Walk -> Run with a 0.5 s crossfade. The transition frame extracts Walk.
+    engine
+        .scene
+        .get_mut(walker)
+        .unwrap()
+        .get_mut::<Animator>()
+        .unwrap()
+        .set_bool("run", true);
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert_eq!(animator.current_state(), "Run");
+        assert!(animator.is_transitioning());
+        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-2);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 4: the fixed step applies 2.0. The animation step blends Walk (2.0) and Run (4.0)
+    // at crossfade alpha 0.25, extracting 2.5 and storing it for the next fixed step.
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 6.0).abs() < 1e-2);
+        assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-3);
+    }
+
+    // Frame 5: applies 2.5 to x = 8.5; the next crossfade step blends to 3.0 at alpha 0.5.
+    engine.update(0.125);
+    let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+    assert_eq!(animator.current_state(), "Run");
+    assert!(animator.is_transitioning());
+    assert!((engine.scene.local_position(walker).x - 8.5).abs() < 1e-2);
+    let ecs_x = engine.ecs.get::<Transform>(ecs).unwrap().local_position.x;
+    assert!((ecs_x - 8.5).abs() < 1e-2, "ecs x={ecs_x}");
+    assert!((animator.root_motion_delta().position.x - 3.0).abs() < 1e-3);
+    assert!((animator.total_root_motion().position.x - 3.0).abs() < 1e-3);
+}
+
+#[test]
+fn ecs_apply_root_motion_requires_active_enabled_controller() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.125;
+    engine.time.max_fixed_steps = 8;
+
+    let mut animator = Animator::from_clip(root_move_clip("Walk", 16.0));
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+
+    // Frame 1: extraction produces a pending 2.0 delta.
+    engine.update(0.125);
+    assert!(engine.scene.local_position(walker).x.abs() < 1e-4);
+
+    // Disabled controller: apply_root_motion leaves the extracted delta untouched.
+    engine
+        .scene
+        .get_mut(walker)
+        .unwrap()
+        .get_mut::<CharacterController>()
+        .unwrap()
+        .enabled = false;
+    engine
+        .ecs
+        .resource_mut::<AnimationCommands>()
+        .unwrap()
+        .apply_root_motion(ecs);
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!(engine.scene.local_position(walker).x.abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Re-enabled controller: the accumulated 4.0 moves in one character_move call.
+    engine
+        .scene
+        .get_mut(walker)
+        .unwrap()
+        .get_mut::<CharacterController>()
+        .unwrap()
+        .enabled = true;
+    engine
+        .ecs
+        .resource_mut::<AnimationCommands>()
+        .unwrap()
+        .apply_root_motion(ecs);
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-2);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 4.0).abs() < 1e-2);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Inactive object: apply_root_motion leaves the pending delta untouched and the animation
+    // step does not advance it.
+    engine.scene.set_active(walker, false);
+    engine
+        .ecs
+        .resource_mut::<AnimationCommands>()
+        .unwrap()
+        .apply_root_motion(ecs);
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+        assert!(animator.root_motion_delta().is_zero());
+    }
+
+    // Active again: the preserved 2.0 applies and animation continues from x = 6.0.
+    engine.scene.set_active(walker, true);
+    engine
+        .ecs
+        .resource_mut::<AnimationCommands>()
+        .unwrap()
+        .apply_root_motion(ecs);
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 6.0).abs() < 1e-2);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Linked animator without a CharacterController: motion is extracted but never applied.
+    let no_controller = engine.scene.create_game_object("NoController");
+    engine
+        .scene
+        .set_position(no_controller, Vec3::new(0.0, 1.0, 2.0));
+    let mut animator = Animator::from_clip(root_move_clip("Walk", 16.0));
+    animator.set_root_motion(true);
+    engine.scene.get_mut(no_controller).unwrap().add(animator);
+    let ecs_b = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs_b, no_controller));
+    engine.update(0.125);
+    engine
+        .ecs
+        .resource_mut::<AnimationCommands>()
+        .unwrap()
+        .apply_root_motion(ecs_b);
+    engine.update(0.125);
+    {
+        let animator = engine
+            .scene
+            .get(no_controller)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert!(engine.scene.local_position(no_controller).x.abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn ecs_apply_root_motion_in_late_update_uses_fresh_motion() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.125;
+    engine.time.max_fixed_steps = 8;
+
+    let mut animator = Animator::from_clip(root_move_clip("Walk", 16.0));
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+    engine
+        .ecs
+        .add_named_system(STAGE_LATE_UPDATE, "apply_fresh_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+
+    // LateUpdate runs after the animation step, so the same frame's extraction is consumed.
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-2);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 2.0).abs() < 1e-2);
+        assert!(animator.root_motion_delta().is_zero());
+        assert!(animator.total_root_motion().is_zero());
+    }
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-2);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 4.0).abs() < 1e-2);
+        assert!(animator.total_root_motion().is_zero());
+    }
 }

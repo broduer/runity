@@ -864,26 +864,24 @@ impl Engine {
     pub fn sync_scene_to_ecs(&mut self) {
         let entries = self.reconcile_ecs_links();
         for (ecs_entity, scene_entity) in entries {
-            let Some((position, rotation, scale)) = self.scene.get(scene_entity).map(|obj| {
-                (
-                    obj.transform.local_position,
-                    obj.transform.local_rotation,
-                    obj.transform.local_scale,
-                )
-            }) else {
-                continue;
-            };
-            if let Some(transform) = self.ecs.get_mut::<Transform>(ecs_entity) {
-                transform.local_position = position;
-                transform.local_rotation = rotation;
-                transform.local_scale = scale;
-            } else if let Some(transform) = self
-                .scene
-                .get(scene_entity)
-                .map(|obj| obj.transform.clone())
-            {
-                self.ecs.insert(ecs_entity, transform);
-            }
+            self.copy_scene_transform_to_ecs(ecs_entity, scene_entity);
+        }
+    }
+
+    fn copy_scene_transform_to_ecs(&mut self, ecs_entity: EcsEntity, scene_entity: Entity) {
+        let Some(transform) = self
+            .scene
+            .get(scene_entity)
+            .map(|object| object.transform.clone())
+        else {
+            return;
+        };
+        if let Some(slot) = self.ecs.get_mut::<Transform>(ecs_entity) {
+            slot.local_position = transform.local_position;
+            slot.local_rotation = transform.local_rotation;
+            slot.local_scale = transform.local_scale;
+        } else {
+            self.ecs.insert(ecs_entity, transform);
         }
     }
 
@@ -981,6 +979,16 @@ impl Engine {
         }
     }
 
+    fn with_scene_animator(&mut self, scene_entity: Entity, f: impl FnOnce(&mut Animator)) {
+        if let Some(animator) = self
+            .scene
+            .get_mut(scene_entity)
+            .and_then(|object| object.get_mut::<Animator>())
+        {
+            f(animator);
+        }
+    }
+
     fn apply_animation_commands(&mut self) {
         let pending = self
             .ecs
@@ -991,51 +999,60 @@ impl Engine {
             let Some(scene_entity) = self.ecs_scene_entity(command.ecs_entity()) else {
                 continue;
             };
-            if matches!(command, AnimationCommand::ApplyRootMotion { .. }) {
-                let dt = self
-                    .ecs
-                    .resource::<EcsTime>()
-                    .map(|time| time.delta_time)
-                    .unwrap_or(0.0);
-                self.apply_root_motion_to_linked(scene_entity, dt);
-                continue;
-            }
-            let Some(animator) = self
-                .scene
-                .get_mut(scene_entity)
-                .and_then(|object| object.get_mut::<Animator>())
-            else {
-                continue;
-            };
             match command {
                 AnimationCommand::PlayClip { clip, .. } => {
-                    let _ = animator.play_clip(&clip);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        let _ = animator.play_clip(&clip);
+                    });
                 }
                 AnimationCommand::CrossfadeToClip { clip, duration, .. } => {
-                    let _ = animator.crossfade_to_clip(&clip, duration);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        let _ = animator.crossfade_to_clip(&clip, duration);
+                    });
                 }
                 AnimationCommand::SetSpeed { speed, .. } => {
-                    animator.set_speed(speed);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.set_speed(speed);
+                    });
                 }
                 AnimationCommand::StopClip { .. } => {
-                    animator.stop_clip();
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.stop_clip();
+                    });
                 }
                 AnimationCommand::SetLayerWeight { layer, weight, .. } => {
-                    animator.set_layer_weight(&layer, weight);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.set_layer_weight(&layer, weight);
+                    });
                 }
                 AnimationCommand::SetLayerSpeed { layer, speed, .. } => {
-                    animator.set_layer_speed(&layer, speed);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.set_layer_speed(&layer, speed);
+                    });
                 }
                 AnimationCommand::SetLayerEnabled { layer, enabled, .. } => {
-                    animator.set_layer_enabled(&layer, enabled);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.set_layer_enabled(&layer, enabled);
+                    });
                 }
                 AnimationCommand::SetRootMotion { enabled, .. } => {
-                    animator.set_root_motion(enabled);
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.set_root_motion(enabled);
+                    });
                 }
                 AnimationCommand::ResetRootMotion { .. } => {
-                    animator.reset_root_motion();
+                    self.with_scene_animator(scene_entity, |animator| {
+                        animator.reset_root_motion();
+                    });
                 }
-                AnimationCommand::ApplyRootMotion { .. } => {}
+                AnimationCommand::ApplyRootMotion { .. } => {
+                    let dt = self
+                        .ecs
+                        .resource::<EcsTime>()
+                        .map(|time| time.delta_time)
+                        .unwrap_or(0.0);
+                    self.apply_root_motion_to_linked(scene_entity, dt);
+                }
             }
         }
     }
@@ -1071,20 +1088,7 @@ impl Engine {
             .set_rotation(scene_entity, (delta.rotation * rotation).normalized());
         let _ = character_move(&mut self.scene, scene_entity, delta.position, dt);
         if let Some(ecs_entity) = self.scene_ecs_entity(scene_entity) {
-            let local = self.scene.get(scene_entity).map(|object| {
-                (
-                    object.transform.local_position,
-                    object.transform.local_rotation,
-                    object.transform.local_scale,
-                )
-            });
-            if let Some((position, rotation, scale)) = local {
-                if let Some(transform) = self.ecs.get_mut::<Transform>(ecs_entity) {
-                    transform.local_position = position;
-                    transform.local_rotation = rotation;
-                    transform.local_scale = scale;
-                }
-            }
+            self.copy_scene_transform_to_ecs(ecs_entity, scene_entity);
         }
     }
 

@@ -133,8 +133,28 @@ fn main() -> Result<(), String> {
             Vec3Key::linear(1.0, Vec3::new(1.25, 0.0, 0.0)),
         ],
     ));
-    let walker = engine.create_primitive(Primitive::Capsule, "Walker");
+    walk.add_track(AnimationTrack::position(
+        "WalkerBody",
+        vec![
+            Vec3Key::linear(0.0, Vec3::new(0.0, -1.0, 0.0)),
+            Vec3Key::linear(0.5, Vec3::new(0.0, -0.88, 0.0)),
+            Vec3Key::linear(1.0, Vec3::new(0.0, -1.0, 0.0)),
+        ],
+    ));
+    // The root is the capsule center at y = 1.0. The capsule mesh spans local y 0..1, so the
+    // visual child is scaled by 2 and moved down by 1 to span y = 0..2 above the ground plane.
+    let walker = engine.scene.create_game_object("Walker");
     engine.scene.set_position(walker, Vec3::new(-1.5, 1.0, 0.0));
+    let walker_body = engine.create_primitive(Primitive::Capsule, "WalkerBody");
+    if !engine.scene.set_parent(walker_body, Some(walker), false) {
+        return Err("could not parent walking character body".to_string());
+    }
+    engine
+        .scene
+        .set_local_position(walker_body, Vec3::new(0.0, -1.0, 0.0));
+    engine
+        .scene
+        .set_local_scale(walker_body, Vec3::new(1.0, 2.0, 1.0));
     {
         let object = engine.scene.get_mut(walker).unwrap();
         object.add(CharacterController::new(0.5, 2.0));
@@ -201,26 +221,38 @@ fn main() -> Result<(), String> {
         .and_then(|obj| obj.get::<Animator>())
         .ok_or_else(|| "walker Animator missing after update".to_string())?;
     let walker_position = engine.scene.local_position(walker);
+    let walker_body_position = engine.scene.local_position(walker_body);
+    let walker_grounded = engine
+        .scene
+        .get(walker)
+        .and_then(|object| object.get::<CharacterController>())
+        .is_some_and(|controller| controller.is_grounded);
     let walker_ecs_position = engine
         .ecs
         .get::<Transform>(walker_ecs)
         .map(|transform| transform.local_position)
         .ok_or_else(|| "walker ECS Transform missing after update".to_string())?;
     println!(
-        "walker clip '{}' at {:.2}s with root motion from ECS: pos=({:.2}, {:.2}, {:.2}), ecs x={:.2}",
+        "walker clip '{}' at {:.2}s with root motion from ECS: pos=({:.2}, {:.2}, {:.2}), body y={:.2}, grounded={}, ecs x={:.2}",
         walker_animator.current_clip().unwrap_or("none"),
         walker_animator.current_clip_time(),
         walker_position.x,
         walker_position.y,
         walker_position.z,
+        walker_body_position.y,
+        walker_grounded,
         walker_ecs_position.x
     );
     if !walker_animator.is_root_motion_enabled()
         || walker_position.x < 1.0
         || (walker_position.y - 1.0).abs() > 0.1
+        || !walker_grounded
+        || walker_body_position.y <= -0.97
         || (walker_ecs_position.x - walker_position.x).abs() > 1e-2
     {
-        return Err("walking character did not move from its root-motion clip".to_string());
+        return Err(
+            "walking character did not move grounded from its root-motion clip".to_string(),
+        );
     }
 
     let image = engine.render(640, 400)?;
