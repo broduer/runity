@@ -4,7 +4,7 @@ use crate::core::{Entity, Scene};
 use crate::math::Vec2;
 use crate::ui::components::*;
 use crate::ui::layout::UiLayout;
-use crate::ui::DEPTH_EPSILON;
+use crate::ui::{depth_in_front, ui_depth_tolerance};
 
 use super::state::{UiEvent, UiEventKind, WidgetKind};
 
@@ -137,21 +137,32 @@ fn is_raycast_target(scene: &Scene, entity: Entity) -> bool {
     widget_kind(scene, entity).is_some()
 }
 
+/// True when `depth` has exactly one value per layout screen pixel.
+pub(super) fn depth_buffer_matches(layout: &UiLayout, depth: &[f32]) -> bool {
+    let w = layout.screen_size.x.round();
+    let h = layout.screen_size.y.round();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let expected = (w as usize).checked_mul(h as usize);
+    expected == Some(depth.len())
+}
+
+/// Treats a depth buffer whose length does not match the layout screen size as absent.
+pub(super) fn valid_depth<'a>(layout: &UiLayout, depth: Option<&'a [f32]>) -> Option<&'a [f32]> {
+    depth.filter(|d| depth_buffer_matches(layout, d))
+}
+
 /// Reads the render depth buffer at a UI screen point (origin bottom-left, +Y up).
 ///
 /// Returns `None` when the point maps outside the buffer or when `depth` does not match the
 /// layout screen size.
 pub(super) fn scene_depth_at(layout: &UiLayout, point: Vec2, depth: &[f32]) -> Option<f32> {
-    let w = layout.screen_size.x.round();
-    let h = layout.screen_size.y.round();
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !depth_buffer_matches(layout, depth) || !point.is_finite() {
         return None;
     }
-    let w = w as usize;
-    let h = h as usize;
-    if depth.len() != w.checked_mul(h)? || !point.is_finite() {
-        return None;
-    }
+    let w = layout.screen_size.x.round() as usize;
+    let h = layout.screen_size.y.round() as usize;
     let px = point.x.floor() as i64;
     if px < 0 || px >= w as i64 {
         return None;
@@ -161,9 +172,15 @@ pub(super) fn scene_depth_at(layout: &UiLayout, point: Vec2, depth: &[f32]) -> O
 }
 
 /// True when a UI surface depth is in front of the scene depth at the same pixel.
-pub(super) fn depth_allows(ui_depth: Option<f32>, scene_depth: Option<f32>) -> bool {
+pub(super) fn depth_allows(
+    layout: &UiLayout,
+    ui_depth: Option<f32>,
+    scene_depth: Option<f32>,
+) -> bool {
     match (ui_depth, scene_depth) {
-        (Some(ui_z), Some(scene_z)) => ui_z <= scene_z + DEPTH_EPSILON,
+        (Some(ui_z), Some(scene_z)) => {
+            depth_in_front(ui_z, scene_z, ui_depth_tolerance(layout, scene_z))
+        }
         _ => true,
     }
 }
@@ -205,6 +222,7 @@ pub(super) fn hit_test_impl(
     point: Vec2,
     depth: Option<&[f32]>,
 ) -> Option<Entity> {
+    let depth = valid_depth(layout, depth);
     if !point.is_finite() {
         return None;
     }
@@ -245,20 +263,23 @@ pub(super) fn hit_test_impl(
         match layout.canvas_mode_for(entity) {
             CanvasRenderMode::ScreenSpaceOverlay => return Some(entity),
             CanvasRenderMode::ScreenSpaceCamera => {
-                if !depth_allows(ui_depth, scene_z) {
+                if !depth_allows(layout, ui_depth, scene_z) {
                     continue;
                 }
                 return Some(entity);
             }
             CanvasRenderMode::WorldSpace => {
-                if !depth_allows(ui_depth, scene_z) {
+                if !depth_allows(layout, ui_depth, scene_z) {
                     continue;
                 }
                 let Some(ui_z) = ui_depth else {
                     continue;
                 };
+                // Keep the existing canvas unless this candidate is clearly nearer; equal depths
+                // keep reverse draw order (the first candidate found).
                 match best_world {
-                    Some((_, best_z)) if ui_z >= best_z - DEPTH_EPSILON => {}
+                    Some((_, best_z))
+                        if depth_in_front(best_z, ui_z, ui_depth_tolerance(layout, ui_z)) => {}
                     _ => best_world = Some((entity, ui_z)),
                 }
             }

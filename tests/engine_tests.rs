@@ -699,6 +699,83 @@ fn overlapping_world_space_canvases_render_and_pick_the_nearest_surface() {
 }
 
 #[test]
+fn long_range_overlapping_world_canvases_compare_depth() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let (near_button, near_clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let near_canvas = engine.scene.parent(near_button).unwrap();
+    engine.scene.set_scale(near_canvas, Vec3::splat(0.05));
+    engine
+        .scene
+        .set_position(near_canvas, Vec3::new(0.0, 0.0, 55.0));
+    let (far_button, far_clicks) = add_world_click_button(&mut engine, Color::GREEN, 10);
+    let far_canvas = engine.scene.parent(far_button).unwrap();
+    engine.scene.set_scale(far_canvas, Vec3::splat(0.05));
+    engine
+        .scene
+        .set_position(far_canvas, Vec3::new(0.0, 0.0, 56.0));
+
+    // At about 60 units a one-unit depth gap is below 1e-4 NDC, but the range-aware test
+    // must still keep the nearer canvas on top.
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.r > 0.6 && center.g < 0.3,
+        "nearer distant world canvas must draw over the farther one: {center:?}"
+    );
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        near_clicks.get(),
+        1,
+        "nearest distant world canvas must take the click"
+    );
+    assert_eq!(
+        far_clicks.get(),
+        0,
+        "farther distant world canvas must not take the click"
+    );
+}
+
+#[test]
+fn switching_cameras_ignores_stale_depth_cache_until_next_render() {
+    let mut engine = Engine::new();
+    let camera_a = engine.create_camera();
+    engine
+        .scene
+        .set_position(camera_a, Vec3::new(0.0, 0.0, -5.0));
+    let camera_b = engine.scene.create_game_object("Camera B");
+    engine
+        .scene
+        .set_position(camera_b, Vec3::new(0.0, 0.0, -5.0));
+    engine
+        .scene
+        .get_mut(camera_b)
+        .unwrap()
+        .add(Camera::default());
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+    let (button, clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let canvas = engine.scene.parent(button).unwrap();
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+
+    // Camera A renders the hidden button into its depth cache.
+    engine.render(400, 300).unwrap();
+    engine.primary_camera = Some(camera_b);
+    engine.scene.set_active(blocker, false);
+
+    // Without a new render, camera B must not reuse camera A's depth buffer.
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        clicks.get(),
+        1,
+        "camera switch must ignore the previous camera's cached depth"
+    );
+}
+
+#[test]
 fn screen_space_overlay_still_clicks_over_3d_geometry() {
     let mut engine = Engine::new();
     let camera = engine.create_camera();

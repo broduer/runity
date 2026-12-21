@@ -7,7 +7,7 @@ use crate::ui::layout::{self, UiLayout};
 
 use super::hit::{
     canvas_raycast_enabled, close_dropdown, depth_allows, find_scroll_rect, find_widget,
-    hit_test_impl, open_dropdowns, push_event, scene_depth_at, widget_kind,
+    hit_test_impl, open_dropdowns, push_event, scene_depth_at, valid_depth, widget_kind,
 };
 use super::keyboard::{
     handle_dropdown_keys, handle_input_field_keys, handle_scrollbar_keys, handle_slider_keys,
@@ -58,6 +58,7 @@ fn step_ui_impl(
     _dt: f32,
     depth: Option<&[f32]>,
 ) -> Vec<UiEvent> {
+    let depth = valid_depth(layout, depth);
     state.events.clear();
     state.clicked = None;
     let pointer = input.mouse_position();
@@ -100,10 +101,18 @@ fn step_ui_impl(
 
     let mut consumed_press = false;
 
-    // Open dropdown popups take precedence over normal hit testing.
+    // Open dropdown popups take precedence over normal hit testing. Overlay popups beat
+    // camera-space popups, which beat world-space popups; overlapping world-space popups pick
+    // the nearest surface and keep draw order on ties.
     if left_pressed {
+        #[derive(Clone, Copy)]
+        enum PopupHit {
+            Option(Entity, usize),
+            Header(Entity),
+        }
         let open = open_dropdowns(scene, layout);
-        let mut selected: Option<(Entity, usize)> = None;
+        let mut chosen: Option<PopupHit> = None;
+        let mut chosen_world_z = f32::INFINITY;
         for &dd_ent in open.iter().rev() {
             if !canvas_raycast_enabled(scene, layout, dd_ent) {
                 continue;
@@ -120,7 +129,7 @@ fn step_ui_impl(
                 continue;
             };
             let scene_z = depth.and_then(|d| scene_depth_at(layout, pointer, d));
-            if !depth_allows(ui_depth, scene_z) {
+            if !depth_allows(layout, ui_depth, scene_z) {
                 continue;
             }
             let scale = layout.canvas_scale_for(dd_ent);
@@ -132,31 +141,57 @@ fn step_ui_impl(
                     && pointer.x < layout.screen_size.x
                     && pointer.y < layout.screen_size.y);
             let clip = layout.clip_rect(scene, dd_ent);
-            if inside_screen && clip.contains(local_pointer) {
-                if let Some(i) = opts.iter().position(|r| r.contains(local_pointer)) {
-                    selected = Some((dd_ent, i));
-                    consumed_press = true;
-                    break;
-                }
-                if rect.contains(local_pointer) {
-                    // Clicking the dropdown header closes its popup without reopening it.
-                    close_dropdown(scene, dd_ent, &mut events);
-                    consumed_press = true;
-                    break;
-                }
+            if !(inside_screen && clip.contains(local_pointer)) {
+                continue;
+            }
+            let hit = if let Some(i) = opts.iter().position(|r| r.contains(local_pointer)) {
+                Some(PopupHit::Option(dd_ent, i))
+            } else if rect.contains(local_pointer) {
+                Some(PopupHit::Header(dd_ent))
+            } else {
+                None
+            };
+            let Some(hit) = hit else {
+                continue;
+            };
+            if !layout.is_world_space(dd_ent) {
+                // Reverse layout order reaches overlay and camera-space popups before world ones;
+                // the first hit is the topmost visible popup in that class.
+                chosen = Some(hit);
+                break;
+            }
+            let z = ui_depth.unwrap_or(f32::INFINITY);
+            if chosen.is_none()
+                || !crate::ui::depth_in_front(
+                    chosen_world_z,
+                    z,
+                    crate::ui::ui_depth_tolerance(layout, z),
+                )
+            {
+                chosen = Some(hit);
+                chosen_world_z = z;
             }
         }
-        if let Some((dd_ent, index)) = selected {
-            for &other in &open {
-                if let Some(d) = scene.get_mut(other).and_then(|o| o.get_mut::<Dropdown>()) {
-                    d.is_open = false;
+        match chosen {
+            Some(PopupHit::Option(dd_ent, index)) => {
+                for &other in &open {
+                    if let Some(d) = scene.get_mut(other).and_then(|o| o.get_mut::<Dropdown>()) {
+                        d.is_open = false;
+                    }
                 }
+                select_dropdown_option(scene, dd_ent, index, &mut events);
+                consumed_press = true;
             }
-            select_dropdown_option(scene, dd_ent, index, &mut events);
-        } else if !consumed_press {
-            // Clicking elsewhere closes any open popups, then processes normally.
-            for &dd_ent in &open {
+            Some(PopupHit::Header(dd_ent)) => {
+                // Clicking the dropdown header closes its popup without reopening it.
                 close_dropdown(scene, dd_ent, &mut events);
+                consumed_press = true;
+            }
+            None => {
+                // Clicking elsewhere closes any open popups, then processes normally.
+                for &dd_ent in &open {
+                    close_dropdown(scene, dd_ent, &mut events);
+                }
             }
         }
         if consumed_press {

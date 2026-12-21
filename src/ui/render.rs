@@ -20,7 +20,7 @@ const EMPTY: UiRect = UiRect {
     height: 0.0,
 };
 
-use super::DEPTH_EPSILON;
+use super::{depth_in_front, ui_depth_tolerance};
 
 struct Painter<'a> {
     target: &'a mut ImageBuffer,
@@ -29,8 +29,9 @@ struct Painter<'a> {
     origin: Vec2,
     /// Target pixels per local layout unit.
     scale: f32,
-    /// Optional opaque-scene depth buffer and plane NDC depth for `ScreenSpaceCamera` canvases.
-    plane_depth: Option<(&'a [f32], f32)>,
+    /// Optional world-surface depth buffer, plane NDC depth and NDC tolerance for
+    /// `ScreenSpaceCamera` canvases.
+    plane_depth: Option<(&'a [f32], f32, f32)>,
     draws: usize,
     fragments: usize,
     painted: bool,
@@ -67,26 +68,27 @@ impl<'a> Painter<'a> {
     }
 
     /// Creates a screen-pixel painter whose pixels are rejected when the canvas plane lies behind
-    /// opaque scene geometry in `depth`.
+    /// rendered world surfaces in `depth`.
     fn with_plane_depth(
         target: &'a mut ImageBuffer,
         clip: UiRect,
         depth: &'a [f32],
         plane_z: f32,
+        tolerance: f32,
     ) -> Self {
         let mut painter = Self::with_mapping(target, clip, Vec2::ZERO, 1.0);
-        painter.plane_depth = Some((depth, plane_z));
+        painter.plane_depth = Some((depth, plane_z, tolerance));
         painter
     }
 
     /// True when the pixel passes the optional camera-plane depth test.
     fn pixel_visible(&self, x: usize, py: usize) -> bool {
-        let Some((depth, plane_z)) = self.plane_depth else {
+        let Some((depth, plane_z, tolerance)) = self.plane_depth else {
             return true;
         };
         let idx = py.saturating_mul(self.target.width).saturating_add(x);
         match depth.get(idx) {
-            Some(&scene_z) => plane_z <= scene_z + DEPTH_EPSILON,
+            Some(&scene_z) => depth_in_front(plane_z, scene_z, tolerance),
             None => true,
         }
     }
@@ -769,8 +771,8 @@ fn render_dropdown_popup(painter: &mut Painter, dd: &Dropdown, rect: UiRect, uni
 
 /// Paints one UI entity. Returns true when at least one pixel was drawn.
 ///
-/// `occlusion` is an optional opaque-scene depth buffer and plane NDC depth for
-/// `ScreenSpaceCamera` canvases; when present, pixels behind scene geometry are skipped.
+/// `occlusion` is an optional world-surface depth buffer and plane NDC depth for
+/// `ScreenSpaceCamera` canvases; when present, pixels behind scene surfaces are skipped.
 fn render_entity(
     scene: &Scene,
     layout: &UiLayout,
@@ -813,7 +815,13 @@ fn render_entity(
     }
     let unit_scale = layout.canvas_scale_for(entity);
     let mut painter = match occlusion {
-        Some((depth, plane_z)) => Painter::with_plane_depth(target, clip, depth, plane_z),
+        Some((depth, plane_z)) => Painter::with_plane_depth(
+            target,
+            clip,
+            depth,
+            plane_z,
+            ui_depth_tolerance(layout, plane_z),
+        ),
         None => Painter::with_mapping(target, clip, origin, scale),
     };
 
@@ -963,7 +971,13 @@ fn render_screen_canvas(
         }
         let unit_scale = layout.canvas_scale_for(entity);
         let mut painter = match occlusion {
-            Some((depth, plane_z)) => Painter::with_plane_depth(target, clip, depth, plane_z),
+            Some((depth, plane_z)) => Painter::with_plane_depth(
+                target,
+                clip,
+                depth,
+                plane_z,
+                ui_depth_tolerance(layout, plane_z),
+            ),
             None => Painter::new(target, clip),
         };
         render_dropdown_popup(&mut painter, dd, rect, unit_scale);
@@ -1056,7 +1070,7 @@ fn render_overlay_layers(
     }
 }
 
-/// Renders all UI elements in `layout` into `target` (alpha blended) without an opaque scene
+/// Renders all UI elements in `layout` into `target` (alpha blended) without a world-surface
 /// depth buffer.
 ///
 /// World-space canvases render first into an offscreen buffer and are composited through the
@@ -1269,6 +1283,7 @@ fn raster_offscreen_triangle(
     tri: [ScreenVertex; 3],
     offscreen: &ImageBuffer,
     target: &mut ImageBuffer,
+    view: &super::layout::UiCamera,
     depth: Option<&[f32]>,
     mut world_ui_depth: Option<&mut [f32]>,
     clip: (i32, i32, i32, i32),
@@ -1338,14 +1353,16 @@ fn raster_offscreen_triangle(
             }
             if let Some(depth) = depth {
                 if let Some(&scene_z) = depth.get(idx) {
-                    if z > scene_z + DEPTH_EPSILON {
+                    if !depth_in_front(z, scene_z, view.depth_tolerance(scene_z)) {
                         continue;
                     }
                 }
             }
             if let Some(ui_depth) = world_ui_depth.as_deref() {
                 if let Some(&stored) = ui_depth.get(idx) {
-                    if z > stored + DEPTH_EPSILON {
+                    if stored.is_finite()
+                        && !depth_in_front(z, stored, view.depth_tolerance(stored))
+                    {
                         continue;
                     }
                 }
@@ -1475,6 +1492,7 @@ fn composite_world_canvas(
             [projected[0], projected[i], projected[i + 1]],
             offscreen,
             target,
+            view,
             depth,
             world_ui_depth.as_deref_mut(),
             clip,

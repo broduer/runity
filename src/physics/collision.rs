@@ -49,6 +49,10 @@ pub(crate) enum ColliderGeom {
         triangles: Vec<[Vec3; 3]>,
         /// World-space bounds center used to orient mesh-versus-mesh contact normals.
         bounds_center: Vec3,
+        /// World-space AABB minimum of the kept triangles.
+        bounds_min: Vec3,
+        /// World-space AABB maximum of the kept triangles.
+        bounds_max: Vec3,
     },
 }
 
@@ -101,20 +105,20 @@ impl ColliderGeom {
                 BoundsState::finite([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z], 0.0)
             }
             ColliderGeom::Plane { .. } => BoundsState::Unbounded,
-            ColliderGeom::Mesh { triangles, .. } => {
-                if triangles.is_empty() {
+            ColliderGeom::Mesh {
+                bounds_min,
+                bounds_max,
+                ..
+            } => {
+                if bounds_min.x > bounds_max.x {
                     return BoundsState::Empty;
                 }
-                let mut lo = Vec3::splat(f32::INFINITY);
-                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                for tri in triangles {
-                    for &v in tri {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
-                }
                 // Mirrors the maximum motion skin used for parallel mesh faces (0.5).
-                BoundsState::finite([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z], 0.5)
+                BoundsState::finite(
+                    [bounds_min.x, bounds_min.y, bounds_min.z],
+                    [bounds_max.x, bounds_max.y, bounds_max.z],
+                    0.5,
+                )
             }
         }
     }
@@ -198,6 +202,8 @@ impl ColliderGeom {
                 let (bounds_center, _) = shape.local_bounds();
                 let c = position + rotation * scale.scale(local_center + bounds_center);
                 let mut triangles = Vec::with_capacity(indices.len() / 3);
+                let mut bounds_min = Vec3::splat(f32::INFINITY);
+                let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
                 for tri in indices.chunks_exact(3) {
                     let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                     if ia >= vertices.len() || ib >= vertices.len() || ic >= vertices.len() {
@@ -212,12 +218,18 @@ impl ColliderGeom {
                     // produce a stable contact normal.
                     let n = (world[1] - world[0]).cross(world[2] - world[0]);
                     if n.is_finite() && n.sqr_magnitude() > 1e-16 {
+                        for v in world {
+                            bounds_min = bounds_min.min(v);
+                            bounds_max = bounds_max.max(v);
+                        }
                         triangles.push(world);
                     }
                 }
                 ColliderGeom::Mesh {
                     triangles,
                     bounds_center: c,
+                    bounds_min,
+                    bounds_max,
                 }
             }
         }

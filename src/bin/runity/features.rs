@@ -12,7 +12,7 @@ pub(crate) fn print_features() {
         ("audio", "Clips and synthesis, WAV encode/decode, mixer buses and effects, spatial falloff, pitch, looping, offline mixer"),
         ("ai", "NavMesh A* with string pulling, transformed terrain sampling, height-aware layered scene/auto baking with stacked overhang surfaces and headroom, NavMeshAgent height and clearance filtering, vertical-extent-aware rotated obstacles, off-mesh links, behavior trees, steering, perception"),
         ("particles", "ParticleSystem shapes, bursts, gradients, size curves, deterministic RNG, billboard rendering, LineRenderer, TrailRenderer"),
-        ("ui", "Overlay, camera-viewport ScreenSpaceCamera honoring plane distance, and projected world-space Canvas with depth-tested rendering, scale factor, RectTransform anchors, layout groups, fitters, widgets, Image/RawImage/Text bitmap font, Mask, RectMask2D, pointer/keyboard events"),
+        ("ui", "Overlay, camera-viewport ScreenSpaceCamera honoring plane distance, and projected world-space Canvas with depth-tested rendering, depth-aware picking, world-canvas depth ordering, scale factor, RectTransform anchors, layout groups, fitters, widgets, Image/RawImage/Text bitmap font, Mask, RectMask2D, pointer/keyboard events"),
         ("tilemap", "Grid, tile layers, TilemapRenderer, TilemapCollider, solid-tile 2D physics and raycasts"),
         ("terrain", "Heightfields, layers, splat painting, raise/smooth/flatten brushes, mesh generation, transform-aware raycasts, exact height sampling and ground contacts"),
         ("ecs", "DOTS-style entities with generations, sparse-set components, resources, systems"),

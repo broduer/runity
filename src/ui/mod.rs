@@ -7,10 +7,13 @@
 //! and are depth-tested at their `Canvas::plane_distance`. `WorldSpace` canvases are laid out in
 //! canvas-local units and are projected, rendered and picked through the active camera when
 //! camera context is supplied to [`compute_with_camera`] or [`render_ui_with_camera`].
-//! [`render_ui_with_depth`] and [`render_ui_camera_layers`] use an opaque scene depth buffer to
-//! occlude world-space and camera-plane canvases behind 3D geometry. Render and hit-test classes
-//! from lowest to highest are `WorldSpace`, `ScreenSpaceCamera` and `ScreenSpaceOverlay`; overlay
-//! canvases are drawn once after all cameras.
+//! [`render_ui_with_depth`] and [`render_ui_camera_layers`] use the rendered world-surface depth
+//! buffer (opaque and transparent geometry plus tilemaps) to occlude world-space and camera-plane
+//! canvases behind 3D geometry. [`hit_test_with_depth`] and [`step_ui_with_depth`] use the same
+//! depth buffer for picking, skipping hidden canvases, and overlapping world-space canvases compare
+//! depth during both rendering and picking. Render and hit-test classes from lowest to highest are
+//! `WorldSpace`, `ScreenSpaceCamera` and `ScreenSpaceOverlay`; overlay canvases are drawn once
+//! after all cameras and ignore scene depth.
 
 pub mod components;
 pub mod events;
@@ -24,9 +27,25 @@ pub use events::{
     UiEventKind, UiState, WidgetKind,
 };
 
-/// Depth tolerance for UI occlusion tests. Fragments within this distance of the stored scene
-/// depth count as visible, which keeps coplanar UI from flickering.
-pub(crate) const DEPTH_EPSILON: f32 = 1e-4;
+/// Smallest normalized-device-depth tolerance used when no camera clip range is available.
+pub(crate) const DEPTH_FALLBACK_NDC: f32 = 1e-7;
+
+/// Tolerance in normalized device depth at `ndc_z` for the layout camera.
+///
+/// The tolerance corresponds to a small world-space separation, so coplanar UI does not flicker
+/// while distant overlapping canvases can still be ordered by depth.
+pub(crate) fn ui_depth_tolerance(layout: &UiLayout, ndc_z: f32) -> f32 {
+    layout
+        .camera_view
+        .as_ref()
+        .map(|view| view.depth_tolerance(ndc_z))
+        .unwrap_or(DEPTH_FALLBACK_NDC)
+}
+
+/// True when `front` lies in front of `back`, allowing `tolerance` in normalized device depth.
+pub(crate) fn depth_in_front(front: f32, back: f32, tolerance: f32) -> bool {
+    front <= back + tolerance
+}
 pub use layout::{
     compute, compute_with_camera, directional_fraction, directional_point, dropdown_option_rects,
     UiCamera, UiLayout, UiRect,

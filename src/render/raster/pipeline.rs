@@ -93,12 +93,12 @@ pub fn render_scene_with_billboards_with_stats(
     (frame.image, frame.stats)
 }
 
-/// Renders the world plus extra soft particle billboards and returns the image, opaque depth
-/// buffer and stats.
+/// Renders the world plus extra soft particle billboards and returns the image, world-surface
+/// depth buffer and stats.
 ///
 /// Depth follows the layout described on [`RenderFrame`]. UI compositors such as
-/// [`crate::ui::render_ui_with_depth`] use it to occlude world-space and camera-plane canvases
-/// behind opaque 3D geometry.
+/// [`crate::ui::render_ui_with_depth`] and depth-aware UI picking use it to test world-space and
+/// camera-plane canvases against rendered world surfaces, including transparent geometry.
 pub fn render_scene_frame_with_billboards(
     scene: &Scene,
     camera_entity: Entity,

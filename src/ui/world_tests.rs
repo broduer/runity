@@ -1076,6 +1076,165 @@ fn world_canvas_render_clips_to_partial_camera_viewport() {
     assert!(stats.ui_elements >= 1);
 }
 
+fn add_world_dropdown(scene: &mut Scene, sorting_order: i32, z: f32) -> (Entity, Entity) {
+    let canvas = add_world_canvas(scene, Vec2::new(200.0, 100.0));
+    scene
+        .get_mut(canvas)
+        .unwrap()
+        .get_mut::<Canvas>()
+        .unwrap()
+        .sorting_order = sorting_order;
+    scene.set_position(canvas, Vec3::new(0.0, 0.0, z));
+    let dd = scene.create_child(canvas, "Dropdown").unwrap();
+    {
+        let obj = scene.get_mut(dd).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 24.0)));
+        let mut dropdown = Dropdown::with_options(["A", "B", "C"]);
+        dropdown.is_open = true;
+        obj.add(dropdown);
+    }
+    (canvas, dd)
+}
+
+#[test]
+fn invalid_depth_buffer_falls_back_to_draw_order_for_world_canvases() {
+    let mut scene = Scene::new("invalid-depth");
+    let camera_entity = add_camera(&mut scene);
+    let camera = scene
+        .get(camera_entity)
+        .unwrap()
+        .get::<Camera>()
+        .unwrap()
+        .clone();
+    let near_canvas = add_world_canvas(&mut scene, Vec2::new(200.0, 100.0));
+    scene.set_position(near_canvas, Vec3::new(0.0, 0.0, 0.0));
+    let near_button = add_button(
+        &mut scene,
+        near_canvas,
+        "Near",
+        RectTransform::center(Vec2::new(160.0, 80.0)),
+        Color::RED,
+    );
+    let far_canvas = add_world_canvas(&mut scene, Vec2::new(200.0, 100.0));
+    scene
+        .get_mut(far_canvas)
+        .unwrap()
+        .get_mut::<Canvas>()
+        .unwrap()
+        .sorting_order = 10;
+    scene.set_position(far_canvas, Vec3::new(0.0, 0.0, 1.0));
+    let far_button = add_button(
+        &mut scene,
+        far_canvas,
+        "Far",
+        RectTransform::center(Vec2::new(160.0, 80.0)),
+        Color::GREEN,
+    );
+    let center = Vec2::new(200.0, 150.0);
+    let layout = layout_with(&scene, camera_entity, &camera, SCREEN);
+    assert_eq!(hit_test(&scene, &layout, center), Some(far_button));
+
+    // A wrong-sized buffer must behave like no depth at all rather than switching to nearest
+    // world-canvas ordering.
+    let bad = vec![0.0; 3];
+    assert_eq!(
+        hit_test_with_depth(&scene, &layout, center, &bad),
+        Some(far_button),
+        "invalid depth buffer must fall back to draw order"
+    );
+    let depth = vec![f32::INFINITY; 400 * 300];
+    assert_eq!(
+        hit_test_with_depth(&scene, &layout, center, &depth),
+        Some(near_button),
+        "valid depth buffer picks the nearest world canvas"
+    );
+}
+
+#[test]
+fn world_space_dropdown_popups_pick_nearest_canvas() {
+    let mut scene = Scene::new("popup-depth");
+    let camera_entity = add_camera(&mut scene);
+    let camera = scene
+        .get(camera_entity)
+        .unwrap()
+        .get::<Camera>()
+        .unwrap()
+        .clone();
+    let (_near_canvas, near_dd) = add_world_dropdown(&mut scene, 0, 0.0);
+    let (_far_canvas, far_dd) = add_world_dropdown(&mut scene, 10, 1.0);
+    let layout = layout_with(&scene, camera_entity, &camera, SCREEN);
+    let dd_rect = layout.rect(near_dd).unwrap();
+    let scale = layout.canvas_scale_for(near_dd);
+    let item_height = scene
+        .get(near_dd)
+        .unwrap()
+        .get::<Dropdown>()
+        .unwrap()
+        .item_height;
+    let options = layout::dropdown_option_rects(dd_rect, 3, item_height * scale);
+    let local = options[1].center();
+    let point = layout
+        .local_to_screen(&scene, near_dd, local)
+        .expect("popup option must project on screen");
+    let depth = vec![f32::INFINITY; 400 * 300];
+    let mut input = Input::new();
+    input.set_mouse_position(point);
+    input.mouse_press(MouseButton::Left);
+    let mut state = UiState::new();
+    step_ui_with_depth(&mut scene, &input, &layout, &mut state, 1.0 / 60.0, &depth);
+    let near = scene.get(near_dd).unwrap().get::<Dropdown>().unwrap();
+    let far = scene.get(far_dd).unwrap().get::<Dropdown>().unwrap();
+    assert_eq!(
+        near.selected_index, 1,
+        "nearest world-space popup must take the option click"
+    );
+    assert_eq!(
+        far.selected_index, 0,
+        "farther world-space popup must not take the option click"
+    );
+}
+
+#[test]
+fn hidden_world_dropdown_popup_ignores_option_click_behind_scene_depth() {
+    let mut scene = Scene::new("popup-occluded");
+    let camera_entity = add_camera(&mut scene);
+    let camera = scene
+        .get(camera_entity)
+        .unwrap()
+        .get::<Camera>()
+        .unwrap()
+        .clone();
+    let (_canvas, dd) = add_world_dropdown(&mut scene, 0, 0.0);
+    let layout = layout_with(&scene, camera_entity, &camera, SCREEN);
+    let dd_rect = layout.rect(dd).unwrap();
+    let scale = layout.canvas_scale_for(dd);
+    let item_height = scene
+        .get(dd)
+        .unwrap()
+        .get::<Dropdown>()
+        .unwrap()
+        .item_height;
+    let options = layout::dropdown_option_rects(dd_rect, 3, item_height * scale);
+    let local = options[1].center();
+    let point = layout
+        .local_to_screen(&scene, dd, local)
+        .expect("popup option must project on screen");
+    let mut depth = vec![f32::INFINITY; 400 * 300];
+    let px = point.x.floor() as usize;
+    let py = (300.0 - point.y).floor() as usize;
+    depth[py * 400 + px] = 0.1;
+    let mut input = Input::new();
+    input.set_mouse_position(point);
+    input.mouse_press(MouseButton::Left);
+    let mut state = UiState::new();
+    step_ui_with_depth(&mut scene, &input, &layout, &mut state, 1.0 / 60.0, &depth);
+    let dropdown = scene.get(dd).unwrap().get::<Dropdown>().unwrap();
+    assert_eq!(
+        dropdown.selected_index, 0,
+        "occluded popup option must not be selected"
+    );
+}
+
 #[test]
 fn depth_aware_hit_test_skips_occluded_world_button_and_keeps_overlay() {
     let mut scene = Scene::new("ui-depth-pick");

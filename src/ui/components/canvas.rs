@@ -24,7 +24,8 @@ pub enum CanvasRenderMode {
     /// Draws in screen-pixel coordinates over the rendering camera's viewport at
     /// [`Canvas::plane_distance`] in front of the camera. When camera context is supplied, the
     /// canvas rectangle matches the camera viewport and rendering is depth-tested against
-    /// opaque 3D geometry: objects closer than the canvas plane occlude it, and a plane outside
+    /// rendered world surfaces (including transparent geometry and tilemaps): objects closer than
+    /// the canvas plane occlude it, and a plane outside
     /// the camera's near/far range is hidden. A canvas without camera context falls back to the
     /// full screen rectangle without camera context, and is hidden when the plane falls outside
     /// the near/far range. Camera-space canvases draw and hit-test above `WorldSpace` canvases
@@ -65,7 +66,7 @@ pub struct Canvas {
     pub scale_factor: f32,
     /// Distance in front of the camera for `ScreenSpaceCamera` canvases (default `100.0`).
     /// One layout pixel maps to one target pixel across the camera viewport, while rendering
-    /// tests the canvas plane at this distance against the opaque scene depth buffer. Geometry
+    /// tests the canvas plane at this distance against the world-surface depth buffer. Geometry
     /// closer than the plane occludes the canvas; a non-positive or non-finite distance falls
     /// back to `100.0`, and a plane outside the camera's near/far range is hidden.
     #[serde(default = "default_plane_distance")]

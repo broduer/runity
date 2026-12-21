@@ -33,6 +33,12 @@ pub struct UiCamera {
     pub target_size: Vec2,
     /// Camera viewport in target pixels, with `x` and `y` measured from the top-left.
     pub viewport: UiRect,
+    /// Camera near clip distance in world units, sanitized to match the projection.
+    pub near_clip: f32,
+    /// Camera far clip distance in world units, sanitized to match the projection.
+    pub far_clip: f32,
+    /// True when the camera uses an orthographic projection.
+    pub orthographic: bool,
 }
 
 impl UiCamera {
@@ -70,6 +76,37 @@ impl UiCamera {
             Some(z)
         } else {
             None
+        }
+    }
+
+    /// Normalized device depth tolerance at `ndc_z` that corresponds to a 0.001-unit world-space
+    /// separation for this camera's clip range and projection. Keeps the occlusion test stable
+    /// near the camera without letting distant canvases collapse into a tie.
+    pub(crate) fn depth_tolerance(&self, ndc_z: f32) -> f32 {
+        const WORLD_EPSILON: f32 = 1e-3;
+        const MIN_NDC_EPSILON: f32 = 1e-7;
+        if !ndc_z.is_finite() {
+            return MIN_NDC_EPSILON;
+        }
+        let range = self.far_clip - self.near_clip;
+        if !range.is_finite() || range <= 0.0 {
+            return 1e-4;
+        }
+        let ndc_eps = if self.orthographic {
+            WORLD_EPSILON / range
+        } else {
+            let z_const = self.far_clip / range;
+            let denom = (z_const - ndc_z).max(1e-6);
+            let distance = (self.near_clip * self.far_clip) / (range * denom);
+            if !distance.is_finite() || distance <= 0.0 {
+                return MIN_NDC_EPSILON;
+            }
+            WORLD_EPSILON * denom / distance
+        };
+        if ndc_eps.is_finite() {
+            ndc_eps.max(MIN_NDC_EPSILON)
+        } else {
+            MIN_NDC_EPSILON
         }
     }
 
@@ -186,6 +223,8 @@ pub(crate) fn camera_view_from(
     let aspect = (vw / vh).max(1e-5);
     let view_projection = camera.view_projection(camera_world, aspect);
     let inverse_view_projection = view_projection.inverse();
+    let near_clip = camera.near_clip_plane.max(1e-4);
+    let far_clip = camera.far_clip_plane.max(near_clip + 1e-3);
     UiCamera {
         camera_entity,
         camera_world,
@@ -193,6 +232,9 @@ pub(crate) fn camera_view_from(
         inverse_view_projection,
         target_size: Vec2::new(sw, sh),
         viewport: UiRect::new(vx, vy, vw, vh),
+        near_clip,
+        far_clip,
+        orthographic: camera.orthographic,
     }
 }
 

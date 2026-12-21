@@ -10,7 +10,7 @@ use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, Input, LogBuffer, PlayerPrefs, Prefab,
     Scene, Time,
 };
-use crate::math::{Color, Rng, Vec2, Vec3};
+use crate::math::{Color, Mat4, Rng, Vec2, Vec3};
 use crate::networking::{self, NetworkEvent, NetworkRuntime, RpcCall};
 use crate::particles;
 use crate::physics::{
@@ -26,6 +26,46 @@ use crate::terrain::{self, Terrain, TerrainCollider, TerrainData};
 use crate::tilemap;
 use crate::ui::{self, UiEvent, UiState};
 use crate::video;
+
+/// Cached world-surface depth from the preferred camera's most recent render, keyed to the
+/// camera entity, camera world matrix and target size so stale buffers are never used for picking.
+#[derive(Default)]
+struct UiDepthCache {
+    depth: Vec<f32>,
+    size: (usize, usize),
+    camera: Option<Entity>,
+    camera_world: Option<Mat4>,
+}
+
+impl UiDepthCache {
+    fn store(&mut self, depth: Vec<f32>, size: (usize, usize), camera: Entity, world: Mat4) {
+        self.depth = depth;
+        self.size = size;
+        self.camera = Some(camera);
+        self.camera_world = Some(world);
+    }
+
+    fn depth_for(&self, screen_size: Vec2, camera: Option<(Entity, Mat4)>) -> Option<&[f32]> {
+        let w = if screen_size.x.is_finite() {
+            screen_size.x.round().max(0.0) as usize
+        } else {
+            0
+        };
+        let h = if screen_size.y.is_finite() {
+            screen_size.y.round().max(0.0) as usize
+        } else {
+            0
+        };
+        if w == 0 || h == 0 || self.size != (w, h) || self.depth.len() != w.saturating_mul(h) {
+            return None;
+        }
+        let (entity, world) = camera?;
+        if self.camera != Some(entity) || self.camera_world != Some(world) {
+            return None;
+        }
+        Some(&self.depth)
+    }
+}
 
 /// Callbacks for a Rust script attached to a scene object (Runity's `MonoBehaviour`).
 ///
@@ -222,10 +262,9 @@ pub struct Engine {
     physics_runtime: PhysicsRuntime,
     physics2d_runtime: Physics2DRuntime,
     pending_destroy: Vec<Entity>,
-    /// World-surface depth buffer from the most recent render of the UI camera, used for
+    /// World-surface depth cache from the most recent render of the preferred camera, used for
     /// depth-aware UI picking in the next update.
-    ui_occlusion: Vec<f32>,
-    ui_occlusion_size: (usize, usize),
+    ui_occlusion: UiDepthCache,
 }
 
 impl Default for Engine {
@@ -270,8 +309,7 @@ impl Engine {
             physics_runtime: PhysicsRuntime::default(),
             physics2d_runtime: Physics2DRuntime::default(),
             pending_destroy: Vec::new(),
-            ui_occlusion: Vec::new(),
-            ui_occlusion_size: (0, 0),
+            ui_occlusion: UiDepthCache::default(),
         }
     }
 
@@ -690,38 +728,30 @@ impl Engine {
             ),
             None => ui::compute(&self.scene, self.ui_screen_size),
         };
-        // Use the last rendered world depth so hidden canvases do not take pointer events.
-        let ui_w = if self.ui_screen_size.x.is_finite() {
-            self.ui_screen_size.x.round().max(0.0) as usize
-        } else {
-            0
-        };
-        let ui_h = if self.ui_screen_size.y.is_finite() {
-            self.ui_screen_size.y.round().max(0.0) as usize
-        } else {
-            0
-        };
-        let depth_matches = ui_w > 0
-            && ui_h > 0
-            && self.ui_occlusion_size == (ui_w, ui_h)
-            && self.ui_occlusion.len() == ui_w.saturating_mul(ui_h);
-        let ui_events = if depth_matches {
-            ui::step_ui_with_depth(
+        // Use the last rendered world depth for the same camera and size so hidden canvases do
+        // not take pointer events. A camera switch or layout size change ignores the stale cache.
+        let depth_camera = camera_context
+            .as_ref()
+            .map(|(entity, _, world)| (*entity, *world));
+        let ui_events = match self
+            .ui_occlusion
+            .depth_for(self.ui_screen_size, depth_camera)
+        {
+            Some(depth) => ui::step_ui_with_depth(
                 &mut self.scene,
                 &self.input,
                 &layout,
                 &mut self.ui,
                 scaled_dt,
-                &self.ui_occlusion,
-            )
-        } else {
-            ui::step_ui(
+                depth,
+            ),
+            None => ui::step_ui(
                 &mut self.scene,
                 &self.input,
                 &layout,
                 &mut self.ui,
                 scaled_dt,
-            )
+            ),
         };
         for event in &ui_events {
             let target = event.target;
@@ -1051,8 +1081,8 @@ impl Engine {
             }
             merge_render_stats(&mut stats, &cam_stats);
             if camera_entity == preferred_camera {
-                self.ui_occlusion = depth;
-                self.ui_occlusion_size = (w, h);
+                self.ui_occlusion
+                    .store(depth, (w, h), camera_entity, camera_world);
             }
         }
 
