@@ -3,6 +3,8 @@
 use crate::core::{Entity, Scene};
 use crate::math::Vec2;
 
+use crate::physics::broadphase::BoundsState;
+
 use super::components::Collider2DShape;
 
 #[derive(Clone, Debug)]
@@ -18,7 +20,36 @@ pub(super) enum Geom2 {
     }, // angle in radians
 }
 
-impl Geom2 {}
+impl Geom2 {
+    /// Broad-phase bounds for this 2D geometry.
+    pub(super) fn bounds(&self) -> BoundsState<2> {
+        match self {
+            Geom2::Circle { center, radius } => {
+                let r = *radius;
+                BoundsState::finite(
+                    [center.x - r, center.y - r],
+                    [center.x + r, center.y + r],
+                    0.0,
+                )
+            }
+            Geom2::Box {
+                center,
+                half,
+                angle,
+            } => {
+                let c = angle.cos().abs();
+                let s = angle.sin().abs();
+                let ex = half.x * c + half.y * s;
+                let ey = half.x * s + half.y * c;
+                BoundsState::finite(
+                    [center.x - ex, center.y - ey],
+                    [center.x + ex, center.y + ey],
+                    0.0,
+                )
+            }
+        }
+    }
+}
 
 pub(super) fn rot2(v: Vec2, angle: f32) -> Vec2 {
     let (s, c) = angle.sin_cos();

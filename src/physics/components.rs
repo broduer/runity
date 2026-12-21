@@ -570,6 +570,10 @@ pub struct PhysicsSettings {
     /// Seconds a low-energy body must stay below the sleep thresholds before it sleeps.
     /// `0` or a non-finite value disables automatic sleeping.
     pub sleep_delay: f32,
+    /// Use the deterministic sweep-and-prune broad phase before exact narrowing tests
+    /// (default `true`). Set to `false` to test every collider pair, which gives identical
+    /// contacts but is much slower on large levels.
+    pub broad_phase: bool,
 }
 
 impl Default for PhysicsSettings {
@@ -581,6 +585,7 @@ impl Default for PhysicsSettings {
             restitution_threshold: 1.0,
             sleep_threshold: 0.01,
             sleep_delay: 0.5,
+            broad_phase: true,
         }
     }
 }

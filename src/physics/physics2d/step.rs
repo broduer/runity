@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::core::{Entity, Scene};
 use crate::math::{Vec2, Vec3};
 
+use crate::physics::broadphase::{self, BoundsState};
 use crate::physics::world::ColliderPair;
 
 use super::components::{
@@ -226,45 +227,50 @@ pub fn step_physics2d(
     let mut contacts: Vec<Contact2Data> = Vec::new();
     let mut current_triggers: BTreeSet<(Entity, Entity)> = BTreeSet::new();
     let mut current_collisions: BTreeSet<(Entity, Entity)> = BTreeSet::new();
-    for i in 0..colliders.len() {
-        for j in (i + 1)..colliders.len() {
-            let ca = &colliders[i];
-            let cb = &colliders[j];
-            if ca.entity == cb.entity || (ca.body.is_none() && cb.body.is_none()) {
+    let candidate_pairs = if settings.broad_phase {
+        let bounds: Vec<BoundsState<2>> = geoms.iter().map(|g| g.bounds()).collect();
+        let has_body: Vec<bool> = colliders.iter().map(|c| c.body.is_some()).collect();
+        broadphase::candidate_pairs(&bounds, &has_body)
+    } else {
+        broadphase::all_pairs(colliders.len())
+    };
+    for (i, j) in candidate_pairs {
+        let ca = &colliders[i];
+        let cb = &colliders[j];
+        if ca.entity == cb.entity || (ca.body.is_none() && cb.body.is_none()) {
+            continue;
+        }
+        let Some(gc) = contact_geoms2(&geoms[i], &geoms[j]) else {
+            continue;
+        };
+        let (lo, hi) = pair_key(ca.entity, cb.entity);
+        let swapped = ca.entity != lo;
+        let normal = if swapped { -gc.normal } else { gc.normal };
+        if ca.is_trigger || cb.is_trigger {
+            current_triggers.insert((lo, hi));
+        } else {
+            let ia = ca.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
+            let ib = cb.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
+            if ia + ib <= 0.0 {
                 continue;
             }
-            let Some(gc) = contact_geoms2(&geoms[i], &geoms[j]) else {
-                continue;
-            };
-            let (lo, hi) = pair_key(ca.entity, cb.entity);
-            let swapped = ca.entity != lo;
-            let normal = if swapped { -gc.normal } else { gc.normal };
-            if ca.is_trigger || cb.is_trigger {
-                current_triggers.insert((lo, hi));
+            current_collisions.insert((lo, hi));
+            let (a, b) = if swapped {
+                (cb.body, ca.body)
             } else {
-                let ia = ca.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
-                let ib = cb.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
-                if ia + ib <= 0.0 {
-                    continue;
-                }
-                current_collisions.insert((lo, hi));
-                let (a, b) = if swapped {
-                    (cb.body, ca.body)
-                } else {
-                    (ca.body, cb.body)
-                };
-                contacts.push(Contact2Data {
-                    a,
-                    b,
-                    lo,
-                    hi,
-                    normal,
-                    penetration: gc.penetration,
-                    point: gc.point,
-                    bounciness: ca.bounciness.max(cb.bounciness),
-                    friction: (ca.friction * cb.friction).sqrt().clamp(0.0, 1.0),
-                });
-            }
+                (ca.body, cb.body)
+            };
+            contacts.push(Contact2Data {
+                a,
+                b,
+                lo,
+                hi,
+                normal,
+                penetration: gc.penetration,
+                point: gc.point,
+                bounciness: ca.bounciness.max(cb.bounciness),
+                friction: (ca.friction * cb.friction).sqrt().clamp(0.0, 1.0),
+            });
         }
     }
 

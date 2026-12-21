@@ -1,5 +1,6 @@
 //! 3D and 2D physics: rigid bodies, colliders, triggers, impulses, joints, raycasts and character movement.
 
+mod broadphase;
 mod character;
 mod collision;
 mod components;

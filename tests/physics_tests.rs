@@ -1822,3 +1822,209 @@ fn character_controller_steps_onto_low_ledge_but_not_tall_wall() {
         "tall wall must still block stepping, at {p:?}"
     );
 }
+
+fn broad_phase_scene_3d() -> (Scene, Vec<Entity>) {
+    let (mut scene, _floor) = scene_with_plane();
+    let sphere = add_dynamic_sphere(&mut scene, "Sphere", Vec3::new(0.0, 2.0, 0.0), 0.5, 1.0);
+    let capsule = scene.create_game_object("Capsule");
+    scene.set_position(capsule, Vec3::new(1.4, 4.0, 0.0));
+    scene.get_mut(capsule).unwrap().add(Rigidbody::dynamic(1.0));
+    scene
+        .get_mut(capsule)
+        .unwrap()
+        .add(Collider::capsule(0.3, 1.2));
+    let box_ent = scene.create_game_object("Box");
+    scene.set_position(box_ent, Vec3::new(-1.2, 4.5, 0.0));
+    scene.get_mut(box_ent).unwrap().add(Rigidbody::dynamic(1.0));
+    scene
+        .get_mut(box_ent)
+        .unwrap()
+        .add(Collider::box_collider(Vec3::ONE));
+    let trigger = scene.create_game_object("Trigger");
+    scene.set_position(trigger, Vec3::new(0.5, 1.0, 0.0));
+    scene
+        .get_mut(trigger)
+        .unwrap()
+        .add(Collider::box_collider(Vec3::splat(2.5)).trigger());
+    let platform = scene.create_game_object("Platform");
+    scene.set_position(platform, Vec3::new(2.2, 0.5, -1.0));
+    scene
+        .get_mut(platform)
+        .unwrap()
+        .add(Collider::box_collider(Vec3::new(2.0, 1.0, 2.0)));
+    let far = add_dynamic_sphere(
+        &mut scene,
+        "FarSphere",
+        Vec3::new(50.0, 2.0, -20.0),
+        0.4,
+        1.0,
+    );
+    (scene, vec![sphere, capsule, box_ent, far])
+}
+
+#[test]
+fn broad_phase_matches_all_pairs_in_3d_and_still_hits_infinite_plane() {
+    let (mut fast_scene, fast_bodies) = broad_phase_scene_3d();
+    let (mut slow_scene, slow_bodies) = broad_phase_scene_3d();
+    let fast_settings = PhysicsSettings::default();
+    assert!(fast_settings.broad_phase, "broad phase is on by default");
+    let mut slow_settings = fast_settings.clone();
+    slow_settings.broad_phase = false;
+    let mut fast_runtime = PhysicsRuntime::default();
+    let mut slow_runtime = PhysicsRuntime::default();
+    for _ in 0..180 {
+        let fast_events = step_physics(
+            &mut fast_scene,
+            &fast_settings,
+            &mut fast_runtime,
+            1.0 / 60.0,
+        );
+        let slow_events = step_physics(
+            &mut slow_scene,
+            &slow_settings,
+            &mut slow_runtime,
+            1.0 / 60.0,
+        );
+        assert_eq!(
+            fast_events.collision_enters.len(),
+            slow_events.collision_enters.len()
+        );
+        assert_eq!(
+            fast_events.trigger_enters.len(),
+            slow_events.trigger_enters.len()
+        );
+    }
+    for (&fast, &slow) in fast_bodies.iter().zip(&slow_bodies) {
+        let fp = fast_scene.position(fast);
+        let sp = slow_scene.position(slow);
+        assert!(
+            (fp - sp).magnitude() < 1e-4,
+            "broad-phase moved {fast:?} to {fp:?} but all-pairs gave {sp:?}"
+        );
+        let fv = fast_scene
+            .get(fast)
+            .unwrap()
+            .get::<Rigidbody>()
+            .unwrap()
+            .velocity;
+        let sv = slow_scene
+            .get(slow)
+            .unwrap()
+            .get::<Rigidbody>()
+            .unwrap()
+            .velocity;
+        assert!(
+            (fv - sv).magnitude() < 1e-4,
+            "broad-phase velocity {fv:?} differs from all-pairs {sv:?}"
+        );
+    }
+    // The far sphere is far from every other collider, but the infinite plane must still catch it.
+    let far = *fast_bodies.last().unwrap();
+    let y = fast_scene.position(far).y;
+    assert!(
+        (y - 0.4).abs() < 0.05,
+        "far sphere should rest on the unbounded plane at y=0.4, got {y}"
+    );
+}
+
+fn broad_phase_scene_2d() -> (Scene, Vec<Entity>) {
+    let mut scene = Scene::new("broadphase2d");
+    let floor = scene.create_game_object("Floor2D");
+    scene.set_position(floor, Vec3::new(0.0, -0.5, 0.0));
+    scene
+        .get_mut(floor)
+        .unwrap()
+        .add(Collider2D::box_collider(Vec2::new(200.0, 1.0)));
+    let ball = scene.create_game_object("Ball2D");
+    scene.set_position(ball, Vec3::new(0.0, 2.0, 0.0));
+    scene.get_mut(ball).unwrap().add(Rigidbody2D::dynamic(1.0));
+    scene
+        .get_mut(ball)
+        .unwrap()
+        .add(Collider2D::circle(0.5).with_friction(0.5));
+    let crate_ent = scene.create_game_object("Crate2D");
+    scene.set_position(crate_ent, Vec3::new(0.5, 4.0, 0.0));
+    scene
+        .get_mut(crate_ent)
+        .unwrap()
+        .add(Rigidbody2D::dynamic(1.0));
+    scene
+        .get_mut(crate_ent)
+        .unwrap()
+        .add(Collider2D::box_collider(Vec2::new(1.0, 1.0)));
+    let trigger = scene.create_game_object("Trigger2D");
+    scene.set_position(trigger, Vec3::new(0.0, 0.6, 0.0));
+    scene
+        .get_mut(trigger)
+        .unwrap()
+        .add(Collider2D::circle(0.75).trigger());
+    let far = scene.create_game_object("Far2D");
+    scene.set_position(far, Vec3::new(40.0, 1.0, 0.0));
+    scene.get_mut(far).unwrap().add(Rigidbody2D::dynamic(1.0));
+    scene.get_mut(far).unwrap().add(Collider2D::circle(0.4));
+    (scene, vec![ball, crate_ent, far])
+}
+
+#[test]
+fn broad_phase_matches_all_pairs_in_2d() {
+    let (mut fast_scene, fast_bodies) = broad_phase_scene_2d();
+    let (mut slow_scene, slow_bodies) = broad_phase_scene_2d();
+    let fast_settings = Physics2DSettings::default();
+    assert!(fast_settings.broad_phase, "2D broad phase is on by default");
+    let mut slow_settings = fast_settings.clone();
+    slow_settings.broad_phase = false;
+    let mut fast_runtime = Physics2DRuntime::default();
+    let mut slow_runtime = Physics2DRuntime::default();
+    for _ in 0..180 {
+        let fast_events = step_physics2d(
+            &mut fast_scene,
+            &fast_settings,
+            &mut fast_runtime,
+            1.0 / 60.0,
+        );
+        let slow_events = step_physics2d(
+            &mut slow_scene,
+            &slow_settings,
+            &mut slow_runtime,
+            1.0 / 60.0,
+        );
+        assert_eq!(
+            fast_events.collision_enters.len(),
+            slow_events.collision_enters.len()
+        );
+        assert_eq!(
+            fast_events.trigger_enters.len(),
+            slow_events.trigger_enters.len()
+        );
+    }
+    for (&fast, &slow) in fast_bodies.iter().zip(&slow_bodies) {
+        let fp = fast_scene.position(fast);
+        let sp = slow_scene.position(slow);
+        assert!(
+            (fp - sp).magnitude() < 1e-4,
+            "2D broad-phase moved {fast:?} to {fp:?} but all-pairs gave {sp:?}"
+        );
+        let fa = fast_scene.euler_angles(fast).z;
+        let sa = slow_scene.euler_angles(slow).z;
+        assert!(
+            (fa - sa).abs() < 1e-3,
+            "2D broad-phase angle {fa} differs from all-pairs {sa}"
+        );
+        let fv = fast_scene
+            .get(fast)
+            .unwrap()
+            .get::<Rigidbody2D>()
+            .unwrap()
+            .velocity;
+        let sv = slow_scene
+            .get(slow)
+            .unwrap()
+            .get::<Rigidbody2D>()
+            .unwrap()
+            .velocity;
+        assert!(
+            (fv - sv).magnitude() < 1e-4,
+            "2D broad-phase velocity {fv:?} differs from all-pairs {sv:?}"
+        );
+    }
+}

@@ -22,6 +22,15 @@ pub struct Physics2DSettings {
     /// Minimum closing speed along the contact normal needed to apply restitution; slower
     /// impacts do not bounce.
     pub restitution_threshold: f32,
+    /// Use the deterministic sweep-and-prune broad phase before exact narrowing tests
+    /// (default `true`). Set to `false` to test every collider pair, which gives identical
+    /// contacts but is much slower on large levels.
+    #[serde(default = "default_broad_phase")]
+    pub broad_phase: bool,
+}
+
+fn default_broad_phase() -> bool {
+    true
 }
 
 impl Default for Physics2DSettings {
@@ -31,6 +40,7 @@ impl Default for Physics2DSettings {
             solver_iterations: 8,
             position_correction: 0.8,
             restitution_threshold: 1.0,
+            broad_phase: true,
         }
     }
 }

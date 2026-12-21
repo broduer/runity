@@ -3,6 +3,7 @@
 use crate::core::Entity;
 use crate::math::{Mat4, Quat, Vec3};
 
+use super::broadphase::BoundsState;
 use super::components::ColliderShape;
 
 /// A contact between two colliding entities, reported to scripts and physics callbacks.
@@ -52,6 +53,72 @@ pub(crate) enum ColliderGeom {
 }
 
 impl ColliderGeom {
+    /// Broad-phase bounds for this geometry.
+    ///
+    /// Planes are unbounded, meshes with no valid triangles are empty, and mesh bounds include
+    /// the maximum mesh-mesh speculative skin so broad-phase culling never drops a contact that
+    /// the narrow phase would keep.
+    pub(crate) fn bounds(&self) -> BoundsState<3> {
+        match self {
+            ColliderGeom::Sphere { center, radius } => {
+                let r = *radius;
+                BoundsState::finite(
+                    [center.x - r, center.y - r, center.z - r],
+                    [center.x + r, center.y + r, center.z + r],
+                    0.0,
+                )
+            }
+            ColliderGeom::Box {
+                center,
+                half,
+                rotation,
+            } => {
+                let ax = *rotation * Vec3::new(half.x, 0.0, 0.0);
+                let ay = *rotation * Vec3::new(0.0, half.y, 0.0);
+                let az = *rotation * Vec3::new(0.0, 0.0, half.z);
+                let ext = Vec3::new(
+                    ax.x.abs() + ay.x.abs() + az.x.abs(),
+                    ax.y.abs() + ay.y.abs() + az.y.abs(),
+                    ax.z.abs() + ay.z.abs() + az.z.abs(),
+                );
+                BoundsState::finite(
+                    [center.x - ext.x, center.y - ext.y, center.z - ext.z],
+                    [center.x + ext.x, center.y + ext.y, center.z + ext.z],
+                    0.0,
+                )
+            }
+            ColliderGeom::Capsule {
+                center,
+                axis,
+                radius,
+                half_len,
+            } => {
+                let end = *axis * *half_len;
+                let a = *center - end;
+                let b = *center + end;
+                let lo = a.min(b) - Vec3::splat(*radius);
+                let hi = a.max(b) + Vec3::splat(*radius);
+                BoundsState::finite([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z], 0.0)
+            }
+            ColliderGeom::Plane { .. } => BoundsState::Unbounded,
+            ColliderGeom::Mesh { triangles, .. } => {
+                if triangles.is_empty() {
+                    return BoundsState::Empty;
+                }
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for tri in triangles {
+                    for &v in tri {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                // Mirrors the maximum motion skin used for parallel mesh faces (0.5).
+                BoundsState::finite([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z], 0.5)
+            }
+        }
+    }
+
     /// Builds world-space collision geometry from a local shape and transform.
     pub(crate) fn from_shape(
         shape: &ColliderShape,

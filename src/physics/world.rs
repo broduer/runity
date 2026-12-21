@@ -8,6 +8,7 @@ use crate::math::{Quat, Vec3};
 const DEG2RAD: f32 = std::f32::consts::PI / 180.0;
 const RAD2DEG: f32 = 180.0 / std::f32::consts::PI;
 
+use super::broadphase::{self, BoundsState};
 use super::collision::{contact_geoms_manifold_with_skin, terrain_footprint_points, ColliderGeom};
 use super::components::{
     Collider, ColliderShape, Joint, PhysicsSettings, Rigidbody, RigidbodyConstraints,
@@ -670,82 +671,87 @@ pub fn step_physics(
     let mut current_collisions: BTreeSet<(Entity, Entity)> = BTreeSet::new();
     let mut next_group: usize = 0;
     let geoms: Vec<ColliderGeom> = colliders.iter().map(|c| c.geom(&bodies)).collect();
-    for i in 0..colliders.len() {
-        for j in (i + 1)..colliders.len() {
-            let ca = &colliders[i];
-            let cb = &colliders[j];
-            if ca.entity == cb.entity {
+    let candidate_pairs = if settings.broad_phase {
+        let bounds: Vec<BoundsState<3>> = geoms.iter().map(|g| g.bounds()).collect();
+        let has_body: Vec<bool> = colliders.iter().map(|c| c.body.is_some()).collect();
+        broadphase::candidate_pairs(&bounds, &has_body)
+    } else {
+        broadphase::all_pairs(colliders.len())
+    };
+    for (i, j) in candidate_pairs {
+        let ca = &colliders[i];
+        let cb = &colliders[j];
+        if ca.entity == cb.entity {
+            continue;
+        }
+        if ca.body.is_none() && cb.body.is_none() {
+            continue;
+        }
+        let (lo, hi) = pair_key(ca.entity, cb.entity);
+        if joint_collision_modes
+            .get(&(lo, hi))
+            .map(|enabled| !*enabled)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let is_trigger = ca.is_trigger || cb.is_trigger;
+        // Parallel mesh faces get a speculative skin based on relative motion for this step,
+        // so a flat mesh cannot skip across a flat mesh floor between frames.
+        let relative_velocity = match (ca.body, cb.body) {
+            (Some(a), Some(b)) => bodies[b].velocity - bodies[a].velocity,
+            (Some(a), None) => -bodies[a].velocity,
+            (None, Some(b)) => bodies[b].velocity,
+            _ => Vec3::ZERO,
+        };
+        let skin = if matches!(
+            (&geoms[i], &geoms[j]),
+            (ColliderGeom::Mesh { .. }, ColliderGeom::Mesh { .. })
+        ) {
+            (relative_velocity.magnitude() * dt * 1.25 + 1e-3).min(0.5)
+        } else {
+            0.0
+        };
+        let relative_motion = relative_velocity * dt;
+        let Some(manifold) =
+            contact_geoms_manifold_with_skin(&geoms[i], &geoms[j], skin, relative_motion)
+        else {
+            continue;
+        };
+        // Orient the contacts from the lower entity id to the higher one.
+        let swapped = ca.entity != lo;
+        if is_trigger {
+            current_triggers.insert((lo, hi));
+        } else {
+            let ia = ca.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
+            let ib = cb.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
+            if ia + ib <= 0.0 {
                 continue;
             }
-            if ca.body.is_none() && cb.body.is_none() {
-                continue;
-            }
-            let (lo, hi) = pair_key(ca.entity, cb.entity);
-            if joint_collision_modes
-                .get(&(lo, hi))
-                .map(|enabled| !*enabled)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let is_trigger = ca.is_trigger || cb.is_trigger;
-            // Parallel mesh faces get a speculative skin based on relative motion for this step,
-            // so a flat mesh cannot skip across a flat mesh floor between frames.
-            let relative_velocity = match (ca.body, cb.body) {
-                (Some(a), Some(b)) => bodies[b].velocity - bodies[a].velocity,
-                (Some(a), None) => -bodies[a].velocity,
-                (None, Some(b)) => bodies[b].velocity,
-                _ => Vec3::ZERO,
-            };
-            let skin = if matches!(
-                (&geoms[i], &geoms[j]),
-                (ColliderGeom::Mesh { .. }, ColliderGeom::Mesh { .. })
-            ) {
-                (relative_velocity.magnitude() * dt * 1.25 + 1e-3).min(0.5)
+            current_collisions.insert((lo, hi));
+            let (a, b) = if swapped {
+                (cb.body, ca.body)
             } else {
-                0.0
+                (ca.body, cb.body)
             };
-            let relative_motion = relative_velocity * dt;
-            let Some(manifold) =
-                contact_geoms_manifold_with_skin(&geoms[i], &geoms[j], skin, relative_motion)
-            else {
-                continue;
-            };
-            // Orient the contacts from the lower entity id to the higher one.
-            let swapped = ca.entity != lo;
-            if is_trigger {
-                current_triggers.insert((lo, hi));
-            } else {
-                let ia = ca.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
-                let ib = cb.body.map(|k| bodies[k].inv_mass).unwrap_or(0.0);
-                if ia + ib <= 0.0 {
-                    continue;
-                }
-                current_collisions.insert((lo, hi));
-                let (a, b) = if swapped {
-                    (cb.body, ca.body)
-                } else {
-                    (ca.body, cb.body)
-                };
-                let group = next_group;
-                next_group += 1;
-                for point in manifold.contacts {
-                    let gc = point.contact;
-                    let normal = if swapped { -gc.normal } else { gc.normal };
-                    contacts.push(ContactData {
-                        a,
-                        b,
-                        normal,
-                        penetration: gc.penetration,
-                        point: gc.point,
-                        bounciness: ca.bounciness.max(cb.bounciness),
-                        friction: (ca.friction * cb.friction).sqrt().clamp(0.0, 1.0),
-                        terrain: false,
-                        parallel_crossing: point.parallel_crossing,
-                        group,
-                    });
-                    contact_info.push((lo, hi, normal, gc.penetration, gc.point));
-                }
+            let group = next_group;
+            next_group += 1;
+            for point in manifold.contacts {
+                let gc = point.contact;
+                let normal = if swapped { -gc.normal } else { gc.normal };
+                contacts.push(ContactData {
+                    a,
+                    b,
+                    normal,
+                    penetration: gc.penetration,
+                    point: gc.point,
+                    bounciness: ca.bounciness.max(cb.bounciness),
+                    friction: (ca.friction * cb.friction).sqrt().clamp(0.0, 1.0),
+                    terrain: false,
+                    parallel_crossing: point.parallel_crossing,
+                    group,
+                });
+                contact_info.push((lo, hi, normal, gc.penetration, gc.point));
             }
         }
     }
