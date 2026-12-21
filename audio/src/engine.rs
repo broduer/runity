@@ -31,8 +31,9 @@ pub trait AudioEngine {
 /// An [`AudioEngine`] that tracks state in memory with no audio device.
 ///
 /// It applies play, pause, stop, volume, and pitch changes directly to each [`AudioSource`] and
-/// records elapsed time and update calls. It is deterministic and safe for headless tests and
-/// CI. Rendering is handled separately by [`AudioMixer`](crate::AudioMixer).
+/// records elapsed time and update calls. [`AudioEngine::update`] advances the engine clock
+/// only; [`AudioMixer`](crate::AudioMixer) advances playing source cursors and renders output
+/// when the host requests samples. It is deterministic and safe for headless tests and CI.
 #[derive(Clone, Debug, Default)]
 pub struct NullAudioEngine {
     elapsed: f64,

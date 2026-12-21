@@ -42,7 +42,14 @@ impl AudioMixer {
     /// `frames * channels` samples.
     pub fn mix(&mut self, sources: &mut [AudioSource], frames: usize) -> Vec<f32> {
         let channels = self.channels as usize;
-        let mut output = vec![0.0; frames.saturating_mul(channels)];
+        let Some(total) = frames.checked_mul(channels) else {
+            return Vec::new();
+        };
+        let mut output = Vec::new();
+        if output.try_reserve_exact(total).is_err() {
+            return Vec::new();
+        }
+        output.resize(total, 0.0);
         self.mix_into(sources, &mut output);
         output
     }
@@ -50,13 +57,16 @@ impl AudioMixer {
     /// Renders `seconds` of audio into a new interleaved buffer.
     ///
     /// The frame count is rounded from `seconds * sample_rate`; non-positive or non-finite
-    /// durations produce an empty buffer.
+    /// durations, and durations whose frame count overflows, produce an empty buffer.
     pub fn mix_for(&mut self, sources: &mut [AudioSource], seconds: f32) -> Vec<f32> {
-        let frames = if seconds.is_finite() && seconds > 0.0 {
-            (seconds * self.sample_rate as f32).round() as usize
-        } else {
-            0
-        };
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Vec::new();
+        }
+        let frames_f = seconds as f64 * self.sample_rate as f64;
+        if !frames_f.is_finite() || frames_f <= 0.0 || frames_f > usize::MAX as f64 {
+            return Vec::new();
+        }
+        let frames = frames_f.round() as usize;
         self.mix(sources, frames)
     }
 
@@ -125,9 +135,6 @@ fn mix_source(
     }
 
     for output_frame in 0..output_frames {
-        if source.play_state != PlayState::Playing {
-            break;
-        }
         if source.looping {
             cursor = cursor.rem_euclid(clip_frames_f);
         } else if cursor >= clip_frames_f {

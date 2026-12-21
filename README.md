@@ -27,7 +27,7 @@ The workspace member `audio/` is a deterministic, device-free audio core:
 
 - `AudioClip` stores interleaved float samples with a sample rate and channel count, loads and writes 8-bit or 16-bit PCM mono/stereo WAV files, and rejects malformed or unsupported headers.
 - `AudioSource` is a component with a shared `ClipHandle`, volume, pitch, loop flag, play state (`Playing`, `Paused`, `Stopped`), and a playback cursor.
-- `AudioEngine` defines `play`, `pause`, `stop`, `set_volume`, `set_pitch`, and `update(dt)`. `NullAudioEngine` applies these commands in memory with no audio device for headless tests and CI.
+- `AudioEngine` defines `play`, `pause`, `stop`, `set_volume`, `set_pitch`, and `update(dt)`. `NullAudioEngine` applies these commands in memory, tracks elapsed time, and opens no audio device for headless tests and CI; `AudioMixer` advances playing sources when it renders output.
 - `AudioMixer` sums playing sources into one interleaved buffer, applies volume and pitch-based playback rate with linear interpolation, wraps looping clips, converts mono/stereo channels and sample rates, and clips the final result to `-1.0..=1.0`.
 
 ```rust

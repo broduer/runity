@@ -9,8 +9,14 @@ use crate::wav::{self, WavError};
 ///
 /// Handles are cheap to clone. An [`AudioSource`](crate::AudioSource) stores an optional handle,
 /// so several sources can play the same clip without copying its samples.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ClipHandle(Arc<AudioClip>);
+
+impl PartialEq for ClipHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 impl ClipHandle {
     /// Creates a handle that owns `clip`.

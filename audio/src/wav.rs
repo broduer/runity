@@ -82,8 +82,17 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
             .ok_or_else(|| WavError::new("chunk body extends past the RIFF data"))?;
         let body = &bytes[body_start..body_end];
         if id == b"fmt " {
+            if format.is_some() {
+                return Err(WavError::new("duplicate fmt chunk"));
+            }
+            if data.is_some() {
+                return Err(WavError::new("fmt chunk appears after data chunk"));
+            }
             format = Some(parse_format(body)?);
-        } else if id == b"data" && data.is_none() {
+        } else if id == b"data" {
+            if data.is_some() {
+                return Err(WavError::new("duplicate data chunk"));
+            }
             data = Some(body);
         }
         // Chunks are word-aligned; an odd-sized chunk has one padding byte.
@@ -92,6 +101,9 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
             return Err(WavError::new("chunk parser failed to advance"));
         }
         offset = next;
+    }
+    if offset < riff_end {
+        return Err(WavError::new("truncated chunk header at end of RIFF data"));
     }
 
     let format = format.ok_or_else(|| WavError::new("missing fmt chunk"))?;
