@@ -28,6 +28,11 @@ pub(crate) enum AnimationCommand {
         layer: String,
         weight: f32,
     },
+    SetLayerSpeed {
+        ecs_entity: EcsEntity,
+        layer: String,
+        speed: f32,
+    },
     SetLayerEnabled {
         ecs_entity: EcsEntity,
         layer: String,
@@ -99,6 +104,17 @@ impl AnimationCommands {
         });
     }
 
+    /// Queues a playback-speed change for the named layer on the linked animator.
+    ///
+    /// The layer name is ignored when no layer has that name. Speeds clamp to `>= 0`.
+    pub fn set_layer_speed(&mut self, ecs_entity: EcsEntity, layer: impl Into<String>, speed: f32) {
+        self.commands.push(AnimationCommand::SetLayerSpeed {
+            ecs_entity,
+            layer: layer.into(),
+            speed,
+        });
+    }
+
     /// Queues an enable/disable change for the named layer on the linked animator.
     pub fn set_layer_enabled(
         &mut self,
@@ -152,6 +168,7 @@ impl AnimationCommand {
             | AnimationCommand::SetSpeed { ecs_entity, .. }
             | AnimationCommand::StopClip { ecs_entity }
             | AnimationCommand::SetLayerWeight { ecs_entity, .. }
+            | AnimationCommand::SetLayerSpeed { ecs_entity, .. }
             | AnimationCommand::SetLayerEnabled { ecs_entity, .. }
             | AnimationCommand::SetRootMotion { ecs_entity, .. }
             | AnimationCommand::ResetRootMotion { ecs_entity } => *ecs_entity,

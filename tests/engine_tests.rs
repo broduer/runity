@@ -1806,8 +1806,10 @@ fn ecs_animation_commands_drive_layers_and_root_motion() {
                 .resource_mut::<AnimationCommands>()
                 .expect("engine inserts AnimationCommands");
             commands.set_layer_weight(ecs, "UpperLayer", 0.5);
+            commands.set_layer_speed(ecs, "UpperLayer", 1.0);
             commands.set_layer_enabled(ecs, "UpperLayer", true);
             commands.set_layer_weight(ecs, "MissingLayer", 1.0);
+            commands.set_layer_speed(ecs, "MissingLayer", 2.0);
             commands.set_layer_enabled(ecs, "MissingLayer", true);
         });
     let rooted = Rc::new(Cell::new(false));
@@ -1904,6 +1906,26 @@ fn ecs_animation_commands_drive_layers_and_root_motion() {
         assert!(animator.is_root_motion_enabled());
         assert!(animator.total_root_motion().is_zero());
         assert!(animator.root_motion_delta().is_zero());
+    }
+
+    // Frame 5: Update disables root motion. The base root track now drives the pose again and
+    // the extracted deltas stay cleared.
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "disable_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.set_root_motion(ecs, false);
+            }
+        });
+    engine.update(0.1);
+    {
+        let animator = engine.scene.get(root).unwrap().get::<Animator>().unwrap();
+        assert!(!animator.is_root_motion_enabled());
+        assert!(animator.total_root_motion().is_zero());
+        assert!(animator.root_motion_delta().is_zero());
+        assert!((animator.current_clip_time() - 0.71).abs() < 1e-4);
+        assert!((engine.scene.local_position(root).x - 7.1).abs() < 1e-3);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 7.1).abs() < 1e-3);
     }
     assert!(issued.get());
     assert!(rooted.get());

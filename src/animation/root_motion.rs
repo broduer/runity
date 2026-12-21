@@ -36,6 +36,21 @@ impl RootMotion {
         self.position.magnitude() < 1e-6 && self.rotation.angle(Quat::IDENTITY) < 1e-3
     }
 
+    /// Blends two deltas: `from` at `alpha = 0` to `to` at `alpha = 1`.
+    ///
+    /// Non-finite alpha values behave like `0.0`.
+    pub fn blend(from: RootMotion, to: RootMotion, alpha: f32) -> RootMotion {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        RootMotion {
+            position: Vec3::lerp(from.position, to.position, a),
+            rotation: Quat::slerp(from.rotation, to.rotation, a),
+        }
+    }
+
     /// Combines two deltas: `self` is applied first, then `next`.
     pub fn then(self, next: RootMotion) -> RootMotion {
         RootMotion {

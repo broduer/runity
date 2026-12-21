@@ -21,6 +21,18 @@ fn static_pose_clip(name: &str, x: f32, yaw_deg: Option<f32>) -> AnimationClip {
     clip
 }
 
+fn moving_root_clip(name: &str, distance: f32) -> AnimationClip {
+    let mut clip = AnimationClip::new(name).with_looped(true);
+    clip.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(distance, 0.0, 0.0)),
+        ],
+    ));
+    clip
+}
+
 fn yaw_error(actual: f32, expected: f32) -> f32 {
     let mut delta = (actual - expected).rem_euclid(360.0);
     if delta > 180.0 {
@@ -201,6 +213,86 @@ fn layer_speed_and_events_follow_the_layer_clock() {
 }
 
 #[test]
+fn layers_do_not_redrive_root_motion_tracks() {
+    let mut scene = Scene::new("layer_root_motion");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    scene.set_local_position(root, Vec3::new(1.0, 2.0, 3.0));
+    let base = moving_root_clip("Base", 10.0);
+    let mut layer_clip = moving_root_clip("Upper", 100.0);
+    layer_clip.add_track(AnimationTrack::position(
+        "Child",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(20.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut animator = Animator::from_clips([base, layer_clip]);
+    animator.add_layer(
+        AnimationLayer::new("RootLayer", "Upper")
+            .with_mask(["", "Child"])
+            .with_weight(1.0),
+    );
+    animator.set_root_motion(true);
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    // Both the base and the layer root position tracks are stripped; only the Child is layered.
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!((scene.local_position(child).x - 5.0).abs() < 1e-4);
+    assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+}
+
+#[test]
+fn layers_apply_over_controller_state_pose() {
+    let mut controller = crate::animation::animator::AnimatorController::new("BaseController");
+    controller.add_state(crate::animation::animator::AnimatorState::new(
+        "Base",
+        Some(moving_root_clip("BaseClip", 10.0)),
+    ));
+    let mut animator = Animator::new(controller);
+    animator.add_clip_named("UpperClip", moving_root_clip("UpperClip", 20.0));
+    animator.add_layer(AnimationLayer::new("Upper", "UpperClip").with_weight(0.5));
+    let mut scene = Scene::new("controller_layer");
+    let root = scene.create_game_object("Root");
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_state(), "Base");
+    assert!((animator.layer_time("Upper").unwrap() - 0.25).abs() < 1e-4);
+    // Base state pose x=2.5, layer pose x=5, weight 0.5 -> 3.75.
+    assert!((scene.local_position(root).x - 3.75).abs() < 1e-4);
+}
+
+#[test]
+fn layer_mut_rename_and_clip_swap_reset_clock() {
+    let mut scene = Scene::new("layer_clock");
+    let root = scene.create_game_object("Root");
+    let base = static_pose_clip("Base", 0.0, None);
+    let a = moving_root_clip("A", 10.0);
+    let b = moving_root_clip("B", 20.0);
+    let mut animator = Animator::from_clips([base, a, b]);
+    animator.add_layer(AnimationLayer::new("First", "A").with_weight(1.0));
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!((animator.layer_time("First").unwrap() - 0.25).abs() < 1e-4);
+    assert!((scene.local_position(root).x - 2.5).abs() < 1e-4);
+
+    animator.layer_mut("First").unwrap().name = "Renamed".to_string();
+    assert_eq!(animator.layer_time("First"), None);
+    assert_eq!(animator.layer_time("Renamed"), None);
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.layer_time("First"), None);
+    assert!((animator.layer_time("Renamed").unwrap() - 0.25).abs() < 1e-4);
+    assert!((scene.local_position(root).x - 2.5).abs() < 1e-4);
+
+    animator.layer_mut("Renamed").unwrap().clip = "B".to_string();
+    assert_eq!(animator.layer_time("Renamed"), None);
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!((animator.layer_time("Renamed").unwrap() - 0.25).abs() < 1e-4);
+    assert!((scene.local_position(root).x - 5.0).abs() < 1e-4);
+}
+
+#[test]
 fn layer_api_clamps_values_and_round_trips_through_json() {
     let mut animator = Animator::new(AnimatorController::new("Layers"));
     animator.add_clip_named("Base", static_pose_clip("Base", 0.0, None));
@@ -221,6 +313,9 @@ fn layer_api_clamps_values_and_round_trips_through_json() {
     assert!(!layer.enabled);
     assert!(animator.set_layer_weight("Layer", 0.25));
     assert_eq!(animator.layer("Layer").unwrap().weight, 0.25);
+    assert!(animator.set_layer_speed("Layer", 2.0));
+    assert_eq!(animator.layer("Layer").unwrap().speed, 2.0);
+    assert!(!animator.set_layer_speed("Missing", 2.0));
     animator.set_root_motion(true);
 
     let json = serde_json::to_string(&animator).unwrap();

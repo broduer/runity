@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Entity, Scene};
-use crate::math::{Quat, Vec3};
+use crate::math::{Mathf, Quat, Vec3};
 
 use super::curve::TangentMode;
 use super::root_motion::RootMotion;
@@ -563,11 +563,24 @@ impl AnimationClip {
 
     /// True when the clip has a non-empty position, rotation or Euler track on the root path
     /// (empty, `"."`, or `"/"`).
+    ///
+    /// Use [`AnimationClip::has_root_track_named`] to also recognize tracks that name the root
+    /// object by name.
     pub fn has_root_track(&self) -> bool {
         self.has_root_track_for(None)
     }
 
-    pub(crate) fn has_root_track_for(&self, root_name: Option<&str>) -> bool {
+    /// True when the clip has a non-empty root position, rotation or Euler track for a root
+    /// object named `root_name`.
+    ///
+    /// In addition to the canonical root paths (`""`, `"."`, `"/"`), a track whose path is the
+    /// root object's name resolves to the root in [`resolve_entity_path`]. An empty `root_name`
+    /// behaves like [`AnimationClip::has_root_track`].
+    pub fn has_root_track_named(&self, root_name: &str) -> bool {
+        self.has_root_track_for(root_name_param(root_name))
+    }
+
+    fn has_root_track_for(&self, root_name: Option<&str>) -> bool {
         self.tracks.iter().any(|track| {
             if !matches!(
                 track.kind,
@@ -587,26 +600,32 @@ impl AnimationClip {
     /// times `from` and `to`.
     ///
     /// A root track is a position, rotation or Euler track whose path targets the clip root
-    /// (`""`, `"."` or `"/"`). The returned translation is the accumulated root position delta
-    /// and the returned rotation is the accumulated local rotation delta. For looping clips the
-    /// range wraps across loop boundaries and each loop contributes its own motion without a
-    /// jump from the clip end back to the clip start. For non-looping clips times clamp to the
-    /// clip duration. A clip without root tracks returns [`RootMotion::ZERO`].
+    /// (`""`, `"."` or `"/"`). Use [`AnimationClip::extract_root_motion_named`] to also recognize
+    /// tracks that name the root object by name. The returned translation is the accumulated
+    /// root position delta and the returned rotation is the accumulated local rotation delta.
+    /// For looping clips the range wraps across loop boundaries and each loop contributes its own
+    /// motion without a jump from the clip end back to the clip start. For non-looping clips
+    /// times clamp to the clip duration. A clip without root tracks returns [`RootMotion::ZERO`].
     pub fn extract_root_motion(&self, from: f32, to: f32) -> RootMotion {
         self.extract_root_motion_for(from, to, None)
     }
 
-    pub(crate) fn extract_root_motion_for(
-        &self,
-        from: f32,
-        to: f32,
-        root_name: Option<&str>,
-    ) -> RootMotion {
+    /// Extracts root motion like [`AnimationClip::extract_root_motion`] and also recognizes
+    /// root tracks whose path is `root_name` (the animated root object's name).
+    ///
+    /// An empty `root_name` behaves like [`AnimationClip::extract_root_motion`].
+    pub fn extract_root_motion_named(&self, root_name: &str, from: f32, to: f32) -> RootMotion {
+        self.extract_root_motion_for(from, to, root_name_param(root_name))
+    }
+
+    fn extract_root_motion_for(&self, from: f32, to: f32, root_name: Option<&str>) -> RootMotion {
         let dur = self.duration();
+        let span = to - from;
         if dur <= 0.0
             || !from.is_finite()
             || !to.is_finite()
-            || to <= from
+            || !span.is_finite()
+            || span <= 0.0
             || !self.has_root_track_for(root_name)
         {
             return RootMotion::ZERO;
@@ -619,27 +638,29 @@ impl AnimationClip {
             }
             return self.root_segment_delta(start, end, root_name);
         }
-        let mut cur = from.rem_euclid(dur);
-        let mut remaining = to - from;
+        let cur = from.rem_euclid(dur);
+        let mut remaining = span;
         let mut total = RootMotion::ZERO;
-        let mut guard = 0u32;
-        while remaining > 1e-7 && guard < 100_000 {
-            let available = (dur - cur).max(0.0);
-            let step = remaining.min(available);
-            if step > 0.0 {
-                let end = cur + step;
-                total = total.then(self.root_segment_delta(cur, end, root_name));
-                remaining -= step;
-                cur = end;
+        // Finish the current loop, then apply full loops in one bounded step and one remainder.
+        let first = remaining.min(dur - cur);
+        if first > 0.0 {
+            total = total.then(self.root_segment_delta(cur, cur + first, root_name));
+            remaining -= first;
+        }
+        if remaining > 1e-7 {
+            let full_loops = (remaining / dur).floor();
+            if full_loops > 0.0 && full_loops.is_finite() {
+                let loop_delta = self.root_segment_delta(0.0, dur, root_name);
+                total = total.then(RootMotion {
+                    position: loop_delta.position * full_loops,
+                    rotation: quat_power(loop_delta.rotation, full_loops),
+                });
+                remaining -= full_loops * dur;
             }
             if remaining > 1e-7 {
-                if cur >= dur - 1e-7 {
-                    cur = 0.0;
-                } else {
-                    break;
-                }
+                let end = remaining.min(dur);
+                total = total.then(self.root_segment_delta(0.0, end, root_name));
             }
-            guard += 1;
         }
         total
     }
@@ -722,6 +743,29 @@ impl AnimationClip {
             .cloned()
             .collect()
     }
+}
+
+fn root_name_param(root_name: &str) -> Option<&str> {
+    if root_name.is_empty() {
+        None
+    } else {
+        Some(root_name)
+    }
+}
+
+fn quat_power(q: Quat, power: f32) -> Quat {
+    if !power.is_finite() || power == 0.0 {
+        return Quat::IDENTITY;
+    }
+    let q = q.normalized();
+    let w = q.w.clamp(-1.0, 1.0);
+    let sin_half = (1.0 - w * w).max(0.0).sqrt();
+    if sin_half < 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let axis = Vec3::new(q.x / sin_half, q.y / sin_half, q.z / sin_half);
+    let angle_deg = 2.0 * w.acos() * Mathf::RAD2DEG;
+    Quat::from_axis_angle(axis, angle_deg * (power % 360.0))
 }
 
 fn is_root_track_path(path: &str, root_name: Option<&str>) -> bool {

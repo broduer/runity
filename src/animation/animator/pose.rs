@@ -126,7 +126,8 @@ fn apply_blended_pose_with(
 
 /// Samples `clip` at `time` only for entities selected by `mask` (all when `None`), then blends
 /// the sampled channels over the current pose using `weight`. Channels not driven by the clip
-/// stay equal to the incoming pose.
+/// stay equal to the incoming pose. When `strip_root_motion` is true, root-motion channels on
+/// the root entity are skipped so layers cannot reapply motion that the base clip extracted.
 pub(super) fn apply_layer_pose(
     scene: &mut Scene,
     root: Entity,
@@ -134,6 +135,7 @@ pub(super) fn apply_layer_pose(
     time: f32,
     mask: Option<&BTreeSet<Entity>>,
     weight: f32,
+    strip_root_motion: bool,
 ) {
     let a = if weight.is_finite() {
         weight.clamp(0.0, 1.0)
@@ -161,7 +163,7 @@ pub(super) fn apply_layer_pose(
             from_poses.insert(e, read_pose(scene, e));
         }
     }
-    clip.evaluate_filtered(scene, root, time, mask, false);
+    clip.evaluate_filtered(scene, root, time, mask, strip_root_motion);
     for &e in &entities {
         if !scene.contains(e) {
             continue;

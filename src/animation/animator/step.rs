@@ -6,7 +6,7 @@ use crate::animation::clip::{
 use crate::animation::root_motion::RootMotion;
 use crate::core::{Entity, Scene};
 
-use super::component::Animator;
+use super::component::{Animator, LayerState};
 use super::parameters::AnimatorCondition;
 use super::pose::{
     apply_blended_pose, apply_blended_pose_stripping_root, apply_layer_pose, Crossfade,
@@ -50,6 +50,18 @@ fn advance_time(
     (next, events)
 }
 
+fn extract_clip_root_motion(
+    clip: &AnimationClip,
+    from: f32,
+    to: f32,
+    root_name: Option<&str>,
+) -> RootMotion {
+    match root_name {
+        Some(name) if !name.is_empty() => clip.extract_root_motion_named(name, from, to),
+        _ => clip.extract_root_motion(from, to),
+    }
+}
+
 fn step_clip_playback(
     animator: &mut Animator,
     scene: &mut Scene,
@@ -72,16 +84,22 @@ fn step_clip_playback(
     let (time, advanced_events) = advance_time(Some(&current_clip), animator.clip_time, advance);
     events.extend(advanced_events);
 
-    if animator.root_motion_enabled {
-        let root_name = scene.get(root_entity).map(|object| object.name.clone());
-        let delta = current_clip.extract_root_motion_for(
+    let root_name = if animator.root_motion_enabled {
+        scene.get(root_entity).map(|object| object.name.clone())
+    } else {
+        None
+    };
+    let current_root_delta = if animator.root_motion_enabled {
+        extract_clip_root_motion(
+            &current_clip,
             animator.clip_time,
             animator.clip_time + advance,
             root_name.as_deref(),
-        );
-        animator.root_motion_delta = delta;
-        animator.root_motion_total = animator.root_motion_total.then(delta);
-    }
+        )
+    } else {
+        RootMotion::ZERO
+    };
+    let mut root_delta = current_root_delta;
 
     let mut crossfade = animator.clip_crossfade.take();
     let from_missing = crossfade
@@ -92,11 +110,29 @@ fn step_clip_playback(
     }
     if let Some(cf) = crossfade.as_mut() {
         if let Some(from_clip) = animator.clips.get(&cf.from_clip).cloned() {
-            let (from_time, _) =
-                advance_time(Some(&from_clip), cf.from_time, delta_time * anim_speed);
+            let old_from_time = cf.from_time;
+            let (from_time, _) = advance_time(Some(&from_clip), old_from_time, advance);
             cf.from_time = from_time;
-            cf.elapsed += delta_time * anim_speed;
+            cf.elapsed += advance;
+            if animator.root_motion_enabled {
+                let from_delta = extract_clip_root_motion(
+                    &from_clip,
+                    old_from_time,
+                    old_from_time + advance,
+                    root_name.as_deref(),
+                );
+                let alpha = if cf.duration <= 0.0 {
+                    1.0
+                } else {
+                    (cf.elapsed / cf.duration).clamp(0.0, 1.0)
+                };
+                root_delta = RootMotion::blend(from_delta, current_root_delta, alpha);
+            }
         }
+    }
+    if animator.root_motion_enabled {
+        animator.root_motion_delta = root_delta;
+        animator.root_motion_total = animator.root_motion_total.then(root_delta);
     }
     let finished = match &crossfade {
         Some(cf) => cf.elapsed >= cf.duration || cf.duration <= 0.0,
@@ -292,7 +328,7 @@ fn step_layers(
 ) -> Vec<AnimationEvent> {
     let mut events = Vec::new();
     let layers = animator.layers.clone();
-    for layer in layers {
+    for layer in &layers {
         if !layer.enabled {
             continue;
         }
@@ -300,14 +336,21 @@ fn step_layers(
             continue;
         };
         let previous = animator
-            .layer_times
+            .layer_states
             .get(&layer.name)
-            .copied()
+            .filter(|state| state.clip == layer.clip)
+            .map(|state| state.time)
             .unwrap_or(0.0);
         let speed = layer.normalized_speed();
         let (time, advanced) = advance_time(Some(&clip), previous, delta_time * anim_speed * speed);
         events.extend(advanced);
-        animator.layer_times.insert(layer.name.clone(), time);
+        animator.layer_states.insert(
+            layer.name.clone(),
+            LayerState {
+                clip: layer.clip.clone(),
+                time,
+            },
+        );
 
         let weight = layer.normalized_weight();
         if weight <= 0.0 {
@@ -327,8 +370,22 @@ fn step_layers(
             }
             Some(entities)
         };
-        apply_layer_pose(scene, root_entity, &clip, time, mask.as_ref(), weight);
+        apply_layer_pose(
+            scene,
+            root_entity,
+            &clip,
+            time,
+            mask.as_ref(),
+            weight,
+            animator.root_motion_enabled,
+        );
     }
+    // Drop clocks for layers that were renamed, removed or pointed at a different clip.
+    animator.layer_states.retain(|name, state| {
+        layers
+            .iter()
+            .any(|layer| layer.name == *name && layer.clip == state.clip)
+    });
     events
 }
 

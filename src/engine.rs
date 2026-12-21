@@ -1013,6 +1013,9 @@ impl Engine {
                 AnimationCommand::SetLayerWeight { layer, weight, .. } => {
                     animator.set_layer_weight(&layer, weight);
                 }
+                AnimationCommand::SetLayerSpeed { layer, speed, .. } => {
+                    animator.set_layer_speed(&layer, speed);
+                }
                 AnimationCommand::SetLayerEnabled { layer, enabled, .. } => {
                     animator.set_layer_enabled(&layer, enabled);
                 }

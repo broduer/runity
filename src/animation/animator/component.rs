@@ -10,6 +10,13 @@ use super::controller::AnimatorController;
 use super::parameters::{AnimatorCondition, AnimatorParameterValue, ConditionMode};
 use super::pose::{ClipCrossfade, Crossfade};
 
+/// Runtime playback clock for one animation layer, tied to the layer name and clip asset.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LayerState {
+    pub(super) clip: String,
+    pub(super) time: f32,
+}
+
 /// Animator component with runtime state. Put it on the root of the animated hierarchy.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Animator {
@@ -60,7 +67,7 @@ pub struct Animator {
     #[serde(skip)]
     pub(super) clip_started: bool,
     #[serde(skip)]
-    pub(super) layer_times: BTreeMap<String, f32>,
+    pub(super) layer_states: BTreeMap<String, LayerState>,
     #[serde(skip)]
     pub(super) root_motion_delta: RootMotion,
     #[serde(skip)]
@@ -90,7 +97,7 @@ impl Animator {
             clip_time: 0.0,
             clip_crossfade: None,
             clip_started: false,
-            layer_times: BTreeMap::new(),
+            layer_states: BTreeMap::new(),
             root_motion_delta: RootMotion::ZERO,
             root_motion_total: RootMotion::ZERO,
         };
@@ -189,7 +196,7 @@ impl Animator {
         } else {
             self.layers.push(layer);
         }
-        self.layer_times.remove(&name);
+        self.layer_states.remove(&name);
         self
     }
 
@@ -199,6 +206,11 @@ impl Animator {
     }
 
     /// Returns the layer named `name` mutably, if present.
+    ///
+    /// If this changes the layer's name or clip, the next [`step_animator`] resets that layer's
+    /// playback clock to zero and drops the old clock.
+    ///
+    /// [`step_animator`]: crate::animation::animator::step_animator
     pub fn layer_mut(&mut self, name: &str) -> Option<&mut AnimationLayer> {
         self.layers.iter_mut().find(|layer| layer.name == name)
     }
@@ -207,14 +219,25 @@ impl Animator {
     pub fn remove_layer(&mut self, name: &str) -> Option<AnimationLayer> {
         let index = self.layers.iter().position(|layer| layer.name == name)?;
         let removed = self.layers.remove(index);
-        self.layer_times.remove(name);
+        self.layer_states.remove(name);
         Some(removed)
     }
 
     /// Removes all layers and their runtime playback times.
     pub fn clear_layers(&mut self) {
         self.layers.clear();
-        self.layer_times.clear();
+        self.layer_states.clear();
+    }
+
+    /// Sets the playback speed of the layer named `name` and returns true when it exists.
+    ///
+    /// Finite speeds are clamped to `>= 0`; non-finite speeds become `0.0` and pause the layer.
+    pub fn set_layer_speed(&mut self, name: &str, speed: f32) -> bool {
+        let Some(layer) = self.layers.iter_mut().find(|layer| layer.name == name) else {
+            return false;
+        };
+        layer.set_speed(speed);
+        true
     }
 
     /// Sets the blend weight of the layer named `name` and returns true when it exists.
@@ -238,9 +261,15 @@ impl Animator {
     }
 
     /// Playback time in seconds for the layer named `name`, or `None` when the layer has not
-    /// advanced or does not exist.
+    /// advanced, does not exist, or its clip changed since the last step.
     pub fn layer_time(&self, name: &str) -> Option<f32> {
-        self.layer_times.get(name).copied()
+        let layer = self.layer(name)?;
+        let state = self.layer_states.get(name)?;
+        if state.clip == layer.clip {
+            Some(state.time)
+        } else {
+            None
+        }
     }
 
     /// Returns the clip stored under `name`, if present.

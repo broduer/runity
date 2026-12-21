@@ -158,3 +158,88 @@ fn non_looping_root_motion_clamps_at_the_end_and_resets() {
     assert!(animator.root_motion_delta().is_zero());
     assert!(animator.is_root_motion_enabled());
 }
+
+#[test]
+fn named_root_paths_and_euler_tracks_extract_and_strip() {
+    let mut clip = AnimationClip::new("NamedRoot").with_looped(true);
+    clip.add_track(AnimationTrack::position(
+        "Hero",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(10.0, 0.0, 0.0)),
+        ],
+    ));
+    clip.add_track(AnimationTrack::euler(
+        "Hero",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(0.0, 90.0, 0.0)),
+        ],
+    ));
+    assert!(!clip.has_root_track());
+    assert!(clip.extract_root_motion(0.0, 0.5).is_zero());
+    assert!(clip.has_root_track_named("Hero"));
+    assert!(!clip.has_root_track_named("Other"));
+
+    let half = clip.extract_root_motion_named("Hero", 0.0, 0.5);
+    assert!((half.position.x - 5.0).abs() < 1e-4);
+    assert!((rotation_angle(half.rotation) - 45.0).abs() < 0.5);
+    let wrapped = clip.extract_root_motion_named("Hero", 0.75, 1.25);
+    assert!((wrapped.position.x - 5.0).abs() < 1e-3);
+    assert!((rotation_angle(wrapped.rotation) - 45.0).abs() < 0.5);
+
+    let mut scene = Scene::new("named_root");
+    let root = scene.create_game_object("Hero");
+    scene.set_local_position(root, Vec3::new(1.0, 2.0, 3.0));
+    let mut animator = Animator::from_clip(clip);
+    animator.set_root_motion(true);
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!(scene.local_rotation(root).angle(Quat::IDENTITY) < 1e-3);
+    assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+    assert!((rotation_angle(animator.root_motion_delta().rotation) - 22.5).abs() < 0.5);
+}
+
+#[test]
+fn crossfade_blends_outgoing_and_incoming_root_motion() {
+    let mut scene = Scene::new("crossfade_root");
+    let root = scene.create_game_object("Root");
+    scene.set_local_position(root, Vec3::new(1.0, 0.0, 0.0));
+    let mut outgoing = AnimationClip::new("Out");
+    outgoing.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(10.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut incoming = AnimationClip::new("In");
+    incoming.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(20.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut animator = Animator::from_clips([outgoing, incoming]);
+    animator.set_root_motion(true);
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+    assert!(animator.crossfade_to_clip("In", 1.0));
+    assert!(animator.total_root_motion().is_zero());
+
+    // At alpha 0.25: outgoing step delta 2.5, incoming step delta 5 -> blended 3.125.
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+    assert!((animator.root_motion_delta().position.x - 3.125).abs() < 1e-3);
+    assert!((animator.total_root_motion().position.x - 3.125).abs() < 1e-3);
+
+    // At alpha 1: outgoing delta 5, incoming delta 15 (0.25 s to the 1.0 s clip end) -> only
+    // the incoming 15 remains.
+    step_animator(&mut animator, &mut scene, root, 1.0);
+    assert!(!animator.is_clip_crossfading());
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+    assert!((animator.root_motion_delta().position.x - 15.0).abs() < 1e-3);
+    assert!((animator.total_root_motion().position.x - 18.125).abs() < 1e-3);
+}
