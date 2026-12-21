@@ -16,7 +16,7 @@ pub(crate) fn print_features() {
         ("tilemap", "Grid, tile layers, TilemapRenderer, TilemapCollider, solid-tile 2D physics and raycasts"),
         ("terrain", "Heightfields, layers, splat painting, raise/smooth/flatten brushes, mesh generation, transform-aware raycasts, exact height sampling and ground contacts"),
         ("ecs", "DOTS-style entities with generations, sparse-set components, resources, systems"),
-        ("assets", "AssetDatabase, labels, project settings, prefabs, scene helpers, checksummed asset bundles"),
+        ("assets", "AssetDatabase, labels, project settings, prefabs, scene helpers, checksummed asset bundles, OBJ/MTL import with PNG texture links, external mesh path resolution for scenes and prefabs"),
         ("networking", "Transport trait, in-memory hub, server/client/host roles, snapshots, prefab spawning, ownership, RPC relay, NetworkTransform"),
         ("video", "Frame-sequence VideoClip and VideoPlayer targeting RawImage"),
         ("services", "Local provider adapters: analytics, remote config, cloud save, IAP, ads, leaderboards"),

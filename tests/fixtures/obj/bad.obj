@@ -1,0 +1,5 @@
+# Malformed fixture: face refers to a vertex that does not exist.
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 9

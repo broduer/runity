@@ -11,6 +11,7 @@ mod bundle;
 mod database;
 mod files;
 mod id;
+mod obj;
 mod record;
 mod settings;
 mod storage;
@@ -22,6 +23,10 @@ pub use bundle::{crc32, fnv1a64, AssetBundle, BundleEntry, BUNDLE_MAGIC, BUNDLE_
 pub use database::AssetDatabase;
 pub use files::{load_prefab, load_scene, save_prefab, save_scene};
 pub use id::AssetId;
+pub use obj::{
+    load_obj, resolve_asset_path, resolve_prefab_assets, resolve_scene_assets, ExternalMesh,
+    ObjModel,
+};
 pub use record::{AssetRecord, AssetResult};
 pub use settings::ProjectSettings;
 

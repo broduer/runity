@@ -86,6 +86,23 @@ impl AssetDatabase {
         Ok(id)
     }
 
+    /// Resolves a database-relative asset path to a full path under [`Self::root`].
+    ///
+    /// The same validation as [`Self::create_asset_at_path`] applies: empty paths, absolute
+    /// paths and `..` traversal are rejected.
+    pub fn resolve_path(&self, relative_path: impl AsRef<Path>) -> AssetResult<PathBuf> {
+        let relative = validate_relative_path(relative_path.as_ref())?;
+        Ok(self.root.join(relative))
+    }
+
+    /// Finds the record registered at a database-relative path, if any.
+    ///
+    /// Returns `None` for invalid paths or when no record uses the normalized path.
+    pub fn find_by_path(&self, relative_path: impl AsRef<Path>) -> Option<&AssetRecord> {
+        let relative = validate_relative_path(relative_path.as_ref()).ok()?;
+        self.records.values().find(|record| record.path == relative)
+    }
+
     /// Writes the whole catalog as a versioned JSON project file, creating parent folders.
     pub fn save(&self, path: impl AsRef<Path>) -> AssetResult<()> {
         let path = path.as_ref();

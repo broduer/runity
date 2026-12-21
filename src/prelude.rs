@@ -20,7 +20,9 @@ pub use crate::animation::{
     AnimationClip, AnimationCurve, AnimationEvent, Animator, AnimatorController, Keyframe,
     PlayableDirector, TimelineAsset, TimelineTrack,
 };
-pub use crate::assets::{Asset, AssetBundle, AssetDatabase, AssetId, ProjectSettings};
+pub use crate::assets::{
+    load_obj, Asset, AssetBundle, AssetDatabase, AssetId, ExternalMesh, ObjModel, ProjectSettings,
+};
 pub use crate::audio::{AudioClip, AudioEngine, AudioListener, AudioMixer, AudioSource};
 pub use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, KeyCode, MouseButton,

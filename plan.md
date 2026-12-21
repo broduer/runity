@@ -40,7 +40,7 @@ No claim is made of binary compatibility with Unity assets, C# scripts, or `.uni
 | GameObjects, Components, Transform hierarchy, Scene, tags/layers, active state | `core` | Implemented |
 | MonoBehaviour lifecycle, coroutines, messages, Time, Input/actions/touches | `engine`, `core` | Implemented |
 | Serialization, prefabs, PlayerPrefs, events (`UnityEvent`) | `core` | Implemented |
-| AssetDatabase, Resources, Addressables-style labels, AssetBundles, project files | `assets` | Implemented (local, JSON/binary bundle) |
+| AssetDatabase, Resources, Addressables-style labels, AssetBundles, project files | `assets` | Implemented (local, JSON/binary bundle, OBJ/MTL/PNG mesh import, external mesh path resolution for scenes and prefabs) |
 | Camera, Mesh, Material, Shader models (Unlit/Lambert/Phong/PBR/Toon/Wireframe), Texture2D, lights, shadows, skybox, fog, post effects, sprites, line/trail | `render` | Implemented (CPU rasterizer; multi-material submeshes, texture wrap/filter, shadow distance, automatic trail stepping, `RenderFrame` world-surface depth output including transparent geometry) |
 | 3D physics: Rigidbody, Sphere/Box/Capsule/Plane/Mesh colliders, triggers, contacts, Spring/Distance/Fixed/Hinge joints, raycast, spherecast, overlap, CharacterController | `physics` | Implemented (deterministic sweep-and-prune broad phase, sequential-impulse solver with angular inertia, 15-axis box SAT, closest-point capsule-box contacts, triangle mesh contacts for primitives and up-to-four-point mesh-mesh contact manifolds, terrain rotated-footprint contact manifolds, breakable/filtered orientation-aligning joints and sleep delay) |
 | 2D physics: Rigidbody2D, Circle/Box colliders, triggers, raycast, overlaps, tilemap ground | `physics` | Implemented (deterministic sweep-and-prune broad phase) |
@@ -223,12 +223,13 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 ### Task 11: Assets, prefabs in asset database, bundles
 
 **Files:**
-- Create: `src/assets/mod.rs`, `src/assets/id.rs`, `src/assets/asset.rs`, `src/assets/record.rs`, `src/assets/database.rs`, `src/assets/storage.rs`, `src/assets/settings.rs`, `src/assets/files.rs`, `src/assets/bundle.rs`
+- Create: `src/assets/mod.rs`, `src/assets/id.rs`, `src/assets/asset.rs`, `src/assets/record.rs`, `src/assets/database.rs`, `src/assets/storage.rs`, `src/assets/settings.rs`, `src/assets/files.rs`, `src/assets/bundle.rs`, `src/assets/obj.rs`
 
 **Interfaces:**
-- `Asset { Mesh, Texture, Material, AudioClip, AnimationClip, AnimatorController, Prefab, Scene, NavMesh, Timeline, Bytes, Text }`, `AssetId(String GUID)`, `AssetDatabase` (`create_asset`, `create_asset_at_path`, `get`, `get_mut`, `get_typed`, `remove`, `find_by_type`, `find_by_name`, `set_labels/find_by_label`, `save`, `load`, `scan_dir`), `AssetBundle` (`build(entries, path)`, `load(path)`, `extract_into(db)`), `ProjectSettings` (`save/load`), scene/prefab save helpers (`save_scene`, `load_scene`, `save_prefab`, `load_prefab`).
+- `Asset { Mesh, Texture, Material, AudioClip, AnimationClip, AnimatorController, Prefab, Scene, NavMesh, Timeline, Bytes, Text }`, `AssetId(String GUID)`, `AssetDatabase` (`create_asset`, `create_asset_at_path`, `get`, `get_mut`, `get_typed`, `remove`, `find_by_type`, `find_by_name`, `set_labels/find_by_label`, `save`, `load`, `scan_dir`, `resolve_path`, `find_by_path`), `AssetBundle` (`build(entries, path)`, `load(path)`, `extract_into(db)`), `ProjectSettings` (`save/load`), scene/prefab save helpers (`save_scene`, `load_scene`, `save_prefab`, `load_prefab`).
+- `load_obj` / `ObjModel` (Wavefront OBJ geometry, `usemtl` submeshes, `mtllib` MTL parsing, `map_Kd` PNG textures, generated normals), `ExternalMesh { path }` component, `resolve_asset_path`, `resolve_scene_assets`, `resolve_prefab_assets`; scene and prefab file loaders resolve relative external mesh paths from the containing file.
 
-- [x] **Step 1:** Tests: CRUD, typed getters, persistence round-trip, labels, scan directory, bundle build/load with checksum, corrupted bundle/asset JSON errors, scene/prefab files.
+- [x] **Step 1:** Tests: CRUD, typed getters, persistence round-trip, labels, scan directory, bundle build/load with checksum, corrupted bundle/asset JSON errors, scene/prefab files, OBJ/MTL/PNG fixtures, bad OBJ, missing OBJ/MTL/texture paths, scene/prefab relative external mesh resolution.
 - [x] **Step 2:** Implement asset enum/database and file IO.
 - [x] **Step 3:** Implement bundle container and project settings.
 - [x] **Step 4:** Verify with `cargo test --lib assets`.

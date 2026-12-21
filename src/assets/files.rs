@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::core::{Prefab, Scene};
 
+use super::obj::{resolve_prefab_assets, resolve_scene_assets};
 use super::record::AssetResult;
 
 fn ensure_file_path(path: &Path, what: &str) -> AssetResult<()> {
@@ -46,7 +47,10 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     ensure_file_path(path, "scene")?;
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read scene '{}': {e}", path.display()))?;
-    Scene::from_json(&text).map_err(|e| format!("failed to load scene '{}': {e}", path.display()))
+    let mut scene = Scene::from_json(&text)
+        .map_err(|e| format!("failed to load scene '{}': {e}", path.display()))?;
+    resolve_scene_assets(&mut scene, path)?;
+    Ok(scene)
 }
 
 /// Serializes `prefab` to JSON and writes it to `path`, creating parent folders.
@@ -67,5 +71,8 @@ pub fn load_prefab(path: impl AsRef<Path>) -> AssetResult<Prefab> {
     ensure_file_path(path, "prefab")?;
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read prefab '{}': {e}", path.display()))?;
-    Prefab::from_json(&text).map_err(|e| format!("failed to load prefab '{}': {e}", path.display()))
+    let mut prefab = Prefab::from_json(&text)
+        .map_err(|e| format!("failed to load prefab '{}': {e}", path.display()))?;
+    resolve_prefab_assets(&mut prefab, path)?;
+    Ok(prefab)
 }

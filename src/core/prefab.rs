@@ -104,7 +104,9 @@ impl Prefab {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Prefab::from_json(&text)
+        let mut prefab = Prefab::from_json(&text)?;
+        crate::assets::resolve_prefab_assets(&mut prefab, path)?;
+        Ok(prefab)
     }
 
     /// Checks that object ids are unique, the root has no parent, parent and child links agree,

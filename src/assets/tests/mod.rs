@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod bundle;
 mod database;
 mod files;
+mod obj_loader;
 mod settings;
 mod storage;
 mod variants;
