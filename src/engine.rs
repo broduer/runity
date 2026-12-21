@@ -1076,7 +1076,7 @@ impl Engine {
             .scene
             .get_mut(scene_entity)
             .and_then(|object| object.get_mut::<Animator>())
-            .map(Animator::take_root_motion)
+            .map(|animator| animator.take_root_motion_slice(dt))
         else {
             return;
         };

@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Entity, Scene};
-use crate::math::{Mathf, Quat, Vec3};
+use crate::math::{Quat, Vec3};
 
 use super::curve::TangentMode;
-use super::root_motion::RootMotion;
+use super::root_motion::{quat_power, RootMotion};
 
 /// Resolves a path relative to `root` inside a scene.
 ///
@@ -751,21 +751,6 @@ fn root_name_param(root_name: &str) -> Option<&str> {
     } else {
         Some(root_name)
     }
-}
-
-fn quat_power(q: Quat, power: f32) -> Quat {
-    if !power.is_finite() || power == 0.0 {
-        return Quat::IDENTITY;
-    }
-    let q = q.normalized();
-    let w = q.w.clamp(-1.0, 1.0);
-    let sin_half = (1.0 - w * w).max(0.0).sqrt();
-    if sin_half < 1e-6 {
-        return Quat::IDENTITY;
-    }
-    let axis = Vec3::new(q.x / sin_half, q.y / sin_half, q.z / sin_half);
-    let angle_deg = 2.0 * w.acos() * Mathf::RAD2DEG;
-    Quat::from_axis_angle(axis, angle_deg * (power % 360.0))
 }
 
 fn is_root_track_path(path: &str, root_name: Option<&str>) -> bool {

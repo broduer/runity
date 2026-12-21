@@ -73,6 +73,10 @@ pub struct Animator {
     pub(super) root_motion_delta: RootMotion,
     #[serde(skip)]
     pub(super) root_motion_total: RootMotion,
+    /// Real (scaled) time represented by `root_motion_total`, used to split pending motion
+    /// across fixed steps.
+    #[serde(skip)]
+    pub(super) root_motion_pending_time: f32,
 }
 
 impl Animator {
@@ -101,6 +105,7 @@ impl Animator {
             layer_states: BTreeMap::new(),
             root_motion_delta: RootMotion::ZERO,
             root_motion_total: RootMotion::ZERO,
+            root_motion_pending_time: 0.0,
         };
         animator.ensure_initialized();
         animator
@@ -168,8 +173,7 @@ impl Animator {
             self.current_clip = None;
             self.clip_time = 0.0;
             self.clip_crossfade = None;
-            self.root_motion_delta = RootMotion::ZERO;
-            self.root_motion_total = RootMotion::ZERO;
+            self.clear_root_motion();
             if self.start_clip.as_deref() == Some(name) {
                 self.start_clip = None;
             }
@@ -293,8 +297,7 @@ impl Animator {
         // Direct clip playback takes over stepping, so a controller crossfade would only be
         // stale state that `is_crossfading` reports as active.
         self.crossfade = None;
-        self.root_motion_delta = RootMotion::ZERO;
-        self.root_motion_total = RootMotion::ZERO;
+        self.clear_root_motion();
         true
     }
 
@@ -333,8 +336,7 @@ impl Animator {
         self.clip_started = true;
         self.start_clip = Some(name.to_string());
         self.crossfade = None;
-        self.root_motion_delta = RootMotion::ZERO;
-        self.root_motion_total = RootMotion::ZERO;
+        self.clear_root_motion();
         true
     }
 
@@ -350,8 +352,7 @@ impl Animator {
         self.clip_started = true;
         self.start_clip = None;
         self.crossfade = None;
-        self.root_motion_delta = RootMotion::ZERO;
-        self.root_motion_total = RootMotion::ZERO;
+        self.clear_root_motion();
         was_active
     }
 
@@ -362,8 +363,7 @@ impl Animator {
     pub fn set_root_motion(&mut self, enabled: bool) -> &mut Self {
         self.root_motion_enabled = enabled;
         if !enabled {
-            self.root_motion_delta = RootMotion::ZERO;
-            self.root_motion_total = RootMotion::ZERO;
+            self.clear_root_motion();
         }
         self
     }
@@ -381,23 +381,63 @@ impl Animator {
         self.root_motion_delta
     }
 
-    /// Root-motion delta accumulated since creation, the last clip change, or the last reset.
+    /// Accumulated root motion not yet taken or applied by the engine, since creation, the
+    /// last clip change, or the last reset.
+    ///
+    /// `AnimationCommands::apply_root_motion` consumes slices of this total proportional to the
+    /// ECS stage delta time, so pending fixed steps apply only their own share.
     pub fn total_root_motion(&self) -> RootMotion {
         self.root_motion_total
     }
 
-    /// Returns the accumulated root motion and clears the accumulated and per-step deltas.
+    /// Returns all accumulated root motion and clears the accumulated motion, pending slice
+    /// time, and per-step delta.
     pub fn take_root_motion(&mut self) -> RootMotion {
         let total = self.root_motion_total;
-        self.root_motion_delta = RootMotion::ZERO;
-        self.root_motion_total = RootMotion::ZERO;
+        self.clear_root_motion();
         total
     }
 
-    /// Clears the per-step and accumulated root-motion deltas without changing the enabled flag.
+    /// Clears the per-step delta, accumulated motion, and pending slice time without changing
+    /// the enabled flag.
     pub fn reset_root_motion(&mut self) {
+        self.clear_root_motion();
+    }
+
+    /// Removes a slice of accumulated root motion for one application step of duration `dt`.
+    ///
+    /// The slice covers `min(dt, pending_time) / pending_time` of the accumulated translation
+    /// and rotation. A full consumption clears the per-step delta and accumulated motion; a
+    /// partial consumption leaves the remainder for later steps. Non-positive or non-finite
+    /// `dt` leaves the pending motion unchanged.
+    pub(crate) fn take_root_motion_slice(&mut self, dt: f32) -> RootMotion {
+        if self.root_motion_pending_time <= 0.0 || self.root_motion_total.is_zero() {
+            self.root_motion_pending_time = 0.0;
+            return RootMotion::ZERO;
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return RootMotion::ZERO;
+        }
+        let fraction = (dt / self.root_motion_pending_time).clamp(0.0, 1.0);
+        if fraction >= 1.0 - 1e-6 {
+            let delta = self.root_motion_total;
+            self.clear_root_motion();
+            return delta;
+        }
+        let total = self.root_motion_total;
+        let slice = total.scaled(fraction);
+        self.root_motion_total = RootMotion {
+            position: total.position - slice.position,
+            rotation: (total.rotation * slice.rotation.inverse()).normalized(),
+        };
+        self.root_motion_pending_time = (self.root_motion_pending_time - dt).max(0.0);
+        slice
+    }
+
+    fn clear_root_motion(&mut self) {
         self.root_motion_delta = RootMotion::ZERO;
         self.root_motion_total = RootMotion::ZERO;
+        self.root_motion_pending_time = 0.0;
     }
 
     /// Name of the clip currently played by direct clip playback, if any.

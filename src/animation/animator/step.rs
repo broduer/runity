@@ -80,10 +80,13 @@ fn clip_root_motion(
         .unwrap_or(RootMotion::ZERO)
 }
 
-fn record_root_motion(animator: &mut Animator, delta: RootMotion) {
+fn record_root_motion(animator: &mut Animator, delta: RootMotion, dt: f32) {
     if animator.root_motion_enabled {
         animator.root_motion_delta = delta;
         animator.root_motion_total = animator.root_motion_total.then(delta);
+        if !delta.is_zero() && dt.is_finite() && dt > 0.0 {
+            animator.root_motion_pending_time += dt;
+        }
     }
 }
 
@@ -194,7 +197,7 @@ fn step_clip_playback(
             }
         }
     }
-    record_root_motion(animator, root_delta);
+    record_root_motion(animator, root_delta, delta_time);
     let finished = match &crossfade {
         Some(cf) => cf.elapsed >= cf.duration || cf.duration <= 0.0,
         None => true,
@@ -307,7 +310,7 @@ fn step_controller_playback(
             crossfade = None;
         }
     }
-    record_root_motion(animator, root_delta);
+    record_root_motion(animator, root_delta, delta_time);
 
     // Apply the current pose (blended when crossfading).
     let strip_root = animator.root_motion_enabled;

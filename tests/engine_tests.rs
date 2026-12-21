@@ -1956,6 +1956,19 @@ fn root_walk_clip() -> AnimationClip {
     clip
 }
 
+struct FixedPoseSampler {
+    target: Entity,
+    samples: Rc<RefCell<Vec<(f32, f32)>>>,
+}
+
+impl Behaviour for FixedPoseSampler {
+    fn fixed_update(&mut self, engine: &mut Engine, _entity: Entity) {
+        let x = engine.scene.local_position(self.target).x;
+        let yaw = engine.scene.rotation(self.target).angle(Quat::IDENTITY);
+        self.samples.borrow_mut().push((x, yaw));
+    }
+}
+
 fn spawn_root_walker(
     engine: &mut Engine,
     animator: Animator,
@@ -2258,7 +2271,8 @@ fn ecs_apply_root_motion_requires_active_enabled_controller() {
         assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
     }
 
-    // Re-enabled controller: the accumulated 4.0 moves in one character_move call.
+    // Re-enabled controller: one Update-stage call consumes the 0.125 s share of the 4.0
+    // accumulated over two frames (half), leaving the rest for later stages.
     engine
         .scene
         .get_mut(walker)
@@ -2274,12 +2288,13 @@ fn ecs_apply_root_motion_requires_active_enabled_controller() {
     engine.update(0.125);
     {
         let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
-        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-2);
-        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 4.0).abs() < 1e-2);
-        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+        assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-2);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 2.0).abs() < 1e-2);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
     }
 
-    // Inactive object: apply_root_motion leaves the pending delta untouched and the animation
+    // Inactive object: apply_root_motion leaves the pending motion untouched and the animation
     // step does not advance it.
     engine.scene.set_active(walker, false);
     engine
@@ -2290,12 +2305,13 @@ fn ecs_apply_root_motion_requires_active_enabled_controller() {
     engine.update(0.125);
     {
         let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
-        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-4);
-        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+        assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-4);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
         assert!(animator.root_motion_delta().is_zero());
     }
 
-    // Active again: the preserved 2.0 applies and animation continues from x = 6.0.
+    // Active again: a 0.125 s slice of the preserved motion applies (x = 4.0) while animation
+    // adds its next delta.
     engine.scene.set_active(walker, true);
     engine
         .ecs
@@ -2305,8 +2321,9 @@ fn ecs_apply_root_motion_requires_active_enabled_controller() {
     engine.update(0.125);
     {
         let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
-        assert!((engine.scene.local_position(walker).x - 6.0).abs() < 1e-2);
-        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+        assert!((engine.scene.local_position(walker).x - 4.0).abs() < 1e-2);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
     }
 
     // Linked animator without a CharacterController: motion is extracted but never applied.
@@ -2372,4 +2389,213 @@ fn ecs_apply_root_motion_in_late_update_uses_fresh_motion() {
         assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 4.0).abs() < 1e-2);
         assert!(animator.total_root_motion().is_zero());
     }
+}
+
+#[test]
+fn ecs_apply_root_motion_splits_pending_motion_across_fixed_steps_in_one_frame() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.0625;
+    engine.time.max_fixed_steps = 8;
+
+    let mut animator = Animator::from_clip(root_walk_clip());
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    let observer = engine.scene.create_game_object("PoseSampler");
+    assert!(engine.add_behaviour(
+        observer,
+        FixedPoseSampler {
+            target: walker,
+            samples: Rc::clone(&samples),
+        }
+    ));
+
+    // Frame 1: one fixed step sees no pending motion; animation extracts 1.0 unit and 5.625 deg.
+    engine.update(0.0625);
+    assert_eq!(samples.borrow().len(), 1);
+    assert!((samples.borrow()[0].0).abs() < 1e-4);
+
+    // Frame 2: four fixed steps run in one frame. Only the first has last frame's pending motion;
+    // the next three steps see no pending delta.
+    engine.update(0.25);
+    {
+        let seen = samples.borrow();
+        assert_eq!(seen.len(), 5);
+        let xs = [0.0, 0.0, 1.0, 1.0, 1.0];
+        for (i, expected) in xs.iter().enumerate() {
+            assert!(
+                (seen[i].0 - expected).abs() < 1e-2,
+                "frame 2 fixed sample {i}: x={}, expected {expected}",
+                seen[i].0
+            );
+        }
+    }
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 1.0).abs() < 1e-2);
+        assert!((animator.root_motion_delta().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().rotation.angle(Quat::IDENTITY) - 22.5).abs() < 0.2);
+    }
+
+    // Frame 3: four fixed steps share the 0.25 s pending frame; each step applies a quarter of the
+    // pending translation and rotation (1.0 unit and 5.625 degrees).
+    engine.update(0.25);
+    {
+        let seen = samples.borrow();
+        assert_eq!(seen.len(), 9);
+        let expected = [(1.0, 5.625), (2.0, 11.25), (3.0, 16.875), (4.0, 22.5)];
+        for (i, (ex, ey)) in expected.iter().enumerate() {
+            let (x, yaw) = seen[5 + i];
+            assert!(
+                (x - ex).abs() < 1e-2,
+                "frame 3 fixed sample {i}: x={x}, expected {ex}"
+            );
+            assert!(
+                (yaw - ey).abs() < 0.2,
+                "frame 3 fixed sample {i}: yaw={yaw}, expected {ey}"
+            );
+        }
+    }
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((engine.scene.local_position(walker).x - 5.0).abs() < 1e-2);
+        let yaw = engine.scene.rotation(walker).angle(Quat::IDENTITY);
+        assert!((yaw - 28.125).abs() < 0.3, "yaw={yaw}");
+        assert!((animator.root_motion_delta().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
+        assert!((animator.root_motion_delta().rotation.angle(Quat::IDENTITY) - 22.5).abs() < 0.2);
+        let ecs_x = engine.ecs.get::<Transform>(ecs).unwrap().local_position.x;
+        assert!((ecs_x - 5.0).abs() < 1e-2, "ecs x={ecs_x}");
+    }
+    let cc = engine
+        .scene
+        .get(walker)
+        .unwrap()
+        .get::<CharacterController>()
+        .unwrap();
+    assert!(
+        (cc.velocity.x - 16.0).abs() < 1e-2,
+        "each fixed step reports its own velocity, got {}",
+        cc.velocity.x
+    );
+}
+
+#[test]
+fn ecs_apply_root_motion_keeps_pending_motion_over_skipped_fixed_steps() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.25;
+    engine.time.max_fixed_steps = 8;
+
+    let mut animator = Animator::from_clip(root_move_clip("Walk", 16.0));
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+
+    // Frame 1 is shorter than one fixed step: no fixed step runs and the 2.0 delta stays pending.
+    engine.update(0.125);
+    assert!(engine.scene.local_position(walker).x.abs() < 1e-4);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 2 runs the first fixed step (0.25 s): it consumes the preserved 2.0 pending delta.
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-2);
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 2.0).abs() < 1e-2);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 3 skips a fixed step while motion is already pending; the next animation step adds to it.
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 2.0).abs() < 1e-4);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 4.0).abs() < 1e-3);
+    }
+
+    // Frame 4's fixed step consumes the accumulated 4.0 in one step because its 0.25 s covers all
+    // pending time, including the skipped frame.
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 6.0).abs() < 1e-2);
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 6.0).abs() < 1e-2);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+}
+
+fn run_root_motion_at_frame_rate(frame_dt: f32, fixed_dt: f32, duration: f32) -> (f32, f32) {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = fixed_dt;
+    engine.time.max_fixed_steps = 8;
+    let mut animator = Animator::from_clip(root_move_clip("Walk", 16.0));
+    animator.set_root_motion(true);
+    let (walker, ecs) = spawn_root_walker(&mut engine, animator, Vec3::new(0.0, 1.0, 0.0));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+    let frames = (duration / frame_dt).round() as usize;
+    for _ in 0..frames {
+        engine.update(frame_dt);
+    }
+    let before_drain = engine.scene.local_position(walker).x;
+    // Stop extraction and advance one frame with enough fixed steps to drain pending motion.
+    engine
+        .scene
+        .get_mut(walker)
+        .unwrap()
+        .get_mut::<Animator>()
+        .unwrap()
+        .set_speed(0.0);
+    engine.update(0.25);
+    let drained = engine.scene.local_position(walker).x;
+    let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+    assert!(animator.total_root_motion().is_zero());
+    let ecs_x = engine.ecs.get::<Transform>(ecs).unwrap().local_position.x;
+    assert!(
+        (ecs_x - drained).abs() < 1e-2,
+        "ecs x={ecs_x}, scene x={drained}"
+    );
+    (before_drain, drained)
+}
+
+#[test]
+fn ecs_root_motion_total_matches_across_frame_rates() {
+    let fixed_dt = 0.125;
+    let (slow_x, slow_total) = run_root_motion_at_frame_rate(0.25, fixed_dt, 1.0);
+    let (fast_x, fast_total) = run_root_motion_at_frame_rate(0.0625, fixed_dt, 1.0);
+
+    // Before draining, each run holds its final animation frame as pending motion: 4.0 for the
+    // 0.25 s frame and 1.0 for the 0.0625 s frame. Applying all motion gives the same total.
+    assert!((slow_x - 12.0).abs() < 1e-2, "slow x={slow_x}");
+    assert!((fast_x - 15.0).abs() < 1e-2, "fast x={fast_x}");
+    assert!((slow_total - 16.0).abs() < 1e-2, "slow total={slow_total}");
+    assert!((fast_total - 16.0).abs() < 1e-2, "fast total={fast_total}");
+    assert!(
+        (slow_total - fast_total).abs() < 1e-3,
+        "frame-rate totals differ: {slow_total} vs {fast_total}"
+    );
 }

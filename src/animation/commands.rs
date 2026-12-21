@@ -152,13 +152,15 @@ impl AnimationCommands {
     /// Queues application of the linked animator's extracted root motion to its linked scene
     /// transform.
     ///
-    /// The engine consumes the animator's accumulated root motion, rotates the linked object by
-    /// the motion's rotation, and moves it through [`character_move`](crate::physics::character_move)
-    /// with the current ECS stage delta time, so collisions, slopes and step offset apply. The
-    /// linked scene object must be active and have an enabled
-    /// [`CharacterController`](crate::physics::CharacterController); otherwise the command
-    /// leaves the extracted motion unchanged. The linked ECS `Transform` is updated immediately
-    /// so the following scene sync keeps the new pose.
+    /// The engine consumes a slice of the animator's accumulated root motion sized by the
+    /// current ECS stage delta time, rotates the linked object by the slice rotation, and moves
+    /// it through [`character_move`](crate::physics::character_move) with that delta time, so
+    /// collisions, slopes and step offset apply. Queued from `FixedUpdate`, each fixed step in
+    /// a frame applies only its own share of the pending motion, and a frame with no fixed
+    /// step leaves the pending motion for later steps. The linked scene object must be active
+    /// and have an enabled [`CharacterController`](crate::physics::CharacterController);
+    /// otherwise the command leaves the extracted motion unchanged. The linked ECS `Transform`
+    /// is updated immediately so the following scene sync keeps the new pose.
     pub fn apply_root_motion(&mut self, ecs_entity: EcsEntity) {
         self.commands
             .push(AnimationCommand::ApplyRootMotion { ecs_entity });
