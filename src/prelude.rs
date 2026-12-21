@@ -29,8 +29,8 @@ pub use crate::core::{
     PlayerPrefs, Prefab, Scene, Time, Transform, UnityEvent,
 };
 pub use crate::ecs::{
-    EcsEntity, EcsTime, EcsWorld, SceneLink, SystemStage, STAGE_FIXED_UPDATE, STAGE_INIT,
-    STAGE_LATE_UPDATE, STAGE_UPDATE,
+    EcsEntity, EcsTime, EcsWorld, SceneCommands, SceneLink, SystemStage, STAGE_FIXED_UPDATE,
+    STAGE_INIT, STAGE_LATE_UPDATE, STAGE_UPDATE,
 };
 pub use crate::editor::{Editor, EditorMode};
 pub use crate::engine::{Behaviour, Engine, Primitive};

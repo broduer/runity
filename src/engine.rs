@@ -10,7 +10,7 @@ use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, LogBuffer, PlayerPrefs,
     Prefab, Scene, Time, Transform,
 };
-use crate::ecs::{self, EcsEntity, EcsTime, EcsWorld, SceneLink};
+use crate::ecs::{self, EcsEntity, EcsTime, EcsWorld, SceneCommands, SceneLink};
 use crate::math::{Color, Mat4, Rng, Vec2, Vec3};
 use crate::networking::{self, NetworkEvent, NetworkRuntime, RpcCall};
 use crate::particles;
@@ -268,6 +268,7 @@ pub struct Engine {
     physics2d_runtime: Physics2DRuntime,
     pending_destroy: Vec<Entity>,
     ecs_initialized: bool,
+    ecs_clear_count: u64,
     ecs_links: HashMap<EcsEntity, Entity>,
     /// World-surface depth cache from the most recent render of the preferred camera, used for
     /// depth-aware UI picking in the next update.
@@ -288,9 +289,11 @@ impl Engine {
 
     /// Creates an engine around an existing scene.
     pub fn with_scene(scene: Scene) -> Self {
+        let mut ecs = EcsWorld::new();
+        ecs.insert_resource(SceneCommands::default());
         Self {
             scene,
-            ecs: EcsWorld::new(),
+            ecs,
             time: Time::default(),
             input: Input::new(),
             assets: AssetDatabase::new("assets"),
@@ -318,6 +321,7 @@ impl Engine {
             physics2d_runtime: Physics2DRuntime::default(),
             pending_destroy: Vec::new(),
             ecs_initialized: false,
+            ecs_clear_count: 0,
             ecs_links: HashMap::new(),
             ui_occlusion: UiDepthCache::default(),
         }
@@ -610,7 +614,14 @@ impl Engine {
                 .collect();
             for ecs_entity in linked {
                 self.ecs_links.remove(&ecs_entity);
-                self.ecs.despawn(ecs_entity);
+                let active_link = self
+                    .ecs
+                    .get::<SceneLink>(ecs_entity)
+                    .map(|link| link.entity == destroyed_scene)
+                    .unwrap_or(false);
+                if active_link {
+                    self.ecs.despawn(ecs_entity);
+                }
             }
         }
         self.pending_destroy.retain(|&e| self.scene.contains(e));
@@ -709,6 +720,7 @@ impl Engine {
     /// object. Use [`Engine::ecs_scene_entity`] or [`Engine::ecs_scene_mut`] to add rendering or
     /// physics components to the scene object.
     pub fn spawn_ecs_object(&mut self, name: impl Into<String>) -> EcsEntity {
+        self.detect_ecs_clear();
         let scene_entity = self.scene.create_game_object(name);
         let ecs_entity = self.ecs.spawn();
         self.link_ecs_entity(ecs_entity, scene_entity);
@@ -722,6 +734,7 @@ impl Engine {
     /// alive and keeps its current pose. If the scene object was linked before, the other ECS
     /// entity is unlinked but stays alive. The ECS entity gets [`SceneLink`] and [`Transform`].
     pub fn link_ecs_entity(&mut self, ecs_entity: EcsEntity, scene_entity: Entity) -> bool {
+        self.detect_ecs_clear();
         if !self.ecs.exists(ecs_entity) || !self.scene.contains(scene_entity) {
             return false;
         }
@@ -759,6 +772,7 @@ impl Engine {
     /// Returns `false` when the ECS entity is not alive. A stale handle does not destroy a
     /// scene object.
     pub fn despawn_ecs_object(&mut self, ecs_entity: EcsEntity) -> bool {
+        self.detect_ecs_clear();
         if !self.ecs.exists(ecs_entity) {
             return false;
         }
@@ -774,6 +788,9 @@ impl Engine {
 
     /// Returns the live scene object linked to `ecs_entity`, if the link is still valid.
     pub fn ecs_scene_entity(&self, ecs_entity: EcsEntity) -> Option<Entity> {
+        if self.ecs.clear_count() != self.ecs_clear_count {
+            return None;
+        }
         let scene_entity = *self.ecs_links.get(&ecs_entity)?;
         if !self.ecs.exists(ecs_entity) || !self.scene.contains(scene_entity) {
             return None;
@@ -868,6 +885,7 @@ impl Engine {
     }
 
     fn reconcile_ecs_links(&mut self) -> Vec<(EcsEntity, Entity)> {
+        self.detect_ecs_clear();
         let entries: Vec<(EcsEntity, Entity)> = self
             .ecs_links
             .iter()
@@ -909,6 +927,51 @@ impl Engine {
             fixed_time: self.time.fixed_time,
         };
         self.ecs.insert_resource(time);
+        if self.ecs.resource::<SceneCommands>().is_none() {
+            self.ecs.insert_resource(SceneCommands::default());
+        }
+    }
+
+    fn detect_ecs_clear(&mut self) {
+        if self.ecs.clear_count() != self.ecs_clear_count {
+            self.ecs_clear_count = self.ecs.clear_count();
+            self.ecs_links.clear();
+            self.ecs_initialized = false;
+            self.ecs.insert_resource(SceneCommands::default());
+        }
+    }
+
+    fn apply_scene_commands(&mut self) {
+        let pending = self
+            .ecs
+            .resource_mut::<SceneCommands>()
+            .map(SceneCommands::drain)
+            .unwrap_or_default();
+        for command in pending {
+            if !self.ecs.exists(command.ecs_entity)
+                || self.ecs_links.contains_key(&command.ecs_entity)
+            {
+                continue;
+            }
+            let scene_entity = self.scene.create_game_object(command.name);
+            if let Some(transform) = self.ecs.get::<Transform>(command.ecs_entity).cloned() {
+                self.scene
+                    .set_local_position(scene_entity, transform.local_position);
+                self.scene
+                    .set_local_rotation(scene_entity, transform.local_rotation);
+                self.scene
+                    .set_local_scale(scene_entity, transform.local_scale);
+            }
+            if let Some(setup) = command.setup {
+                setup(self, scene_entity);
+            }
+            if !self.scene.contains(scene_entity) {
+                continue;
+            }
+            if !self.link_ecs_entity(command.ecs_entity, scene_entity) {
+                self.destroy_immediate(scene_entity);
+            }
+        }
     }
 
     // ------------------------------------------------------------- frame loop
@@ -996,6 +1059,7 @@ impl Engine {
 
         // Lifecycle: Awake, OnEnable, Start.
         self.process_lifecycle();
+        self.detect_ecs_clear();
 
         // ECS Init runs once per engine, after lifecycle scripts have created any links.
         if !self.ecs_initialized {
@@ -1004,6 +1068,7 @@ impl Engine {
             let delta_time = self.time.delta_time;
             self.set_ecs_time(delta_time);
             self.ecs.run_stage(ecs::STAGE_INIT);
+            self.apply_scene_commands();
             self.sync_ecs_to_scene();
         }
 
@@ -1014,6 +1079,7 @@ impl Engine {
         self.sync_scene_to_ecs();
         self.set_ecs_time(scaled_dt);
         self.ecs.run_stage(ecs::STAGE_UPDATE);
+        self.apply_scene_commands();
         self.sync_ecs_to_scene();
 
         // Fixed timestep loop.
@@ -1030,6 +1096,7 @@ impl Engine {
             self.sync_scene_to_ecs();
             self.set_ecs_time(fixed_dt);
             self.ecs.run_stage(ecs::STAGE_FIXED_UPDATE);
+            self.apply_scene_commands();
             self.sync_ecs_to_scene();
             let events = step_physics(
                 &mut self.scene,
@@ -1112,6 +1179,7 @@ impl Engine {
         self.sync_scene_to_ecs();
         self.set_ecs_time(scaled_dt);
         self.ecs.run_stage(ecs::STAGE_LATE_UPDATE);
+        self.apply_scene_commands();
         self.sync_ecs_to_scene();
 
         // Deferred destruction and input frame transition.

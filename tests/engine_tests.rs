@@ -6,7 +6,7 @@ use runity::ecs::*;
 use runity::engine::*;
 use runity::math::*;
 use runity::physics::*;
-use runity::render::{BackgroundMode, Camera, Material, MeshRenderer};
+use runity::render::{BackgroundMode, Camera, Material, Mesh, MeshRenderer};
 use runity::tilemap::{Tile, Tilemap, TilemapRenderer};
 use runity::ui::*;
 
@@ -1425,6 +1425,111 @@ fn ecs_bridge_cleans_up_despawns_and_scene_destruction() {
     assert!(!engine.scene.contains(scene_e));
     assert!(!engine.ecs.exists(ecs_e));
     assert!(!engine.despawn_ecs_object(ecs_e));
+
+    // Removing SceneLink before destroying the scene object unlinks without despawning ECS.
+    let ecs_u = engine.spawn_ecs_object("Unlinked");
+    let scene_u = engine.ecs_scene_entity(ecs_u).unwrap();
+    assert!(engine.ecs.remove::<SceneLink>(ecs_u).is_some());
+    engine.destroy_immediate(scene_u);
+    assert!(!engine.scene.contains(scene_u));
+    assert!(
+        engine.ecs.exists(ecs_u),
+        "removed SceneLink must prevent ECS despawn on scene destroy"
+    );
+    engine.sync_scene_to_ecs();
+    assert!(engine.ecs.exists(ecs_u));
+}
+
+#[test]
+fn ecs_system_commands_spawn_linked_objects_after_stage() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -4.0));
+    engine.scene.look_at(camera, Vec3::ZERO, Vec3::UP);
+    let _light = engine.create_light();
+
+    let spawned: Rc<Cell<Option<EcsEntity>>> = Rc::new(Cell::new(None));
+    let slot = Rc::clone(&spawned);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "spawner", move |world| {
+            if slot.get().is_some() {
+                return;
+            }
+            let ecs_entity = world.spawn();
+            world.insert(
+                ecs_entity,
+                Transform::with_position(Vec3::new(0.0, 0.0, 0.0)),
+            );
+            slot.set(Some(ecs_entity));
+            let commands = world
+                .resource_mut::<SceneCommands>()
+                .expect("engine inserts SceneCommands");
+            commands.spawn(ecs_entity, "Spawned Cube", |engine, scene_entity| {
+                let object = engine.scene.get_mut(scene_entity).unwrap();
+                let (filter, renderer) = MeshRenderer::from_mesh(Mesh::cube(), Material::default());
+                object.add(filter);
+                object.add(renderer);
+                object.add(Rigidbody::dynamic(1.0));
+                object.add(Collider::box_collider(Vec3::ONE));
+            });
+            assert_eq!(commands.len(), 1);
+        });
+
+    engine.update(0.01);
+    let ecs = spawned.get().expect("system must spawn an ECS entity");
+    let scene_entity = engine
+        .ecs_scene_entity(ecs)
+        .expect("command must create and link a scene object");
+    assert_eq!(engine.scene.local_position(scene_entity), Vec3::ZERO);
+    let object = engine.scene.get(scene_entity).unwrap();
+    assert!(object.has::<MeshRenderer>());
+    assert!(object.has::<Rigidbody>());
+    assert!(object.has::<Collider>());
+    assert_eq!(engine.scene_ecs_entity(scene_entity), Some(ecs));
+    assert!(engine.ecs.resource::<SceneCommands>().unwrap().is_empty());
+
+    // The command-spawned object renders on the next frame.
+    let _ = engine.render(64, 64).unwrap();
+    assert!(
+        engine.last_render_stats.triangles_rasterized > 0,
+        "command-spawned object must render: {:?}",
+        engine.last_render_stats
+    );
+
+    // The spawner runs again but queues no second object.
+    engine.update(0.01);
+    assert_eq!(engine.ecs.alive_count(), 1);
+    assert_eq!(engine.scene.object_count(), 3);
+}
+
+#[test]
+fn ecs_clear_unlinks_scene_objects_and_reruns_init() {
+    let mut engine = Engine::new();
+    let ecs = engine.spawn_ecs_object("Linked");
+    let scene_entity = engine.ecs_scene_entity(ecs).unwrap();
+    engine.ecs.clear();
+    assert_eq!(engine.ecs_scene_entity(ecs), None);
+    assert_eq!(engine.scene_ecs_entity(scene_entity), None);
+
+    let inits = Rc::new(Cell::new(0u32));
+    let init_counter = Rc::clone(&inits);
+    engine.ecs.add_named_system(STAGE_INIT, "init", move |_| {
+        init_counter.set(init_counter.get() + 1);
+    });
+    engine.update(0.01);
+    assert!(
+        engine.scene.contains(scene_entity),
+        "clearing ECS must unlink without destroying scene objects"
+    );
+    assert_eq!(inits.get(), 1, "Init must run again after EcsWorld::clear");
+    assert!(
+        engine.ecs.resource::<SceneCommands>().is_some(),
+        "engine restores the SceneCommands resource"
+    );
+    engine.update(0.01);
+    assert_eq!(inits.get(), 1, "Init still runs only once after the reset");
+    assert_eq!(engine.scene.object_count(), 1);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
 use crate::core::Entity;
+use crate::engine::Engine;
 
 /// A generational entity handle. Handles whose entity was despawned (or whose slot was
 /// reused) compare unequal to the new entity and never access its data.
@@ -45,11 +46,65 @@ pub const STAGE_LATE_UPDATE: &str = "LateUpdate";
 /// [`crate::core::Transform`] component as their local pose; the engine synchronizes it with the scene
 /// object's transform so rendering and physics components on the scene object follow ECS
 /// changes. Removing this component from an entity unlinks it on the next sync without
-/// destroying the scene object.
+/// destroying the scene object; call a sync method before despawning the ECS entity in the
+/// same frame so the unlink is seen first.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SceneLink {
     /// Scene object entity driven by this ECS entity.
     pub entity: Entity,
+}
+
+/// Queue of scene-object commands submitted by ECS systems.
+///
+/// Systems receive `&mut EcsWorld`, so they cannot borrow the engine directly. Spawn an ECS
+/// entity, set its [`crate::core::Transform`] and other ECS components, then call
+/// [`SceneCommands::spawn`]. [`crate::engine::Engine`] runs queued commands right after the
+/// stage that queued them: it creates the scene object, copies the ECS transform, calls the
+/// setup closure to add rendering or physics components, and links the entity. Commands for
+/// despawned entities are skipped; commands for already-linked entities are ignored.
+#[derive(Default)]
+pub struct SceneCommands {
+    commands: Vec<SceneSpawnCommand>,
+}
+
+pub(crate) struct SceneSpawnCommand {
+    pub(crate) ecs_entity: EcsEntity,
+    pub(crate) name: String,
+    pub(crate) setup: Option<Box<dyn FnOnce(&mut Engine, Entity)>>,
+}
+
+impl SceneCommands {
+    /// Queues a linked scene object named `name` for the ECS entity `ecs_entity`.
+    ///
+    /// `setup` runs after the scene object exists and receives the new scene entity id. Use it
+    /// to add `MeshFilter`/`MeshRenderer`, `Rigidbody`, `Collider` or other scene components.
+    /// The ECS entity must be alive when commands run or the command is skipped.
+    pub fn spawn(
+        &mut self,
+        ecs_entity: EcsEntity,
+        name: impl Into<String>,
+        setup: impl FnOnce(&mut Engine, Entity) + 'static,
+    ) {
+        self.commands.push(SceneSpawnCommand {
+            ecs_entity,
+            name: name.into(),
+            setup: Some(Box::new(setup)),
+        });
+    }
+
+    /// Number of queued commands not yet applied by the engine.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Returns true when no commands are queued.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<SceneSpawnCommand> {
+        std::mem::take(&mut self.commands)
+    }
 }
 
 /// Frame and fixed-step timing resource inserted by [`crate::engine::Engine`] before each stage.
@@ -172,6 +227,7 @@ pub struct EcsWorld {
     storages: HashMap<TypeId, Box<dyn ErasedStorage>>,
     resources: HashMap<TypeId, Box<dyn Any>>,
     systems: Vec<SystemEntry>,
+    clear_count: u64,
 }
 
 impl Default for EcsWorld {
@@ -202,6 +258,7 @@ impl EcsWorld {
             storages: HashMap::new(),
             resources: HashMap::new(),
             systems: Vec::new(),
+            clear_count: 0,
         }
     }
 
@@ -626,6 +683,13 @@ impl EcsWorld {
             .collect()
     }
 
+    /// Number of times [`EcsWorld::clear`] has been called on this world.
+    ///
+    /// The engine uses this to reset scene links and run the Init stage again after a clear.
+    pub fn clear_count(&self) -> u64 {
+        self.clear_count
+    }
+
     /// Removes every entity, component, resource and system.
     pub fn clear(&mut self) {
         self.slots.clear();
@@ -634,6 +698,7 @@ impl EcsWorld {
         self.storages.clear();
         self.resources.clear();
         self.systems.clear();
+        self.clear_count = self.clear_count.wrapping_add(1);
     }
 }
 

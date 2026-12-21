@@ -9,8 +9,8 @@ struct GameStats {
     frames: u32,
     fixed_updates: u32,
     cube_position: Vec3,
-    mover_x: f32,
     spark_despawned: bool,
+    crate_spawned: bool,
 }
 
 fn main() -> Result<(), String> {
@@ -116,14 +116,47 @@ fn main() -> Result<(), String> {
                 .get::<Transform>(cube)
                 .map(|transform| transform.local_position)
                 .unwrap_or(Vec3::ZERO);
-            let mover_position = world
-                .get::<Transform>(mover)
-                .map(|transform| transform.local_position)
-                .unwrap_or(Vec3::ZERO);
             if let Some(stats) = world.resource_mut::<GameStats>() {
                 stats.frames += 1;
                 stats.cube_position = cube_position;
-                stats.mover_x = mover_position.x;
+            }
+        });
+
+    // Systems can also create linked scene objects: spawn an ECS entity and queue a scene
+    // command with a setup closure that adds rendering or physics components.
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "spawn_crate", |world| {
+            let time = world
+                .resource::<EcsTime>()
+                .map(|time| time.time)
+                .unwrap_or(0.0);
+            let already_spawned = world
+                .resource::<GameStats>()
+                .map(|stats| stats.crate_spawned)
+                .unwrap_or(true);
+            if time < 0.45 || already_spawned {
+                return;
+            }
+            let ecs_entity = world.spawn();
+            world.insert(
+                ecs_entity,
+                Transform::with_position(Vec3::new(1.7, 0.35, 0.7)),
+            );
+            if let Some(commands) = world.resource_mut::<SceneCommands>() {
+                commands.spawn(ecs_entity, "ECS Spawned Crate", |engine, scene_entity| {
+                    let (filter, renderer) = MeshRenderer::from_mesh(
+                        Mesh::cube(),
+                        Material::pbr(Color::from_rgb8(72, 150, 235), 0.2, 0.5),
+                    );
+                    if let Some(object) = engine.scene.get_mut(scene_entity) {
+                        object.add(filter);
+                        object.add(renderer);
+                    }
+                    if let Some(stats) = engine.ecs.resource_mut::<GameStats>() {
+                        stats.crate_spawned = true;
+                    }
+                });
             }
         });
 
@@ -162,7 +195,7 @@ fn main() -> Result<(), String> {
     // spark is despawned from the Update stage.
     engine.run_for(1.3, 1.0 / 60.0);
 
-    let (frames, fixed_updates, cube_position, spark_despawned) = {
+    let (frames, fixed_updates, cube_position, spark_despawned, crate_spawned) = {
         let stats = engine
             .ecs
             .resource::<GameStats>()
@@ -172,6 +205,7 @@ fn main() -> Result<(), String> {
             stats.fixed_updates,
             stats.cube_position,
             stats.spark_despawned,
+            stats.crate_spawned,
         )
     };
     let scene_cube = engine.scene.local_position(cube_scene);
@@ -197,7 +231,7 @@ fn main() -> Result<(), String> {
         mover_scene_pos.z
     );
     println!(
-        "spark despawned = {spark_despawned}, ECS alive = {}, scene objects = {}",
+        "spark despawned = {spark_despawned}, crate spawned by system = {crate_spawned}, ECS alive = {}, scene objects = {}",
         engine.ecs.alive_count(),
         engine.scene.object_count()
     );
@@ -207,6 +241,9 @@ fn main() -> Result<(), String> {
     }
     if !spark_despawned || engine.ecs.exists(spark) || engine.scene.contains(spark_scene) {
         return Err("despawned ECS spark still has a scene object".to_string());
+    }
+    if !crate_spawned || engine.scene.find_game_object("ECS Spawned Crate").is_none() {
+        return Err("system scene command did not spawn a linked crate".to_string());
     }
     if cube_position.y >= 3.2 {
         return Err("physics did not sync the cube fall back to ECS".to_string());

@@ -98,6 +98,7 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
     }
     let text = fs::read_to_string(path)
         .map_err(|e| format!("cannot read OBJ file '{}': {e}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -121,36 +122,52 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
         if !keyword.eq_ignore_ascii_case("mtllib") {
             continue;
         }
-        let reference = strip_quotes(rest.trim());
-        if reference.is_empty() {
+        let rest = rest.trim();
+        if rest.is_empty() {
             return Err(format!(
                 "OBJ '{}' line {}: mtllib is missing a file name",
                 path.display(),
                 line_index + 1
             ));
         }
-        let resolved = resolve_asset_path(path, reference)?;
-        if material_libraries.contains(&resolved) {
-            continue;
+        // A quoted value is one path; otherwise prefer an existing path with spaces and fall
+        // back to space-separated library names when the whole string is not a file.
+        let references: Vec<String> = if rest.starts_with('"') || rest.starts_with('\'') {
+            vec![strip_quotes(rest).trim().to_string()]
+        } else {
+            let whole = resolve_asset_path(path, rest)?;
+            if whole.is_file() || rest.split_whitespace().count() <= 1 {
+                vec![rest.to_string()]
+            } else {
+                rest.split_whitespace().map(str::to_string).collect()
+            }
+        };
+        for reference in references {
+            let resolved = resolve_asset_path(path, &reference)?;
+            if material_libraries.contains(&resolved) {
+                continue;
+            }
+            let mtl_text = fs::read_to_string(&resolved).map_err(|e| {
+                format!(
+                    "cannot read material library '{}' referenced by '{}': {e}",
+                    resolved.display(),
+                    path.display()
+                )
+            })?;
+            parse_mtl_into(
+                &mtl_text,
+                &resolved,
+                &mut library_materials,
+                &mut texture_paths,
+                &mut texture_cache,
+            )?;
+            material_libraries.push(resolved);
         }
-        let mtl_text = fs::read_to_string(&resolved).map_err(|e| {
-            format!(
-                "cannot read material library '{}' referenced by '{}': {e}",
-                resolved.display(),
-                path.display()
-            )
-        })?;
-        parse_mtl_into(
-            &mtl_text,
-            &resolved,
-            &mut library_materials,
-            &mut texture_paths,
-            &mut texture_cache,
-        )?;
-        material_libraries.push(resolved);
     }
 
     let mut positions: Vec<(Vec3, Color)> = Vec::new();
+    let mut position_normals: Vec<Vec3> = Vec::new();
+    let mut vertex_positions: Vec<usize> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut vertices: Vec<Vertex> = Vec::new();
@@ -158,7 +175,6 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
     let mut slots: Vec<MaterialSlot> = Vec::new();
     let mut current_material: Option<String> = None;
     let mut face_count = 0usize;
-    let mut missing_normal = false;
 
     for (line_index, raw) in text.lines().enumerate() {
         let line = strip_comment(raw);
@@ -196,6 +212,7 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
                     }
                 };
                 positions.push((coords, color));
+                position_normals.push(Vec3::ZERO);
             }
             "vt" => {
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -260,6 +277,8 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
                     }
                 };
                 let mut face_indices: Vec<u32> = Vec::with_capacity(corners.len());
+                let mut corner_positions: Vec<usize> = Vec::with_capacity(corners.len());
+                let mut corner_needs_normal: Vec<bool> = Vec::with_capacity(corners.len());
                 for (v_idx, vt_idx, vn_idx) in corners {
                     let key = (v_idx, vt_idx, vn_idx);
                     let index = if let Some(&index) = vertex_map.get(&key) {
@@ -267,10 +286,7 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
                     } else {
                         let (position, color) = positions[v_idx];
                         let uv = vt_idx.map(|i| uvs[i]).unwrap_or(Vec2::ZERO);
-                        let normal = vn_idx.map(|i| normals[i]).unwrap_or_else(|| {
-                            missing_normal = true;
-                            Vec3::ZERO
-                        });
+                        let normal = vn_idx.map(|i| normals[i]).unwrap_or(Vec3::ZERO);
                         let index = vertices.len() as u32;
                         vertices.push(Vertex {
                             position,
@@ -278,15 +294,32 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
                             uv,
                             color,
                         });
+                        vertex_positions.push(v_idx);
                         vertex_map.insert(key, index);
                         index
                     };
                     face_indices.push(index);
+                    corner_positions.push(v_idx);
+                    corner_needs_normal.push(vn_idx.is_none());
                 }
                 for i in 1..face_indices.len() - 1 {
                     let tri = [face_indices[0], face_indices[i], face_indices[i + 1]];
                     slots[slot_index].indices.extend_from_slice(&tri);
                     face_count += 1;
+                    if corner_needs_normal[0]
+                        || corner_needs_normal[i]
+                        || corner_needs_normal[i + 1]
+                    {
+                        let a = positions[corner_positions[0]].0;
+                        let b = positions[corner_positions[i]].0;
+                        let c = positions[corner_positions[i + 1]].0;
+                        let face_normal = (b - a).cross(c - a);
+                        for corner in [0usize, i, i + 1] {
+                            if corner_needs_normal[corner] {
+                                position_normals[corner_positions[corner]] += face_normal;
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -321,9 +354,7 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
     }
 
     let mut mesh = Mesh::new(name, vertices, indices).with_submeshes(submeshes);
-    if missing_normal {
-        generate_missing_normals(&mut mesh);
-    }
+    apply_generated_normals(&mut mesh, &vertex_positions, &position_normals);
 
     Ok(ObjModel {
         mesh,
@@ -448,6 +479,7 @@ fn parse_mtl_into(
     texture_paths: &mut Vec<PathBuf>,
     texture_cache: &mut HashMap<PathBuf, Texture2D>,
 ) -> AssetResult<()> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut current: Option<MtlBuilder> = None;
     let flush = |current: &mut Option<MtlBuilder>, materials: &mut HashMap<String, Material>| {
         if let Some(builder) = current.take() {
@@ -739,23 +771,15 @@ fn linear_vertex_color(r: f32, g: f32, b: f32, a: f32) -> Color {
     color
 }
 
-fn generate_missing_normals(mesh: &mut Mesh) {
-    let mut accumulated = vec![Vec3::ZERO; mesh.vertices.len()];
-    for tri in mesh.triangles() {
-        let a = mesh.vertices[tri[0]].position;
-        let b = mesh.vertices[tri[1]].position;
-        let c = mesh.vertices[tri[2]].position;
-        let face = (b - a).cross(c - a);
-        for vertex_index in tri {
-            let normal = mesh.vertices[vertex_index].normal;
-            if normal == Vec3::ZERO || !normal.is_finite() {
-                accumulated[vertex_index] += face;
-            }
-        }
-    }
+fn apply_generated_normals(mesh: &mut Mesh, vertex_positions: &[usize], position_normals: &[Vec3]) {
     for (index, vertex) in mesh.vertices.iter_mut().enumerate() {
         if vertex.normal == Vec3::ZERO || !vertex.normal.is_finite() {
-            let normal = accumulated[index].normalized();
+            let accumulated = vertex_positions
+                .get(index)
+                .and_then(|&position_index| position_normals.get(position_index))
+                .copied()
+                .unwrap_or(Vec3::ZERO);
+            let normal = accumulated.normalized();
             vertex.normal = if normal == Vec3::ZERO || !normal.is_finite() {
                 Vec3::UP
             } else {

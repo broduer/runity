@@ -1,6 +1,7 @@
 use super::*;
 use crate::assets::{load_prefab, load_scene, resolve_asset_path, save_prefab, save_scene};
 use crate::core::{Prefab, Scene};
+use crate::engine::Engine;
 use crate::math::{Vec2, Vec3};
 use crate::render::{MeshFilter, MeshRenderer, ShaderKind};
 use std::fs;
@@ -290,4 +291,120 @@ fn asset_database_resolves_and_finds_relative_paths() {
     assert!(db.resolve_path("../escape.json").is_err());
     assert!(db.resolve_path("/absolute.json").is_err());
     assert!(db.resolve_path("").is_err());
+}
+
+#[test]
+fn generated_normals_are_smooth_across_uv_seams() {
+    let tmp = TempDir::new("obj-seam-normals");
+    let obj = tmp.path().join("seam.obj");
+    fs::write(
+        &obj,
+        "v 0 0 0\n\
+         v 1 0 0\n\
+         v 0 1 0\n\
+         v 0 0 1\n\
+         vt 0 0\n\
+         vt 1 0\n\
+         vt 0 1\n\
+         vt 1 1\n\
+         f 1/1 2/2 3/3\n\
+         f 2/4 1/3 4/2\n",
+    )
+    .unwrap();
+    let model = load_obj(&obj).unwrap();
+    assert_eq!(
+        model.mesh.vertex_count(),
+        6,
+        "UVs split both shared positions"
+    );
+    let mut seam_copies = 0;
+    for vertex in &model.mesh.vertices {
+        if vertex.position == Vec3::ZERO {
+            seam_copies += 1;
+            assert!(
+                vertex.normal.y > 0.7 && vertex.normal.z > 0.7,
+                "shared position must average both face normals: {:?}",
+                vertex.normal
+            );
+            assert!((vertex.normal.magnitude() - 1.0).abs() < 1e-4);
+        }
+    }
+    assert_eq!(seam_copies, 2);
+}
+
+#[test]
+fn loads_bom_and_multiple_material_libraries() {
+    let tmp = TempDir::new("obj-multi-lib");
+    fs::write(tmp.path().join("a.mtl"), "newmtl A\nKd 1 0 0\n").unwrap();
+    fs::write(tmp.path().join("b.mtl"), "newmtl B\nKd 0 1 0\n").unwrap();
+    let obj = tmp.path().join("multi.obj");
+    fs::write(
+        &obj,
+        "\u{feff}mtllib a.mtl b.mtl\n\
+         v 0 0 0\n\
+         v 1 0 0\n\
+         v 0 1 0\n\
+         usemtl A\n\
+         f 1 2 3\n\
+         usemtl B\n\
+         f 1 3 2\n",
+    )
+    .unwrap();
+    let model = load_obj(&obj).unwrap();
+    assert_eq!(model.material_libraries.len(), 2);
+    assert!(model.material_libraries[0].ends_with("a.mtl"));
+    assert!(model.material_libraries[1].ends_with("b.mtl"));
+    assert_eq!(model.materials.len(), 2);
+    assert_eq!(model.materials[0].name, "A");
+    assert_eq!(model.materials[1].name, "B");
+    assert!(approx_color(model.materials[0].albedo, [1.0, 0.0, 0.0]));
+    assert!(approx_color(model.materials[1].albedo, [0.0, 1.0, 0.0]));
+    assert_eq!(model.mesh.triangle_count(), 2);
+}
+
+#[test]
+fn imported_obj_renders_and_samples_its_texture() {
+    let model = load_obj(fixture("obj/cube.obj")).unwrap();
+    assert_eq!(model.materials.len(), 2);
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -3.0));
+    engine.scene.look_at(camera, Vec3::ZERO, Vec3::UP);
+    let _light = engine.create_light();
+
+    let imported = engine.scene.create_game_object("Imported Cube");
+    {
+        let object = engine.scene.get_mut(imported).unwrap();
+        let (mut filter, mut renderer) =
+            MeshRenderer::from_mesh(model.mesh.clone(), model.materials[0].clone());
+        filter.mesh = Some(model.mesh.clone());
+        renderer.materials = model.materials.clone();
+        object.add(filter);
+        object.add(renderer);
+    }
+
+    let textured = engine.render(96, 96).unwrap();
+    assert!(
+        engine.last_render_stats.triangles_rasterized > 0
+            && engine.last_render_stats.fragments_shaded > 0,
+        "imported OBJ must rasterize: {:?}",
+        engine.last_render_stats
+    );
+    let center = textured.pixel(48, 48);
+    let corner = textured.pixel(0, 0);
+    assert_ne!(center.to_rgba8(), corner.to_rgba8());
+
+    engine
+        .scene
+        .get_mut(imported)
+        .unwrap()
+        .get_mut::<MeshRenderer>()
+        .unwrap()
+        .materials[0]
+        .texture = None;
+    let plain = engine.render(96, 96).unwrap();
+    assert_ne!(
+        textured.pixels, plain.pixels,
+        "linked PNG texture must affect rendered pixels"
+    );
 }
