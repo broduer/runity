@@ -26,9 +26,9 @@ fn main() -> Result<(), String> {
     clip.add_track(AnimationTrack::rotation(
         "",
         vec![
-            QuatKey::smooth(0.0, Quat::from_euler(Vec3::new(0.0, -35.0, 0.0))),
-            QuatKey::smooth(1.0, Quat::from_euler(Vec3::new(0.0, 0.0, 0.0))),
-            QuatKey::smooth(2.0, Quat::from_euler(Vec3::new(0.0, 35.0, 0.0))),
+            QuatKey::smooth(0.0, Quat::from_euler(Vec3::ZERO)),
+            QuatKey::smooth(1.0, Quat::from_euler(Vec3::new(0.0, 25.0, 0.0))),
+            QuatKey::smooth(2.0, Quat::from_euler(Vec3::ZERO)),
         ],
     ));
     clip.add_track(AnimationTrack::scale(
@@ -86,7 +86,8 @@ fn main() -> Result<(), String> {
         .scene
         .set_euler_angles(sun, Vec3::new(48.0, 150.0, 0.0));
 
-    engine.run_for(0.6, 1.0 / 60.0);
+    // 2 s clip run for 2.4 s: the 2 s loop wraps and playback continues at 0.4 s.
+    engine.run_for(2.4, 1.0 / 60.0);
 
     let object = engine
         .scene
@@ -110,8 +111,11 @@ fn main() -> Result<(), String> {
         rotation.y,
         scale.x
     );
-    if animator.current_clip() != Some("ImportedBob") || position.y <= 0.01 {
-        return Err("imported mesh did not animate from its external clip".to_string());
+    if animator.current_clip() != Some("ImportedBob")
+        || animator.current_clip_time() >= 1.0
+        || position.y <= 0.01
+    {
+        return Err("imported mesh did not animate or loop from its external clip".to_string());
     }
 
     let image = engine.render(640, 400)?;

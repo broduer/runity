@@ -88,11 +88,22 @@ pub fn save_animation_clip(clip: &AnimationClip, path: impl AsRef<Path>) -> Resu
         .map_err(|e| format!("cannot write animation clip '{}': {e}", path.display()))
 }
 
+fn clip_stem(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let stem = stem.strip_suffix(".clip").unwrap_or(stem);
+    if stem.trim().is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
 /// Reads and parses an animation clip JSON file from `path`.
 ///
 /// The clip is sanitized (finite keys sorted, events sorted) before returning. When the clip
-/// has no name, the file stem becomes its name. A missing, directory, unreadable, or
-/// malformed file returns an error that names the path.
+/// has no name, the file stem becomes its name (with a `.clip` suffix stripped, so
+/// `wave.clip.json` becomes `wave`). A missing, directory, unreadable, or malformed file
+/// returns an error that names the path.
 pub fn load_animation_clip(path: impl AsRef<Path>) -> Result<AnimationClip, String> {
     let path = path.as_ref();
     if path.as_os_str().is_empty() {
@@ -110,7 +121,7 @@ pub fn load_animation_clip(path: impl AsRef<Path>) -> Result<AnimationClip, Stri
         .map_err(|e| format!("cannot parse animation clip '{}': {e}", path.display()))?;
     let mut clip = clip.sanitized();
     if clip.name.trim().is_empty() {
-        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if let Some(stem) = clip_stem(path) {
             clip.name = stem.to_string();
         }
     }
@@ -172,12 +183,10 @@ fn resolve_object_animation_clips(
             Some(name) => name.to_string(),
             None => {
                 let clip_name = clip.name.trim();
-                if !clip_name.is_empty() {
-                    clip_name.to_string()
-                } else if let Some(stem) = resolved.file_stem().and_then(|stem| stem.to_str()) {
-                    stem.to_string()
-                } else {
+                if clip_name.is_empty() {
                     "Clip".to_string()
+                } else {
+                    clip_name.to_string()
                 }
             }
         };
@@ -190,6 +199,12 @@ fn resolve_object_animation_clips(
         animator.add_clip_named(key.clone(), clip);
         if reference.play_on_load {
             let _ = animator.play_clip(&key);
+        } else if animator.current_clip() == Some(key.as_str()) {
+            // Replacing the clip that is already playing with a paused reference must not
+            // silently keep playing the new asset.
+            animator.stop_clip();
+        } else if animator.start_clip.as_deref() == Some(key.as_str()) {
+            animator.start_clip = None;
         }
     }
     Ok(())
@@ -293,7 +308,7 @@ mod tests {
             "",
             vec![Vec3Key::linear(0.0, Vec3::ZERO)],
         ));
-        let unnamed_path = tmp.path().join("fallback.json");
+        let unnamed_path = tmp.path().join("fallback.clip.json");
         save_animation_clip(&unnamed, &unnamed_path).unwrap();
         assert_eq!(load_animation_clip(&unnamed_path).unwrap().name, "fallback");
 
@@ -435,6 +450,64 @@ mod tests {
         assert_eq!(animator.start_clip, None);
         assert!(animator.play_clip("Alias"));
         assert_eq!(animator.current_clip(), Some("Alias"));
+    }
+
+    #[test]
+    fn unnamed_clip_files_strip_the_clip_suffix_and_paused_duplicate_stops_playback() {
+        let tmp = TempDir::new("duplicate");
+        let mut unnamed = AnimationClip::new("");
+        unnamed.add_track(AnimationTrack::position(
+            "",
+            vec![
+                Vec3Key::linear(0.0, Vec3::ZERO),
+                Vec3Key::linear(1.0, Vec3::new(4.0, 0.0, 0.0)),
+            ],
+        ));
+        save_animation_clip(&unnamed, tmp.path().join("animations/wave.clip.json")).unwrap();
+        let mut scene = Scene::new("Duplicate");
+        let root = scene.create_game_object("Double");
+        {
+            let object = scene.get_mut(root).unwrap();
+            object.add(
+                ExternalAnimationClip::new("../animations/wave.clip.json").with_name("Shared"),
+            );
+            object.add(
+                ExternalAnimationClip::new("../animations/wave.clip.json")
+                    .with_name("Shared")
+                    .with_play_on_load(false),
+            );
+        }
+        let path = tmp.path().join("scenes/Duplicate.scene.json");
+        save_scene(&scene, &path).unwrap();
+        let loaded = load_scene(&path).unwrap();
+        let entity = loaded.find_game_object("Double").unwrap();
+        let animator = loaded
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .expect("Animator");
+        assert!(animator.clip("Shared").is_some());
+        assert_eq!(animator.current_clip(), None);
+        assert_eq!(animator.start_clip, None);
+
+        // Without an override, the unnamed clip file becomes the library key "wave".
+        let mut single = Scene::new("Single");
+        let obj = single.create_game_object("Single");
+        single
+            .get_mut(obj)
+            .unwrap()
+            .add(ExternalAnimationClip::new("../animations/wave.clip.json"));
+        let single_path = tmp.path().join("scenes/Single.scene.json");
+        save_scene(&single, &single_path).unwrap();
+        let single_loaded = load_scene(&single_path).unwrap();
+        let entity = single_loaded.find_game_object("Single").unwrap();
+        let animator = single_loaded
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert!(animator.clip("wave").is_some());
+        assert_eq!(animator.current_clip(), Some("wave"));
     }
 
     #[test]

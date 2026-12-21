@@ -1719,3 +1719,29 @@ fn engine_drives_clip_animators_and_ecs_commands_control_them() {
     }
     assert!(issued.get());
 }
+
+#[test]
+fn ecs_animation_play_command_starts_a_linked_clip() {
+    let mut engine = Engine::new();
+    let object = engine.scene.create_game_object("Controlled");
+    let mut animator = Animator::from_clip(engine_test_move_clip("Idle", 0.0, 1.0, true));
+    animator.add_clip_named("Wave", engine_test_move_clip("Wave", 10.0, 1.0, true));
+    engine.scene.get_mut(object).unwrap().add(animator);
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, object));
+
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "play_clip", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.play(ecs, "Wave");
+            }
+        });
+    engine.update(0.25);
+
+    let animator = engine.scene.get(object).unwrap().get::<Animator>().unwrap();
+    assert_eq!(animator.current_clip(), Some("Wave"));
+    assert!((animator.current_clip_time() - 0.25).abs() < 1e-4);
+    assert!((engine.scene.local_position(object).x - 2.5).abs() < 1e-3);
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 2.5).abs() < 1e-3);
+}

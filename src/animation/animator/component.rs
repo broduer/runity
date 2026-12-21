@@ -15,8 +15,8 @@ pub struct Animator {
     pub controller: AnimatorController,
     /// When `false`, [`step_animator`](crate::animation::animator::step_animator) does not advance this animator.
     pub enabled: bool,
-    /// Playback speed multiplier applied to all states. Finite values are clamped to `>= 0`;
-    /// non-finite values pause playback.
+    /// Playback speed multiplier applied to controller states and direct clip playback. Finite
+    /// values are clamped to `>= 0`; non-finite values pause playback.
     pub speed: f32,
     /// Named animation clips available for direct clip playback.
     ///
@@ -164,6 +164,9 @@ impl Animator {
         self.clip_crossfade = None;
         self.clip_started = true;
         self.start_clip = Some(name.to_string());
+        // Direct clip playback takes over stepping, so a controller crossfade would only be
+        // stale state that `is_crossfading` reports as active.
+        self.crossfade = None;
         true
     }
 
@@ -201,6 +204,7 @@ impl Animator {
         });
         self.clip_started = true;
         self.start_clip = Some(name.to_string());
+        self.crossfade = None;
         true
     }
 
@@ -215,6 +219,7 @@ impl Animator {
         self.clip_crossfade = None;
         self.clip_started = true;
         self.start_clip = None;
+        self.crossfade = None;
         was_active
     }
 

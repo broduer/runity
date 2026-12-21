@@ -35,18 +35,6 @@ fn channel_clip(
     clip
 }
 
-fn move_clip_named(name: &str, distance: f32, duration: f32, looped: bool) -> AnimationClip {
-    let mut clip = AnimationClip::new(name).with_looped(looped);
-    clip.tracks.push(AnimationTrack::position(
-        "",
-        vec![
-            Vec3Key::linear(0.0, Vec3::ZERO),
-            Vec3Key::linear(duration, Vec3::new(distance, 0.0, 0.0)),
-        ],
-    ));
-    clip
-}
-
 fn yaw(quat: Quat) -> f32 {
     quat.euler_angles().y
 }
@@ -118,7 +106,7 @@ fn looped_clip_wraps_time_pose_and_events() {
 fn speed_scales_clip_time_and_can_pause() {
     let mut scene = Scene::new("speed");
     let root = scene.create_game_object("Root");
-    let mut animator = Animator::from_clip(move_clip_named("Run", 10.0, 1.0, false));
+    let mut animator = Animator::from_clip(move_clip("Run", 10.0, 1.0, false));
     animator.set_speed(2.0);
 
     step_animator(&mut animator, &mut scene, root, 0.25);
@@ -191,7 +179,7 @@ fn crossfade_blends_clips_across_position_rotation_and_scale() {
 fn missing_clip_is_ignored_and_keeps_playback_state() {
     let mut scene = Scene::new("missing");
     let root = scene.create_game_object("Root");
-    let mut animator = Animator::from_clip(move_clip_named("Walk", 10.0, 1.0, true));
+    let mut animator = Animator::from_clip(move_clip("Walk", 10.0, 1.0, true));
     step_animator(&mut animator, &mut scene, root, 0.25);
     assert!((animator.current_clip_time() - 0.25).abs() < 1e-4);
 
@@ -208,7 +196,7 @@ fn missing_clip_is_ignored_and_keeps_playback_state() {
 
     // A missing start clip in a controller animator does not panic or move the object.
     let mut empty_controller = Animator::new(AnimatorController::new("Empty"));
-    empty_controller.add_clip(move_clip_named("Walk", 10.0, 1.0, true));
+    empty_controller.add_clip(move_clip("Walk", 10.0, 1.0, true));
     empty_controller.start_clip = Some("MissingStart".to_string());
     let events = step_animator(&mut empty_controller, &mut scene, root, 0.25);
     assert!(events.is_empty());
@@ -240,4 +228,93 @@ fn empty_clip_plays_safely_without_changing_the_pose() {
     step_animator(&mut animator, &mut scene, root, 5.0);
     assert_eq!(animator.current_clip_time(), 0.0);
     assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+}
+
+#[test]
+fn crossfade_finish_samples_outgoing_only_tracks_at_final_time() {
+    let mut scene = Scene::new("outgoing");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    let mut outgoing = AnimationClip::new("Outgoing");
+    outgoing.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(10.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut incoming = AnimationClip::new("Incoming");
+    incoming.add_track(AnimationTrack::position(
+        "Child",
+        vec![
+            Vec3Key::linear(0.0, Vec3::new(100.0, 0.0, 0.0)),
+            Vec3Key::linear(1.0, Vec3::new(120.0, 0.0, 0.0)),
+        ],
+    ));
+    let mut animator = Animator::from_clips([outgoing, incoming]);
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!((scene.local_position(root).x - 2.5).abs() < 1e-4);
+
+    assert!(animator.crossfade_to_clip("Incoming", 0.5));
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!(animator.is_clip_crossfading());
+    assert!((scene.local_position(root).x - 5.0).abs() < 1e-4);
+    assert!((scene.local_position(child).x - 52.5).abs() < 1e-3);
+
+    // At the finishing step the outgoing-only root track is evaluated at 0.75 s (x=7.5)
+    // instead of freezing at its previous 0.5 s value.
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!(!animator.is_clip_crossfading());
+    assert_eq!(animator.current_clip(), Some("Incoming"));
+    assert!((scene.local_position(root).x - 7.5).abs() < 1e-3);
+    assert!((scene.local_position(child).x - 110.0).abs() < 1e-3);
+}
+
+#[test]
+fn playing_clip_clears_inactive_controller_crossfade() {
+    use crate::animation::animator::{
+        AnimatorCondition, AnimatorController, AnimatorParameter, AnimatorState, AnimatorTransition,
+    };
+
+    let mut controller = AnimatorController::new("Controller");
+    controller.add_parameter(AnimatorParameter::trigger("go"));
+    controller.add_state(AnimatorState::new(
+        "Idle",
+        Some(move_clip("Idle", 0.0, 1.0, true)),
+    ));
+    controller.add_state(AnimatorState::new(
+        "Walk",
+        Some(move_clip("Walk", 10.0, 1.0, true)),
+    ));
+    controller.add_transition(
+        "Idle",
+        AnimatorTransition::new("Walk")
+            .with_condition(AnimatorCondition::if_set("go"))
+            .with_duration(0.5),
+    );
+    let mut animator = Animator::new(controller);
+    animator.add_clip_named("Clip", move_clip("Clip", 5.0, 1.0, true));
+    let mut scene = Scene::new("clear");
+    let root = scene.create_game_object("Root");
+
+    animator.set_trigger("go");
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_state(), "Walk");
+    assert!(animator.is_transitioning());
+
+    assert!(animator.play_clip("Clip"));
+    assert!(!animator.is_transitioning());
+    assert!(!animator.is_crossfading());
+    assert!(!animator.is_clip_crossfading());
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_clip(), Some("Clip"));
+    assert!((scene.local_position(root).x - 1.25).abs() < 1e-3);
+
+    // Stopping direct playback resumes the controller without a stale transition.
+    assert!(animator.stop_clip());
+    assert!(!animator.is_transitioning());
+    assert!(!animator.is_crossfading());
+    step_animator(&mut animator, &mut scene, root, 0.5);
+    assert_eq!(animator.current_state(), "Walk");
+    assert!(!animator.is_transitioning());
 }

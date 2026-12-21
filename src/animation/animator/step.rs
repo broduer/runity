@@ -69,46 +69,47 @@ fn step_clip_playback(
     events.extend(advanced_events);
 
     let mut crossfade = animator.clip_crossfade.take();
-    let mut drop_crossfade = false;
+    let from_missing = crossfade
+        .as_ref()
+        .is_some_and(|cf| !animator.clips.contains_key(&cf.from_clip));
+    if from_missing {
+        crossfade = None;
+    }
     if let Some(cf) = crossfade.as_mut() {
-        match animator.clips.get(&cf.from_clip).cloned() {
-            Some(from_clip) => {
-                let (from_time, _) =
-                    advance_time(Some(&from_clip), cf.from_time, delta_time * anim_speed);
-                cf.from_time = from_time;
-                cf.elapsed += delta_time * anim_speed;
-            }
-            None => drop_crossfade = true,
+        if let Some(from_clip) = animator.clips.get(&cf.from_clip).cloned() {
+            let (from_time, _) =
+                advance_time(Some(&from_clip), cf.from_time, delta_time * anim_speed);
+            cf.from_time = from_time;
+            cf.elapsed += delta_time * anim_speed;
         }
     }
     let finished = match &crossfade {
-        Some(cf) => drop_crossfade || cf.duration <= 0.0 || cf.elapsed >= cf.duration,
-        None => false,
+        Some(cf) => cf.elapsed >= cf.duration || cf.duration <= 0.0,
+        None => true,
     };
-    if finished {
-        crossfade = None;
-    }
 
+    // Sample the final blended pose at alpha 1 before dropping the crossfade, so tracks that
+    // exist only in the outgoing clip still reach their value at the end of the fade.
     if let Some(cf) = &crossfade {
-        if let Some(from_clip) = animator.clips.get(&cf.from_clip) {
-            let alpha = (cf.elapsed / cf.duration).clamp(0.0, 1.0);
-            apply_blended_pose(
-                scene,
-                root_entity,
-                from_clip,
-                cf.from_time,
-                &current_clip,
-                time,
-                alpha,
-            );
+        let alpha = if cf.duration <= 0.0 {
+            1.0
         } else {
-            current_clip.evaluate(scene, root_entity, time);
-        }
+            (cf.elapsed / cf.duration).clamp(0.0, 1.0)
+        };
+        apply_blended_pose(
+            scene,
+            root_entity,
+            &animator.clips[&cf.from_clip],
+            cf.from_time,
+            &current_clip,
+            time,
+            alpha,
+        );
     } else {
         current_clip.evaluate(scene, root_entity, time);
     }
     animator.clip_time = time;
-    animator.clip_crossfade = crossfade;
+    animator.clip_crossfade = if finished { None } else { crossfade };
     events
 }
 
