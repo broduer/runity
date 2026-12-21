@@ -106,6 +106,7 @@ impl Prefab {
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut prefab = Prefab::from_json(&text)?;
         crate::assets::resolve_prefab_assets(&mut prefab, path)?;
+        crate::animation::resolve_prefab_animation_clips(&mut prefab, path)?;
         Ok(prefab)
     }
 

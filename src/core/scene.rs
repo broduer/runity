@@ -806,6 +806,7 @@ impl Scene {
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut scene = Scene::from_json(&text)?;
         crate::assets::resolve_scene_assets(&mut scene, path)?;
+        crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
         Ok(scene)
     }
 

@@ -43,9 +43,81 @@ fn advance_time(
     (next, events)
 }
 
+fn step_clip_playback(
+    animator: &mut Animator,
+    scene: &mut Scene,
+    root_entity: Entity,
+    delta_time: f32,
+    anim_speed: f32,
+) -> Vec<AnimationEvent> {
+    let mut events = Vec::new();
+    let Some(current_name) = animator.current_clip.clone() else {
+        animator.clip_crossfade = None;
+        return events;
+    };
+    let Some(current_clip) = animator.clips.get(&current_name).cloned() else {
+        animator.current_clip = None;
+        animator.clip_time = 0.0;
+        animator.clip_crossfade = None;
+        return events;
+    };
+    let (time, advanced_events) = advance_time(
+        Some(&current_clip),
+        animator.clip_time,
+        delta_time * anim_speed,
+    );
+    events.extend(advanced_events);
+
+    let mut crossfade = animator.clip_crossfade.take();
+    let mut drop_crossfade = false;
+    if let Some(cf) = crossfade.as_mut() {
+        match animator.clips.get(&cf.from_clip).cloned() {
+            Some(from_clip) => {
+                let (from_time, _) =
+                    advance_time(Some(&from_clip), cf.from_time, delta_time * anim_speed);
+                cf.from_time = from_time;
+                cf.elapsed += delta_time * anim_speed;
+            }
+            None => drop_crossfade = true,
+        }
+    }
+    let finished = match &crossfade {
+        Some(cf) => drop_crossfade || cf.duration <= 0.0 || cf.elapsed >= cf.duration,
+        None => false,
+    };
+    if finished {
+        crossfade = None;
+    }
+
+    if let Some(cf) = &crossfade {
+        if let Some(from_clip) = animator.clips.get(&cf.from_clip) {
+            let alpha = (cf.elapsed / cf.duration).clamp(0.0, 1.0);
+            apply_blended_pose(
+                scene,
+                root_entity,
+                from_clip,
+                cf.from_time,
+                &current_clip,
+                time,
+                alpha,
+            );
+        } else {
+            current_clip.evaluate(scene, root_entity, time);
+        }
+    } else {
+        current_clip.evaluate(scene, root_entity, time);
+    }
+    animator.clip_time = time;
+    animator.clip_crossfade = crossfade;
+    events
+}
+
 /// Advances one animator by `dt`, applies its pose to the scene and returns the events fired.
 ///
 /// The animator is attached to `root_entity`; clip track paths resolve relative to that object.
+/// Direct clip playback (started with [`Animator::play_clip`] or
+/// [`Animator::crossfade_to_clip`], or by an [`Animator::start_clip`] set from a loaded asset)
+/// takes priority while a clip is active. Otherwise the controller state machine advances.
 /// Inactive objects, disabled animators, and invalid `dt` values do not advance.
 pub fn step_animator(
     animator: &mut Animator,
@@ -58,15 +130,26 @@ pub fn step_animator(
         return events;
     }
     animator.ensure_initialized();
-    let controller = animator.controller.clone();
-    let Some(current) = controller.state(&animator.current_state).cloned() else {
-        return events;
-    };
     let delta_time = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
     let anim_speed = if animator.speed.is_finite() {
         animator.speed.max(0.0)
     } else {
         0.0
+    };
+    if !animator.clip_started {
+        animator.clip_started = true;
+        if animator.current_clip.is_none() {
+            if let Some(name) = animator.start_clip.clone() {
+                let _ = animator.play_clip(&name);
+            }
+        }
+    }
+    if animator.current_clip.is_some() || animator.clip_crossfade.is_some() {
+        return step_clip_playback(animator, scene, root_entity, delta_time, anim_speed);
+    }
+    let controller = animator.controller.clone();
+    let Some(current) = controller.state(&animator.current_state).cloned() else {
+        return events;
     };
     let state_speed = if current.speed.is_finite() {
         current.speed

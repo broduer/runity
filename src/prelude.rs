@@ -17,7 +17,8 @@ pub use crate::ai::{
     step_ai, NavLayer, NavMesh, NavMeshAgent, NavMeshBakeSettings, NavMeshObstacle, NavMeshSurface,
 };
 pub use crate::animation::{
-    AnimationClip, AnimationCurve, AnimationEvent, Animator, AnimatorController, Keyframe,
+    load_animation_clip, save_animation_clip, AnimationClip, AnimationCommands, AnimationCurve,
+    AnimationEvent, Animator, AnimatorController, ExternalAnimationClip, Keyframe,
     PlayableDirector, TimelineAsset, TimelineTrack,
 };
 pub use crate::assets::{

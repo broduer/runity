@@ -2,6 +2,8 @@
 
 pub mod animator;
 pub mod clip;
+pub mod clip_file;
+pub mod commands;
 pub mod curve;
 pub mod timeline;
 
@@ -13,6 +15,11 @@ pub use clip::{
     collect_events_advanced, resolve_entity_path, AnimationClip, AnimationEvent, AnimationTrack,
     QuatKey, TrackKind, TrackValue, Vec3Key,
 };
+pub use clip_file::{
+    load_animation_clip, resolve_prefab_animation_clips, resolve_scene_animation_clips,
+    save_animation_clip, ExternalAnimationClip,
+};
+pub use commands::AnimationCommands;
 pub use curve::{AnimationCurve, Keyframe, TangentMode};
 pub use timeline::{
     solve_two_bone_ik, step_director, step_playable_director, PlayableDirector, TimelineAsset,

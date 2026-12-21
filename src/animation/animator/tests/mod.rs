@@ -3,6 +3,7 @@ use crate::animation::clip::{AnimationClip, AnimationEvent, AnimationTrack, Vec3
 use crate::core::{Entity, Scene};
 use crate::math::Vec3;
 
+mod clip_playback;
 mod playback;
 mod transitions;
 

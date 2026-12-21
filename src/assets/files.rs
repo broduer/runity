@@ -50,6 +50,7 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     let mut scene = Scene::from_json(&text)
         .map_err(|e| format!("failed to load scene '{}': {e}", path.display()))?;
     resolve_scene_assets(&mut scene, path)?;
+    crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
     Ok(scene)
 }
 
@@ -74,5 +75,6 @@ pub fn load_prefab(path: impl AsRef<Path>) -> AssetResult<Prefab> {
     let mut prefab = Prefab::from_json(&text)
         .map_err(|e| format!("failed to load prefab '{}': {e}", path.display()))?;
     resolve_prefab_assets(&mut prefab, path)?;
+    crate::animation::resolve_prefab_animation_clips(&mut prefab, path)?;
     Ok(prefab)
 }

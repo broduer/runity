@@ -12,6 +12,14 @@ pub(super) struct Crossfade {
     pub(super) duration: f32,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ClipCrossfade {
+    pub(super) from_clip: String,
+    pub(super) from_time: f32,
+    pub(super) elapsed: f32,
+    pub(super) duration: f32,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct LocalPose {
     position: Vec3,

@@ -1,10 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::animation::clip::AnimationClip;
+
 use super::controller::AnimatorController;
 use super::parameters::{AnimatorCondition, AnimatorParameterValue, ConditionMode};
-use super::pose::Crossfade;
+use super::pose::{ClipCrossfade, Crossfade};
 
 /// Animator component with runtime state. Put it on the root of the animated hierarchy.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -16,6 +18,16 @@ pub struct Animator {
     /// Playback speed multiplier applied to all states. Finite values are clamped to `>= 0`;
     /// non-finite values pause playback.
     pub speed: f32,
+    /// Named animation clips available for direct clip playback.
+    ///
+    /// The map key is the clip name. [`Animator::add_clip`] and
+    /// [`Animator::add_clip_named`] insert clips, and external clip loading adds its clips here.
+    #[serde(default)]
+    pub clips: BTreeMap<String, AnimationClip>,
+    /// Clip name that starts automatically on the first update after creation or JSON loading.
+    /// [`Animator::play_clip`] and [`Animator::crossfade_to_clip`] update this field.
+    #[serde(default)]
+    pub start_clip: Option<String>,
     #[serde(skip)]
     pub(super) params: HashMap<String, AnimatorParameterValue>,
     #[serde(skip)]
@@ -30,6 +42,14 @@ pub struct Animator {
     pub(super) crossfade: Option<Crossfade>,
     #[serde(skip)]
     pub(super) initialized: bool,
+    #[serde(skip)]
+    pub(super) current_clip: Option<String>,
+    #[serde(skip)]
+    pub(super) clip_time: f32,
+    #[serde(skip)]
+    pub(super) clip_crossfade: Option<ClipCrossfade>,
+    #[serde(skip)]
+    pub(super) clip_started: bool,
 }
 
 impl Animator {
@@ -40,6 +60,8 @@ impl Animator {
             controller,
             enabled: true,
             speed: 1.0,
+            clips: BTreeMap::new(),
+            start_clip: None,
             params: HashMap::new(),
             triggers: BTreeSet::new(),
             current_state: String::new(),
@@ -47,9 +69,180 @@ impl Animator {
             prev_time: 0.0,
             crossfade: None,
             initialized: false,
+            current_clip: None,
+            clip_time: 0.0,
+            clip_crossfade: None,
+            clip_started: false,
         };
         animator.ensure_initialized();
         animator
+    }
+
+    /// Creates a clip-playing animator with an empty controller and starts `clip` immediately.
+    ///
+    /// The clip is stored under its name (or `"Clip"` when the name is empty) and becomes
+    /// [`Animator::start_clip`], so a saved and reloaded scene resumes the animation.
+    pub fn from_clip(clip: AnimationClip) -> Self {
+        let mut animator = Self::new(AnimatorController::new("Clips"));
+        let name = clip_key(&clip);
+        animator.add_clip_named(name.clone(), clip);
+        animator.play_clip(&name);
+        animator
+    }
+
+    /// Creates a clip-playing animator from `clips` and starts the first clip.
+    ///
+    /// Duplicate names replace earlier clips. An empty iterator leaves no active clip.
+    pub fn from_clips(clips: impl IntoIterator<Item = AnimationClip>) -> Self {
+        let mut animator = Self::new(AnimatorController::new("Clips"));
+        let mut first = None;
+        for clip in clips {
+            let name = clip_key(&clip);
+            if first.is_none() {
+                first = Some(name.clone());
+            }
+            animator.add_clip_named(name, clip);
+        }
+        if let Some(name) = first {
+            animator.play_clip(&name);
+        }
+        animator
+    }
+
+    /// Adds or replaces a clip in the clip library using the clip's name.
+    ///
+    /// An empty clip name becomes `"Clip"`. The stored clip's `name` matches the library key.
+    pub fn add_clip(&mut self, clip: AnimationClip) -> &mut Self {
+        let name = clip_key(&clip);
+        self.add_clip_named(name, clip)
+    }
+
+    /// Adds or replaces a clip stored under `name` and returns `&mut Self` for chaining.
+    ///
+    /// An empty name becomes `"Clip"`. The stored clip's `name` is set to the library key.
+    pub fn add_clip_named(
+        &mut self,
+        name: impl Into<String>,
+        mut clip: AnimationClip,
+    ) -> &mut Self {
+        let raw: String = name.into();
+        let trimmed = raw.trim();
+        let key = if trimmed.is_empty() { "Clip" } else { trimmed };
+        clip.name = key.to_string();
+        self.clips.insert(key.to_string(), clip);
+        self
+    }
+
+    /// Removes the clip stored under `name` and stops playback if it is the active clip.
+    pub fn remove_clip(&mut self, name: &str) -> Option<AnimationClip> {
+        let removed = self.clips.remove(name);
+        if removed.is_some() && self.current_clip.as_deref() == Some(name) {
+            self.current_clip = None;
+            self.clip_time = 0.0;
+            self.clip_crossfade = None;
+            if self.start_clip.as_deref() == Some(name) {
+                self.start_clip = None;
+            }
+        }
+        removed
+    }
+
+    /// Returns the clip stored under `name`, if present.
+    pub fn clip(&self, name: &str) -> Option<&AnimationClip> {
+        self.clips.get(name)
+    }
+
+    /// Starts `name` from time zero and cancels any active clip crossfade.
+    ///
+    /// Returns `false` when no clip has that name; the current playback state is unchanged.
+    pub fn play_clip(&mut self, name: &str) -> bool {
+        if !self.clips.contains_key(name) {
+            return false;
+        }
+        self.current_clip = Some(name.to_string());
+        self.clip_time = 0.0;
+        self.clip_crossfade = None;
+        self.clip_started = true;
+        self.start_clip = Some(name.to_string());
+        true
+    }
+
+    /// Starts `name` from time zero while blending out the currently playing clip for
+    /// `duration` seconds of scaled playback time.
+    ///
+    /// Returns `false` when no clip has that name; the current clip, time and crossfade remain
+    /// unchanged. With no active clip or a non-positive/non-finite `duration`, this behaves
+    /// like [`Animator::play_clip`].
+    pub fn crossfade_to_clip(&mut self, name: &str, duration: f32) -> bool {
+        if !self.clips.contains_key(name) {
+            return false;
+        }
+        let duration = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        let from = self
+            .current_clip
+            .clone()
+            .filter(|old| self.clips.contains_key(old));
+        if duration <= 0.0 || from.is_none() {
+            return self.play_clip(name);
+        }
+        let from_clip = from.unwrap_or_default();
+        let from_time = self.clip_time;
+        self.current_clip = Some(name.to_string());
+        self.clip_time = 0.0;
+        self.clip_crossfade = Some(ClipCrossfade {
+            from_clip,
+            from_time,
+            elapsed: 0.0,
+            duration,
+        });
+        self.clip_started = true;
+        self.start_clip = Some(name.to_string());
+        true
+    }
+
+    /// Stops direct clip playback and clears [`Animator::start_clip`].
+    ///
+    /// Returns true when a clip or clip crossfade was active. An attached controller resumes
+    /// on the next step if it has states.
+    pub fn stop_clip(&mut self) -> bool {
+        let was_active = self.current_clip.is_some() || self.clip_crossfade.is_some();
+        self.current_clip = None;
+        self.clip_time = 0.0;
+        self.clip_crossfade = None;
+        self.clip_started = true;
+        self.start_clip = None;
+        was_active
+    }
+
+    /// Name of the clip currently played by direct clip playback, if any.
+    pub fn current_clip(&self) -> Option<&str> {
+        self.current_clip.as_deref()
+    }
+
+    /// Playback time in seconds inside the active direct clip.
+    pub fn current_clip_time(&self) -> f32 {
+        self.clip_time
+    }
+
+    /// True while a direct clip crossfade is in progress.
+    pub fn is_clip_crossfading(&self) -> bool {
+        self.clip_crossfade.is_some()
+    }
+
+    /// True while either a controller state crossfade or a direct clip crossfade is active.
+    pub fn is_crossfading(&self) -> bool {
+        self.crossfade.is_some() || self.clip_crossfade.is_some()
+    }
+
+    /// Sets the playback speed multiplier. [`step_animator`](crate::animation::step_animator)
+    /// clamps finite values to `>= 0` and pauses on non-finite values.
+    pub fn set_speed(&mut self, speed: f32) -> &mut Self {
+        self.speed = speed;
+        self
     }
 
     pub(super) fn ensure_initialized(&mut self) {
@@ -225,6 +418,15 @@ impl Animator {
         conditions
             .iter()
             .all(|c| self.condition_truth(controller, c))
+    }
+}
+
+fn clip_key(clip: &AnimationClip) -> String {
+    let trimmed = clip.name.trim();
+    if trimmed.is_empty() {
+        "Clip".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 

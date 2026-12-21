@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ai;
-use crate::animation::{self, AnimationEvent};
+use crate::animation::commands::AnimationCommand;
+use crate::animation::{self, AnimationCommands, AnimationEvent, Animator};
 use crate::assets::AssetDatabase;
 use crate::audio::AudioEngine;
 use crate::core::{
@@ -291,6 +292,7 @@ impl Engine {
     pub fn with_scene(scene: Scene) -> Self {
         let mut ecs = EcsWorld::new();
         ecs.insert_resource(SceneCommands::default());
+        ecs.insert_resource(AnimationCommands::default());
         Self {
             scene,
             ecs,
@@ -930,6 +932,9 @@ impl Engine {
         if self.ecs.resource::<SceneCommands>().is_none() {
             self.ecs.insert_resource(SceneCommands::default());
         }
+        if self.ecs.resource::<AnimationCommands>().is_none() {
+            self.ecs.insert_resource(AnimationCommands::default());
+        }
     }
 
     fn detect_ecs_clear(&mut self) {
@@ -938,6 +943,7 @@ impl Engine {
             self.ecs_links.clear();
             self.ecs_initialized = false;
             self.ecs.insert_resource(SceneCommands::default());
+            self.ecs.insert_resource(AnimationCommands::default());
         }
     }
 
@@ -970,6 +976,40 @@ impl Engine {
             }
             if !self.link_ecs_entity(command.ecs_entity, scene_entity) {
                 self.destroy_immediate(scene_entity);
+            }
+        }
+    }
+
+    fn apply_animation_commands(&mut self) {
+        let pending = self
+            .ecs
+            .resource_mut::<AnimationCommands>()
+            .map(AnimationCommands::drain)
+            .unwrap_or_default();
+        for command in pending {
+            let Some(scene_entity) = self.ecs_scene_entity(command.ecs_entity()) else {
+                continue;
+            };
+            let Some(animator) = self
+                .scene
+                .get_mut(scene_entity)
+                .and_then(|object| object.get_mut::<Animator>())
+            else {
+                continue;
+            };
+            match command {
+                AnimationCommand::PlayClip { clip, .. } => {
+                    let _ = animator.play_clip(&clip);
+                }
+                AnimationCommand::CrossfadeToClip { clip, duration, .. } => {
+                    let _ = animator.crossfade_to_clip(&clip, duration);
+                }
+                AnimationCommand::SetSpeed { speed, .. } => {
+                    animator.set_speed(speed);
+                }
+                AnimationCommand::StopClip { .. } => {
+                    animator.stop_clip();
+                }
             }
         }
     }
@@ -1069,6 +1109,7 @@ impl Engine {
             self.set_ecs_time(delta_time);
             self.ecs.run_stage(ecs::STAGE_INIT);
             self.apply_scene_commands();
+            self.apply_animation_commands();
             self.sync_ecs_to_scene();
         }
 
@@ -1080,6 +1121,7 @@ impl Engine {
         self.set_ecs_time(scaled_dt);
         self.ecs.run_stage(ecs::STAGE_UPDATE);
         self.apply_scene_commands();
+        self.apply_animation_commands();
         self.sync_ecs_to_scene();
 
         // Fixed timestep loop.
@@ -1097,6 +1139,7 @@ impl Engine {
             self.set_ecs_time(fixed_dt);
             self.ecs.run_stage(ecs::STAGE_FIXED_UPDATE);
             self.apply_scene_commands();
+            self.apply_animation_commands();
             self.sync_ecs_to_scene();
             let events = step_physics(
                 &mut self.scene,
@@ -1180,6 +1223,7 @@ impl Engine {
         self.set_ecs_time(scaled_dt);
         self.ecs.run_stage(ecs::STAGE_LATE_UPDATE);
         self.apply_scene_commands();
+        self.apply_animation_commands();
         self.sync_ecs_to_scene();
 
         // Deferred destruction and input frame transition.

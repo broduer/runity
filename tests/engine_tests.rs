@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use runity::animation::*;
 use runity::core::*;
 use runity::ecs::*;
 use runity::engine::*;
@@ -1527,6 +1528,10 @@ fn ecs_clear_unlinks_scene_objects_and_reruns_init() {
         engine.ecs.resource::<SceneCommands>().is_some(),
         "engine restores the SceneCommands resource"
     );
+    assert!(
+        engine.ecs.resource::<AnimationCommands>().is_some(),
+        "engine restores the AnimationCommands resource"
+    );
     engine.update(0.01);
     assert_eq!(inits.get(), 1, "Init still runs only once after the reset");
     assert_eq!(engine.scene.object_count(), 1);
@@ -1578,4 +1583,139 @@ fn ecs_bridge_spawns_and_relinks_cleanly() {
     assert_eq!(engine.ecs.alive_count(), 3);
     assert_eq!(engine.scene.object_count(), 2);
     assert_eq!(engine.ecs_scene_entity(other), Some(second));
+}
+
+fn engine_test_move_clip(name: &str, distance: f32, duration: f32, looped: bool) -> AnimationClip {
+    let mut clip = AnimationClip::new(name).with_looped(looped);
+    clip.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(duration, Vec3::new(distance, 0.0, 0.0)),
+        ],
+    ));
+    clip
+}
+
+#[test]
+fn engine_drives_clip_animators_and_ecs_commands_control_them() {
+    let mut engine = Engine::new();
+
+    // A scene animator with no ECS link still steps during Engine::update.
+    let direct = engine.scene.create_game_object("Direct");
+    engine
+        .scene
+        .get_mut(direct)
+        .unwrap()
+        .add(Animator::from_clip(engine_test_move_clip(
+            "Walk", 10.0, 1.0, true,
+        )));
+
+    // A linked object's Animator is controlled by ECS systems through AnimationCommands.
+    let controlled = engine.scene.create_game_object("Controlled");
+    let mut animator = Animator::from_clip(engine_test_move_clip("Idle", 0.0, 1.0, true));
+    animator.add_clip_named("Run", engine_test_move_clip("Run", 20.0, 1.0, true));
+    engine.scene.get_mut(controlled).unwrap().add(animator);
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, controlled));
+
+    let issued = Rc::new(Cell::new(false));
+    let issued_flag = Rc::clone(&issued);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "control_animator", move |world| {
+            if issued_flag.get() {
+                return;
+            }
+            issued_flag.set(true);
+            let commands = world
+                .resource_mut::<AnimationCommands>()
+                .expect("engine inserts AnimationCommands");
+            commands.crossfade(ecs, "Run", 0.5);
+            commands.play(ecs, "MissingClip");
+            commands.set_speed(ecs, 2.0);
+            commands.stop(EcsEntity::new(999, 1));
+            assert_eq!(commands.len(), 4);
+        });
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "stop_later", move |world| {
+            let time = world
+                .resource::<EcsTime>()
+                .map(|time| time.time)
+                .unwrap_or(0.0);
+            if time >= 0.35 {
+                if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                    commands.stop(ecs);
+                }
+            }
+        });
+
+    // First frame: commands apply before animation steps. Speed 2 advances 0.2 s in 0.1 s;
+    // the crossfade is 0.2/0.5 = 40% blended, so Run (x=4) blends with Idle (x=0) to x=1.6.
+    engine.update(0.1);
+    {
+        let animator = engine
+            .scene
+            .get(controlled)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert_eq!(animator.current_clip(), Some("Run"));
+        assert!(animator.is_clip_crossfading());
+        assert!((animator.current_clip_time() - 0.2).abs() < 1e-4);
+        assert_eq!(animator.speed, 2.0);
+        assert!((engine.scene.local_position(controlled).x - 1.6).abs() < 1e-3);
+        assert!(
+            (engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 1.6).abs() < 1e-3,
+            "animated pose flows back to the linked ECS Transform"
+        );
+        let direct_animator = engine.scene.get(direct).unwrap().get::<Animator>().unwrap();
+        assert_eq!(direct_animator.current_clip(), Some("Walk"));
+        assert!((direct_animator.current_clip_time() - 0.1).abs() < 1e-4);
+        assert!((engine.scene.local_position(direct).x - 1.0).abs() < 1e-3);
+    }
+    assert!(engine
+        .ecs
+        .resource::<AnimationCommands>()
+        .unwrap()
+        .is_empty());
+
+    // Second frame: the crossfade finishes and Run reaches 0.6 s -> x=12. Direct reaches 0.3 s.
+    engine.update(0.2);
+    {
+        let animator = engine
+            .scene
+            .get(controlled)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert_eq!(animator.current_clip(), Some("Run"));
+        assert!(!animator.is_clip_crossfading());
+        assert!((animator.current_clip_time() - 0.6).abs() < 1e-4);
+        assert!((engine.scene.local_position(controlled).x - 12.0).abs() < 1e-3);
+        assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 12.0).abs() < 1e-3);
+        let direct_animator = engine.scene.get(direct).unwrap().get::<Animator>().unwrap();
+        assert!((direct_animator.current_clip_time() - 0.3).abs() < 1e-4);
+        assert!((engine.scene.local_position(direct).x - 3.0).abs() < 1e-3);
+    }
+
+    // Third frame: time passes 0.35 s, so the ECS stop command clears direct clip playback.
+    engine.update(0.1);
+    {
+        let animator = engine
+            .scene
+            .get(controlled)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert_eq!(animator.current_clip(), None);
+        assert_eq!(animator.start_clip, None);
+        assert!(!animator.is_clip_crossfading());
+        assert!((engine.scene.local_position(controlled).x - 12.0).abs() < 1e-3);
+        let direct_animator = engine.scene.get(direct).unwrap().get::<Animator>().unwrap();
+        assert!((direct_animator.current_clip_time() - 0.4).abs() < 1e-4);
+        assert!((engine.scene.local_position(direct).x - 4.0).abs() < 1e-3);
+    }
+    assert!(issued.get());
 }
