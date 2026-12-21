@@ -45,6 +45,9 @@ pub(crate) enum AnimationCommand {
     ResetRootMotion {
         ecs_entity: EcsEntity,
     },
+    ApplyRootMotion {
+        ecs_entity: EcsEntity,
+    },
 }
 
 /// Queue of animator commands submitted by ECS systems.
@@ -52,7 +55,8 @@ pub(crate) enum AnimationCommand {
 /// The engine inserts this resource into every `Engine` ECS world. Commands target linked
 /// scene objects that have an `Animator` component; commands for unlinked entities, dead ECS
 /// entities, or scene objects without an animator are ignored. Missing clip names leave the
-/// current playback state unchanged.
+/// current playback state unchanged. [`AnimationCommands::apply_root_motion`] also needs an
+/// enabled `CharacterController` on the linked scene object.
 #[derive(Default)]
 pub struct AnimationCommands {
     commands: Vec<AnimationCommand>,
@@ -145,6 +149,21 @@ impl AnimationCommands {
             .push(AnimationCommand::ResetRootMotion { ecs_entity });
     }
 
+    /// Queues application of the linked animator's extracted root motion to its linked scene
+    /// transform.
+    ///
+    /// The engine consumes the animator's accumulated root motion, rotates the linked object by
+    /// the motion's rotation, and moves it through [`character_move`](crate::physics::character_move)
+    /// with the current ECS stage delta time, so collisions, slopes and step offset apply. The
+    /// linked scene object must be active and have an enabled
+    /// [`CharacterController`](crate::physics::CharacterController); otherwise the command
+    /// leaves the extracted motion unchanged. The linked ECS `Transform` is updated immediately
+    /// so the following scene sync keeps the new pose.
+    pub fn apply_root_motion(&mut self, ecs_entity: EcsEntity) {
+        self.commands
+            .push(AnimationCommand::ApplyRootMotion { ecs_entity });
+    }
+
     /// Number of queued commands not yet applied by the engine.
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -171,7 +190,8 @@ impl AnimationCommand {
             | AnimationCommand::SetLayerSpeed { ecs_entity, .. }
             | AnimationCommand::SetLayerEnabled { ecs_entity, .. }
             | AnimationCommand::SetRootMotion { ecs_entity, .. }
-            | AnimationCommand::ResetRootMotion { ecs_entity } => *ecs_entity,
+            | AnimationCommand::ResetRootMotion { ecs_entity }
+            | AnimationCommand::ApplyRootMotion { ecs_entity } => *ecs_entity,
         }
     }
 }

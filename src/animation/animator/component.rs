@@ -40,8 +40,9 @@ pub struct Animator {
     /// Animation layers applied over the base pose in insertion order.
     #[serde(default)]
     pub layers: Vec<AnimationLayer>,
-    /// When true, direct clip playback extracts root motion from the active base clip and
-    /// strips tracks that target the root object from the posed transforms.
+    /// When true, direct clip playback and controller states extract root motion from the active
+    /// base clip and strip tracks that target the root object from the posed transforms. Clip
+    /// crossfades and controller state crossfades blend outgoing and incoming motion.
     #[serde(default)]
     pub root_motion_enabled: bool,
     #[serde(skip)]
@@ -354,7 +355,8 @@ impl Animator {
         was_active
     }
 
-    /// Enables or disables root-motion extraction for direct clip playback.
+    /// Enables or disables root-motion extraction for direct clip playback and controller
+    /// states.
     ///
     /// Disabling clears [`Animator::root_motion_delta`] and [`Animator::total_root_motion`].
     pub fn set_root_motion(&mut self, enabled: bool) -> &mut Self {
@@ -371,7 +373,8 @@ impl Animator {
         self.root_motion_enabled
     }
 
-    /// Root-motion delta extracted during the most recent [`step_animator`] call.
+    /// Root-motion delta extracted during the most recent [`step_animator`] call for direct
+    /// clip playback or the active controller state.
     ///
     /// [`step_animator`]: crate::animation::animator::step_animator
     pub fn root_motion_delta(&self) -> RootMotion {

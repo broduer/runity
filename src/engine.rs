@@ -16,8 +16,9 @@ use crate::math::{Color, Mat4, Rng, Vec2, Vec3};
 use crate::networking::{self, NetworkEvent, NetworkRuntime, RpcCall};
 use crate::particles;
 use crate::physics::{
-    step_physics, step_physics2d, ColliderPair, Collision, Collision2D, Physics2DRuntime,
-    Physics2DSettings, PhysicsEvents, PhysicsRuntime, PhysicsSettings,
+    character_move, step_physics, step_physics2d, CharacterController, ColliderPair, Collision,
+    Collision2D, Physics2DRuntime, Physics2DSettings, PhysicsEvents, PhysicsRuntime,
+    PhysicsSettings,
 };
 use crate::render::{
     render_scene_frame_with_billboards, Billboard, Camera, ImageBuffer, Light, Material, Mesh,
@@ -990,6 +991,15 @@ impl Engine {
             let Some(scene_entity) = self.ecs_scene_entity(command.ecs_entity()) else {
                 continue;
             };
+            if matches!(command, AnimationCommand::ApplyRootMotion { .. }) {
+                let dt = self
+                    .ecs
+                    .resource::<EcsTime>()
+                    .map(|time| time.delta_time)
+                    .unwrap_or(0.0);
+                self.apply_root_motion_to_linked(scene_entity, dt);
+                continue;
+            }
             let Some(animator) = self
                 .scene
                 .get_mut(scene_entity)
@@ -1024,6 +1034,55 @@ impl Engine {
                 }
                 AnimationCommand::ResetRootMotion { .. } => {
                     animator.reset_root_motion();
+                }
+                AnimationCommand::ApplyRootMotion { .. } => {}
+            }
+        }
+    }
+
+    /// Applies one linked animator's extracted root motion to its scene object through
+    /// `character_move`, then copies the new local pose into the linked ECS transform so the
+    /// following ECS-to-scene sync keeps the move.
+    fn apply_root_motion_to_linked(&mut self, scene_entity: Entity, dt: f32) {
+        if !self.scene.contains(scene_entity) || !self.scene.is_active(scene_entity) {
+            return;
+        }
+        let has_controller = self
+            .scene
+            .get(scene_entity)
+            .and_then(|object| object.get::<CharacterController>())
+            .is_some_and(|controller| controller.enabled);
+        if !has_controller {
+            return;
+        }
+        let Some(delta) = self
+            .scene
+            .get_mut(scene_entity)
+            .and_then(|object| object.get_mut::<Animator>())
+            .map(Animator::take_root_motion)
+        else {
+            return;
+        };
+        if delta.is_zero() {
+            return;
+        }
+        let rotation = self.scene.rotation(scene_entity);
+        self.scene
+            .set_rotation(scene_entity, (delta.rotation * rotation).normalized());
+        let _ = character_move(&mut self.scene, scene_entity, delta.position, dt);
+        if let Some(ecs_entity) = self.scene_ecs_entity(scene_entity) {
+            let local = self.scene.get(scene_entity).map(|object| {
+                (
+                    object.transform.local_position,
+                    object.transform.local_rotation,
+                    object.transform.local_scale,
+                )
+            });
+            if let Some((position, rotation, scale)) = local {
+                if let Some(transform) = self.ecs.get_mut::<Transform>(ecs_entity) {
+                    transform.local_position = position;
+                    transform.local_rotation = rotation;
+                    transform.local_scale = scale;
                 }
             }
         }

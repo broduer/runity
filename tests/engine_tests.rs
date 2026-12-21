@@ -1931,3 +1931,206 @@ fn ecs_animation_commands_drive_layers_and_root_motion() {
     assert!(rooted.get());
     assert!(disabled.get());
 }
+
+fn root_walk_clip() -> AnimationClip {
+    let mut clip = AnimationClip::new("Walk").with_looped(true);
+    clip.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(16.0, 0.0, 0.0)),
+        ],
+    ));
+    clip.add_track(AnimationTrack::rotation(
+        "",
+        vec![
+            QuatKey::linear(0.0, Quat::IDENTITY),
+            QuatKey::linear(1.0, Quat::from_euler(Vec3::new(0.0, 90.0, 0.0))),
+        ],
+    ));
+    clip
+}
+
+#[test]
+fn ecs_apply_root_motion_moves_linked_character_over_fixed_steps() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.125;
+    engine.time.max_fixed_steps = 8;
+
+    // Left face of the gate is at x = 6.0; the 0.5-radius capsule must stop near x = 5.5.
+    let gate = engine.scene.create_game_object("Gate");
+    engine.scene.set_position(gate, Vec3::new(6.5, 1.0, 0.0));
+    engine
+        .scene
+        .get_mut(gate)
+        .unwrap()
+        .add(Collider::box_collider(Vec3::new(1.0, 2.0, 2.0)));
+
+    let walker = engine.scene.create_game_object("Walker");
+    engine.scene.set_position(walker, Vec3::new(0.0, 1.0, 0.0));
+    {
+        let object = engine.scene.get_mut(walker).unwrap();
+        object.add(CharacterController::new(0.5, 2.0));
+        let mut animator = Animator::from_clip(root_walk_clip());
+        animator.set_root_motion(true);
+        object.add(animator);
+    }
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, walker));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+
+    // Frame 1: the fixed step runs before the first animation step, so no motion is pending yet.
+    engine.update(0.125);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!(engine.scene.local_position(walker).x.abs() < 1e-4);
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 2: the fixed step applies frame 1's motion through character_move and syncs the
+    // linked ECS transform. Root rotation is composed on the character.
+    engine.update(0.125);
+    {
+        let position = engine.scene.local_position(walker);
+        let ecs_position = engine.ecs.get::<Transform>(ecs).unwrap().local_position;
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((position.x - 2.0).abs() < 1e-2, "walker x={}", position.x);
+        assert!(
+            (ecs_position.x - 2.0).abs() < 1e-2,
+            "ecs x={}",
+            ecs_position.x
+        );
+        assert!(
+            (engine.scene.rotation(walker).angle(Quat::IDENTITY) - 11.25).abs() < 0.2,
+            "yaw={}",
+            engine.scene.rotation(walker).angle(Quat::IDENTITY)
+        );
+        // The fixed step consumed frame 1's delta; the animation step extracted 2.0 again.
+        assert!((animator.root_motion_delta().position.x - 2.0).abs() < 1e-3);
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 3: another fixed step moves the character to x = 4.0 and yaw 22.5 degrees.
+    engine.update(0.125);
+    {
+        let position = engine.scene.local_position(walker);
+        let ecs_position = engine.ecs.get::<Transform>(ecs).unwrap().local_position;
+        assert!((position.x - 4.0).abs() < 1e-2, "walker x={}", position.x);
+        assert!(
+            (ecs_position.x - 4.0).abs() < 1e-2,
+            "ecs x={}",
+            ecs_position.x
+        );
+        assert!((engine.scene.rotation(walker).angle(Quat::IDENTITY) - 22.5).abs() < 0.2);
+    }
+
+    // Frame 4: the capsule slides into the gate and stops before passing it.
+    engine.update(0.125);
+    let blocked_x = engine.scene.local_position(walker).x;
+    assert!(
+        blocked_x > 5.0 && blocked_x < 5.75,
+        "gate must stop the walker near x=5.5, got {blocked_x}"
+    );
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - blocked_x).abs() < 1e-2);
+
+    // Frames 5 and 6: further root motion is still blocked by the gate. Rotation still applies.
+    engine.update(0.125);
+    engine.update(0.125);
+    let final_x = engine.scene.local_position(walker).x;
+    assert!(
+        final_x > 5.0 && final_x < 5.75,
+        "walker passed the gate: {final_x}"
+    );
+    assert!((final_x - blocked_x).abs() < 0.05);
+    let yaw = engine.scene.rotation(walker).angle(Quat::IDENTITY);
+    assert!((yaw - 56.25).abs() < 0.3, "yaw={yaw}");
+    let ecs_transform = engine.ecs.get::<Transform>(ecs).unwrap().clone();
+    assert!((ecs_transform.local_position.x - final_x).abs() < 1e-2);
+    assert!((ecs_transform.local_rotation.angle(Quat::IDENTITY) - yaw).abs() < 0.2);
+}
+
+#[test]
+fn ecs_reset_root_motion_clears_pending_linked_motion() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 0.125;
+    engine.time.max_fixed_steps = 8;
+
+    let walker = engine.scene.create_game_object("Walker");
+    engine.scene.set_position(walker, Vec3::new(0.0, 1.0, 0.0));
+    {
+        let object = engine.scene.get_mut(walker).unwrap();
+        object.add(CharacterController::new(0.5, 2.0));
+        let mut animator = Animator::from_clip(root_walk_clip());
+        animator.set_root_motion(true);
+        object.add(animator);
+    }
+    let ecs = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(ecs, walker));
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "apply_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(ecs);
+            }
+        });
+    let reset_enabled = Rc::new(Cell::new(false));
+    let reset_flag = Rc::clone(&reset_enabled);
+    engine
+        .ecs
+        .add_named_system(STAGE_LATE_UPDATE, "reset_root_motion", move |world| {
+            if reset_flag.get() {
+                if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                    commands.reset_root_motion(ecs);
+                }
+            }
+        });
+
+    // Four updates run three fixed-step applications: the walker reaches x = 6.0 and frame 4's
+    // animation step leaves one more 2.0 delta pending.
+    for _ in 0..4 {
+        engine.update(0.125);
+    }
+    assert!((engine.scene.local_position(walker).x - 6.0).abs() < 1e-2);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!((animator.total_root_motion().position.x - 2.0).abs() < 1e-3);
+    }
+
+    // Frame 5 applies the pending delta, then LateUpdate resets the fresh delta from frame 5.
+    reset_enabled.set(true);
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 8.0).abs() < 1e-2);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!(animator.is_root_motion_enabled());
+        assert!(animator.root_motion_delta().is_zero());
+        assert!(animator.total_root_motion().is_zero());
+    }
+
+    // Frames 6 and 7: reset after each animation step leaves nothing for the next fixed step.
+    engine.update(0.125);
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 8.0).abs() < 1e-4);
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 8.0).abs() < 1e-4);
+    {
+        let animator = engine.scene.get(walker).unwrap().get::<Animator>().unwrap();
+        assert!(animator.is_root_motion_enabled());
+        assert!(animator.root_motion_delta().is_zero());
+        assert!(animator.total_root_motion().is_zero());
+    }
+
+    // Stop resetting: the next animation step extracts 2.0 and the following fixed step moves it.
+    reset_enabled.set(false);
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 8.0).abs() < 1e-4);
+    engine.update(0.125);
+    assert!((engine.scene.local_position(walker).x - 10.0).abs() < 1e-2);
+    assert!((engine.ecs.get::<Transform>(ecs).unwrap().local_position.x - 10.0).abs() < 1e-2);
+}

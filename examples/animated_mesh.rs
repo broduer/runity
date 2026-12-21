@@ -1,5 +1,5 @@
-//! Animates an imported OBJ mesh with an external base clip plus a masked layer clip and
-//! writes a frame image.
+//! Animates an imported OBJ mesh with an external base clip plus a masked layer clip, walks a
+//! character from a root-motion clip applied through ECS fixed steps, and writes a frame image.
 //!
 //! Run with: `cargo run --example animated_mesh`
 
@@ -111,16 +111,51 @@ fn main() -> Result<(), String> {
 
     let mut engine = Engine::with_scene(loaded);
     let camera = engine.create_camera();
-    engine.scene.set_position(camera, Vec3::new(1.6, 1.2, -3.0));
+    engine.scene.set_position(camera, Vec3::new(2.4, 1.6, -4.5));
     engine
         .scene
-        .look_at(camera, Vec3::new(0.0, 0.45, 0.0), Vec3::UP);
+        .look_at(camera, Vec3::new(0.0, 0.6, 0.0), Vec3::UP);
     let sun = engine.create_light();
     engine
         .scene
         .set_euler_angles(sun, Vec3::new(48.0, 150.0, 0.0));
 
-    // 2 s clip run for 2.4 s: the 2 s loop wraps and playback continues at 0.4 s.
+    // A second character walks along +X from a looping root-motion clip. An ECS FixedUpdate
+    // system applies the extracted motion through character_move so the capsule stays on the
+    // ground plane and collides with physics colliders.
+    let ground = engine.create_primitive(Primitive::Plane, "Ground");
+    engine.scene.get_mut(ground).unwrap().add(Collider::plane());
+    let mut walk = AnimationClip::new("Walk").with_looped(true);
+    walk.add_track(AnimationTrack::position(
+        "",
+        vec![
+            Vec3Key::linear(0.0, Vec3::ZERO),
+            Vec3Key::linear(1.0, Vec3::new(1.25, 0.0, 0.0)),
+        ],
+    ));
+    let walker = engine.create_primitive(Primitive::Capsule, "Walker");
+    engine.scene.set_position(walker, Vec3::new(-1.5, 1.0, 0.0));
+    {
+        let object = engine.scene.get_mut(walker).unwrap();
+        object.add(CharacterController::new(0.5, 2.0));
+        let mut walker_animator = Animator::from_clip(walk);
+        walker_animator.set_root_motion(true);
+        object.add(walker_animator);
+    }
+    let walker_ecs = engine.ecs.spawn();
+    if !engine.link_ecs_entity(walker_ecs, walker) {
+        return Err("could not link walking character to ECS".to_string());
+    }
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "walker_root_motion", move |world| {
+            if let Some(commands) = world.resource_mut::<AnimationCommands>() {
+                commands.apply_root_motion(walker_ecs);
+            }
+        });
+
+    // 2 s clip run for 2.4 s: the 2 s loop wraps and playback continues at 0.4 s. The walker
+    // clip loops every second, so the character walks 3 units along +X over the same run.
     engine.run_for(2.4, 1.0 / 60.0);
 
     let object = engine
@@ -158,6 +193,34 @@ fn main() -> Result<(), String> {
         || layer.weight != 0.5
     {
         return Err("imported mesh did not animate, loop, or blend its layer clip".to_string());
+    }
+
+    let walker_animator = engine
+        .scene
+        .get(walker)
+        .and_then(|obj| obj.get::<Animator>())
+        .ok_or_else(|| "walker Animator missing after update".to_string())?;
+    let walker_position = engine.scene.local_position(walker);
+    let walker_ecs_position = engine
+        .ecs
+        .get::<Transform>(walker_ecs)
+        .map(|transform| transform.local_position)
+        .ok_or_else(|| "walker ECS Transform missing after update".to_string())?;
+    println!(
+        "walker clip '{}' at {:.2}s with root motion from ECS: pos=({:.2}, {:.2}, {:.2}), ecs x={:.2}",
+        walker_animator.current_clip().unwrap_or("none"),
+        walker_animator.current_clip_time(),
+        walker_position.x,
+        walker_position.y,
+        walker_position.z,
+        walker_ecs_position.x
+    );
+    if !walker_animator.is_root_motion_enabled()
+        || walker_position.x < 1.0
+        || (walker_position.y - 1.0).abs() > 0.1
+        || (walker_ecs_position.x - walker_position.x).abs() > 1e-2
+    {
+        return Err("walking character did not move from its root-motion clip".to_string());
     }
 
     let image = engine.render(640, 400)?;

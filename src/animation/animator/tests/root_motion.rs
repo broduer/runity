@@ -243,3 +243,113 @@ fn crossfade_blends_outgoing_and_incoming_root_motion() {
     assert!((animator.root_motion_delta().position.x - 15.0).abs() < 1e-3);
     assert!((animator.total_root_motion().position.x - 18.125).abs() < 1e-3);
 }
+
+#[test]
+fn state_machine_root_motion_extracts_and_strips() {
+    let mut controller = AnimatorController::new("Locomotion");
+    controller.add_state(AnimatorState::new("Walk", Some(stride_clip(true))));
+    let mut animator = Animator::new(controller);
+    animator.set_root_motion(true);
+
+    let mut scene = Scene::new("state_root");
+    let root = scene.create_game_object("Root");
+    let child = scene.create_child(root, "Child").unwrap();
+    scene.set_local_position(root, Vec3::new(1.0, 2.0, 3.0));
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_state(), "Walk");
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!(scene.local_rotation(root).angle(Quat::IDENTITY) < 1e-3);
+    assert!((scene.local_scale(root).x - 1.25).abs() < 1e-4);
+    assert!((scene.local_position(child).x - 1.0).abs() < 1e-4);
+    assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+    assert!((rotation_angle(animator.root_motion_delta().rotation) - 22.5).abs() < 0.5);
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+
+    // A full-loop step wraps the state clip: delta 10, total 12.5, root pose stays stripped.
+    step_animator(&mut animator, &mut scene, root, 1.0);
+    assert_eq!(animator.current_state(), "Walk");
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 2.0, 3.0));
+    assert!(scene.local_rotation(root).angle(Quat::IDENTITY) < 1e-3);
+    assert!((scene.local_scale(root).x - 1.25).abs() < 1e-4);
+    assert!((scene.local_position(child).x - 1.0).abs() < 1e-4);
+    assert!((animator.root_motion_delta().position.x - 10.0).abs() < 1e-3);
+    assert!((rotation_angle(animator.root_motion_delta().rotation) - 90.0).abs() < 0.5);
+    assert!((animator.total_root_motion().position.x - 12.5).abs() < 1e-3);
+}
+
+#[test]
+fn state_machine_transition_blends_root_motion() {
+    let mut controller = AnimatorController::new("Locomotion");
+    controller.add_parameter(AnimatorParameter::bool("run", false));
+    controller.add_parameter(AnimatorParameter::bool("halt", false));
+    controller.add_state(AnimatorState::new(
+        "Walk",
+        Some(move_clip("Walk", 10.0, 1.0, true)),
+    ));
+    controller.add_state(AnimatorState::new(
+        "Run",
+        Some(move_clip("Run", 20.0, 1.0, true)),
+    ));
+    let mut idle_clip = AnimationClip::new("Idle");
+    idle_clip.add_track(AnimationTrack::position(
+        "",
+        vec![Vec3Key::linear(0.0, Vec3::new(5.0, 0.0, 0.0))],
+    ));
+    controller.add_state(AnimatorState::new("Idle", Some(idle_clip)));
+    controller.add_transition(
+        "Walk",
+        AnimatorTransition::new("Run")
+            .with_condition(AnimatorCondition::if_set("run"))
+            .with_duration(1.0),
+    );
+    controller.add_transition(
+        "Run",
+        AnimatorTransition::new("Idle").with_condition(AnimatorCondition::if_set("halt")),
+    );
+    let mut animator = Animator::new(controller);
+    animator.set_root_motion(true);
+
+    let mut scene = Scene::new("state_transition_root");
+    let root = scene.create_game_object("Root");
+    scene.set_local_position(root, Vec3::new(1.0, 0.0, 0.0));
+
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_state(), "Walk");
+    assert!((animator.total_root_motion().position.x - 2.5).abs() < 1e-4);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+
+    // Trigger Walk -> Run with a 1 s crossfade. The trigger frame still extracts Walk motion.
+    animator.set_bool("run", true);
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert_eq!(animator.current_state(), "Run");
+    assert!(animator.is_transitioning());
+    assert!((animator.root_motion_delta().position.x - 2.5).abs() < 1e-4);
+    assert!((animator.total_root_motion().position.x - 5.0).abs() < 1e-4);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+
+    // At alpha 0.25: outgoing Walk step delta 2.5, incoming Run step delta 5 -> 3.125.
+    step_animator(&mut animator, &mut scene, root, 0.25);
+    assert!(animator.is_transitioning());
+    assert!((animator.root_motion_delta().position.x - 3.125).abs() < 1e-3);
+    assert!((animator.total_root_motion().position.x - 8.125).abs() < 1e-3);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+
+    // At alpha 1: Run contributes 20 and Walk 10, so only the incoming Run delta remains.
+    step_animator(&mut animator, &mut scene, root, 1.0);
+    assert_eq!(animator.current_state(), "Run");
+    assert!(!animator.is_transitioning());
+    assert!((animator.root_motion_delta().position.x - 20.0).abs() < 1e-3);
+    assert!((animator.total_root_motion().position.x - 28.125).abs() < 1e-3);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+
+    // Instant Run -> Idle evaluates the destination root track at zero but still strips it.
+    animator.set_bool("halt", true);
+    step_animator(&mut animator, &mut scene, root, 0.1);
+    assert_eq!(animator.current_state(), "Idle");
+    assert!((animator.total_root_motion().position.x - 30.125).abs() < 1e-3);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+    step_animator(&mut animator, &mut scene, root, 0.1);
+    assert_eq!(scene.local_position(root), Vec3::new(1.0, 0.0, 0.0));
+    assert!(animator.root_motion_delta().is_zero());
+}

@@ -197,37 +197,75 @@ fn step_controller_playback(
     };
 
     // Advance the active state's time.
-    let (time, advanced_events) = advance_time(
-        current.clip.as_ref(),
-        animator.current_time,
-        delta_time * anim_speed * state_speed,
-    );
+    let state_advance = delta_time * anim_speed * state_speed;
+    let (time, advanced_events) =
+        advance_time(current.clip.as_ref(), animator.current_time, state_advance);
     events.extend(advanced_events);
+
+    let root_name = if animator.root_motion_enabled {
+        scene.get(root_entity).map(|object| object.name.clone())
+    } else {
+        None
+    };
+    let mut root_delta = if animator.root_motion_enabled {
+        current
+            .clip
+            .as_ref()
+            .map(|clip| {
+                extract_clip_root_motion(
+                    clip,
+                    animator.current_time,
+                    animator.current_time + state_advance,
+                    root_name.as_deref(),
+                )
+            })
+            .unwrap_or(RootMotion::ZERO)
+    } else {
+        RootMotion::ZERO
+    };
 
     // Advance an in-progress crossfade.
     let mut crossfade = animator.crossfade.take();
     if let Some(cf) = crossfade.as_mut() {
-        let from_speed = controller
-            .state(&cf.from_state)
-            .map(|s| s.speed)
-            .unwrap_or(1.0);
+        let from_state = controller.state(&cf.from_state);
+        let from_speed = from_state.map(|s| s.speed).unwrap_or(1.0);
         let from_speed = if from_speed.is_finite() {
             from_speed
         } else {
             1.0
         };
+        let from_advance = delta_time * anim_speed * from_speed;
+        let old_from_time = cf.from_time;
         let (ft, _) = advance_time(
-            controller
-                .state(&cf.from_state)
-                .and_then(|s| s.clip.as_ref()),
-            cf.from_time,
-            delta_time * anim_speed * from_speed,
+            from_state.and_then(|s| s.clip.as_ref()),
+            old_from_time,
+            from_advance,
         );
         cf.from_time = ft;
         cf.elapsed += delta_time * anim_speed;
+        if animator.root_motion_enabled {
+            if let Some(from_clip) = from_state.and_then(|s| s.clip.as_ref()) {
+                let from_delta = extract_clip_root_motion(
+                    from_clip,
+                    old_from_time,
+                    old_from_time + from_advance,
+                    root_name.as_deref(),
+                );
+                let alpha = if cf.duration <= 0.0 {
+                    1.0
+                } else {
+                    (cf.elapsed / cf.duration).clamp(0.0, 1.0)
+                };
+                root_delta = RootMotion::blend(from_delta, root_delta, alpha);
+            }
+        }
         if cf.duration <= 0.0 || cf.elapsed >= cf.duration {
             crossfade = None;
         }
+    }
+    if animator.root_motion_enabled {
+        animator.root_motion_delta = root_delta;
+        animator.root_motion_total = animator.root_motion_total.then(root_delta);
     }
 
     // Apply the current pose (blended when crossfading).
@@ -241,22 +279,46 @@ fn step_controller_playback(
             } else {
                 1.0
             };
-            apply_blended_pose(
-                scene,
-                root_entity,
-                from_clip,
-                cf.from_time,
-                to_clip,
-                time,
-                alpha,
-            );
+            if animator.root_motion_enabled {
+                apply_blended_pose_stripping_root(
+                    scene,
+                    root_entity,
+                    from_clip,
+                    cf.from_time,
+                    to_clip,
+                    time,
+                    alpha,
+                );
+            } else {
+                apply_blended_pose(
+                    scene,
+                    root_entity,
+                    from_clip,
+                    cf.from_time,
+                    to_clip,
+                    time,
+                    alpha,
+                );
+            }
         } else if let Some(to_clip) = current.clip.as_ref() {
-            to_clip.evaluate(scene, root_entity, time);
+            if animator.root_motion_enabled {
+                to_clip.evaluate_filtered(scene, root_entity, time, None, true);
+            } else {
+                to_clip.evaluate(scene, root_entity, time);
+            }
         } else if let Some(from_clip) = from_clip {
-            from_clip.evaluate(scene, root_entity, cf.from_time);
+            if animator.root_motion_enabled {
+                from_clip.evaluate_filtered(scene, root_entity, cf.from_time, None, true);
+            } else {
+                from_clip.evaluate(scene, root_entity, cf.from_time);
+            }
         }
     } else if let Some(clip) = current.clip.as_ref() {
-        clip.evaluate(scene, root_entity, time);
+        if animator.root_motion_enabled {
+            clip.evaluate_filtered(scene, root_entity, time, None, true);
+        } else {
+            clip.evaluate(scene, root_entity, time);
+        }
     }
 
     // Check transitions leaving the active state.
@@ -304,7 +366,11 @@ fn step_controller_playback(
         };
         if fade_duration <= 0.0 {
             if let Some(dest_clip) = controller.state(&destination).and_then(|s| s.clip.as_ref()) {
-                dest_clip.evaluate(scene, root_entity, 0.0);
+                if animator.root_motion_enabled {
+                    dest_clip.evaluate_filtered(scene, root_entity, 0.0, None, true);
+                } else {
+                    dest_clip.evaluate(scene, root_entity, 0.0);
+                }
             }
         }
     } else {
@@ -396,9 +462,10 @@ fn step_layers(
 /// [`Animator::crossfade_to_clip`], or by an [`Animator::start_clip`] set from a loaded asset)
 /// takes priority while a clip is active. Otherwise the controller state machine advances.
 /// Enabled animation layers then blend their masked clips over the base pose in insertion order.
-/// When [`Animator::root_motion_enabled`] is true, direct clip playback extracts root motion and
-/// strips root tracks from the posed transforms. Inactive objects, disabled animators, and
-/// invalid `dt` values do not advance.
+/// When [`Animator::root_motion_enabled`] is true, direct clip playback and controller states
+/// extract root motion and strip root tracks from the posed transforms; controller state
+/// crossfades blend outgoing and incoming root-motion deltas. Inactive objects, disabled
+/// animators, and invalid `dt` values do not advance.
 pub fn step_animator(
     animator: &mut Animator,
     scene: &mut Scene,
