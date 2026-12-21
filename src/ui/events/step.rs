@@ -6,8 +6,8 @@ use crate::ui::components::*;
 use crate::ui::layout::{self, UiLayout};
 
 use super::hit::{
-    canvas_raycast_enabled, close_dropdown, find_scroll_rect, find_widget, hit_test,
-    open_dropdowns, push_event, widget_kind,
+    canvas_raycast_enabled, close_dropdown, depth_allows, find_scroll_rect, find_widget,
+    hit_test_impl, open_dropdowns, push_event, scene_depth_at, widget_kind,
 };
 use super::keyboard::{
     handle_dropdown_keys, handle_input_field_keys, handle_scrollbar_keys, handle_slider_keys,
@@ -26,7 +26,37 @@ pub fn step_ui(
     input: &Input,
     layout: &UiLayout,
     state: &mut UiState,
+    dt: f32,
+) -> Vec<UiEvent> {
+    step_ui_impl(scene, input, layout, state, dt, None)
+}
+
+/// Processes pointer and keyboard input like [`step_ui`], skipping UI hidden behind rendered
+/// world surfaces.
+///
+/// `depth` is the render depth buffer in row-major order with the top row first, matching
+/// [`RenderFrame::depth`](crate::render::RenderFrame::depth). Hover, presses, clicks and open
+/// dropdown popups ignore camera-space and world-space canvases whose surface lies behind the
+/// stored scene depth at the pointer. Overlay canvases are never depth-tested. When `depth`
+/// does not match the layout screen size, scene depth is ignored.
+pub fn step_ui_with_depth(
+    scene: &mut Scene,
+    input: &Input,
+    layout: &UiLayout,
+    state: &mut UiState,
+    dt: f32,
+    depth: &[f32],
+) -> Vec<UiEvent> {
+    step_ui_impl(scene, input, layout, state, dt, Some(depth))
+}
+
+fn step_ui_impl(
+    scene: &mut Scene,
+    input: &Input,
+    layout: &UiLayout,
+    state: &mut UiState,
     _dt: f32,
+    depth: Option<&[f32]>,
 ) -> Vec<UiEvent> {
     state.events.clear();
     state.clicked = None;
@@ -42,7 +72,7 @@ pub fn step_ui(
         }
     }
 
-    let hit_raw = hit_test(scene, layout, pointer);
+    let hit_raw = hit_test_impl(scene, layout, pointer, depth);
     let hover_widget = hit_raw.and_then(|h| find_widget(scene, h));
 
     // Hover enter/exit.
@@ -84,9 +114,15 @@ pub fn step_ui(
             let Some(rect) = layout.rects.get(&dd_ent).copied() else {
                 continue;
             };
-            let Some(local_pointer) = layout.pointer_to_local(scene, dd_ent, pointer) else {
+            let Some((local_pointer, ui_depth)) =
+                layout.pointer_to_local_with_depth(scene, dd_ent, pointer)
+            else {
                 continue;
             };
+            let scene_z = depth.and_then(|d| scene_depth_at(layout, pointer, d));
+            if !depth_allows(ui_depth, scene_z) {
+                continue;
+            }
             let scale = layout.canvas_scale_for(dd_ent);
             let opts =
                 layout::dropdown_option_rects(rect, dd.options.len(), dd.item_height * scale);

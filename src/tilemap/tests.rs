@@ -226,6 +226,40 @@ fn render_tilemaps_draws_colored_and_textured_tiles() {
 }
 
 #[test]
+fn render_tilemaps_merges_tile_depth_into_occlusion_buffer() {
+    let mut scene = Scene::new("tile-occlusion");
+    let cam = cam_entity(&mut scene);
+    let e = scene.create_game_object("Tilemap");
+    let mut map = Tilemap::with_cell_size(2.0);
+    map.set_tile((0, 0), Tile::colored(Color::RED));
+    scene.get_mut(e).unwrap().add(map);
+    scene.get_mut(e).unwrap().add(TilemapRenderer::default());
+    let camera = scene.get(cam).unwrap().get::<Camera>().unwrap().clone();
+    let camera_world = scene.world_matrix(cam);
+    let mut img = ImageBuffer::new(32, 32, Color::BLACK);
+    let mut stats = RenderStats::default();
+    let mut occlusion = vec![f32::INFINITY; 32 * 32];
+    let drawn = render_tilemaps_with_occlusion(
+        &scene,
+        &camera,
+        camera_world,
+        &mut img,
+        &mut stats,
+        &mut occlusion,
+    );
+    assert_eq!(drawn, 1);
+    let inside = (18usize, 14usize);
+    assert!(
+        occlusion[inside.1 * 32 + inside.0].is_finite(),
+        "drawn tile must write depth into the occlusion buffer"
+    );
+    assert!(
+        occlusion[0].is_infinite(),
+        "pixels outside the tile must stay empty"
+    );
+}
+
+#[test]
 fn tilemap_render_respects_sorting_order_and_transform_guards() {
     let mut scene = Scene::new("tile-order");
     let cam = cam_entity(&mut scene);

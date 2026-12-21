@@ -43,6 +43,34 @@ pub fn render_tilemaps(
     target: &mut ImageBuffer,
     stats: &mut RenderStats,
 ) -> usize {
+    render_tilemaps_impl(scene, camera, camera_world, target, stats, None)
+}
+
+/// Draws all visible tilemaps and merges drawn tile depths into `occlusion`.
+///
+/// `occlusion` is a row-major world-surface depth buffer (top row first, `INFINITY` empty),
+/// sized to match `target`. Drawn tiles lower the stored depth with the nearest tile surface so
+/// tilemaps occlude UI picking and depth-tested UI rendering. The local tile depth buffer still
+/// resolves overlapping tiles in painter's order.
+pub fn render_tilemaps_with_occlusion(
+    scene: &Scene,
+    camera: &Camera,
+    camera_world: Mat4,
+    target: &mut ImageBuffer,
+    stats: &mut RenderStats,
+    occlusion: &mut [f32],
+) -> usize {
+    render_tilemaps_impl(scene, camera, camera_world, target, stats, Some(occlusion))
+}
+
+fn render_tilemaps_impl(
+    scene: &Scene,
+    camera: &Camera,
+    camera_world: Mat4,
+    target: &mut ImageBuffer,
+    stats: &mut RenderStats,
+    mut occlusion: Option<&mut [f32]>,
+) -> usize {
     if !camera.enabled || target.width == 0 || target.height == 0 {
         return 0;
     }
@@ -298,6 +326,13 @@ pub fn render_tilemaps(
                         continue;
                     }
                     depth_buffer[idx] = z.min(depth_buffer[idx]);
+                    if let Some(buffer) = occlusion.as_deref_mut() {
+                        if let Some(stored) = buffer.get_mut(idx) {
+                            if z < *stored {
+                                *stored = z;
+                            }
+                        }
+                    }
                     if tex_color.a >= 0.999 {
                         target.pixels[idx] = Color::new(
                             tex_color.r.clamp(0.0, 1.0),

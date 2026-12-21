@@ -222,6 +222,10 @@ pub struct Engine {
     physics_runtime: PhysicsRuntime,
     physics2d_runtime: Physics2DRuntime,
     pending_destroy: Vec<Entity>,
+    /// World-surface depth buffer from the most recent render of the UI camera, used for
+    /// depth-aware UI picking in the next update.
+    ui_occlusion: Vec<f32>,
+    ui_occlusion_size: (usize, usize),
 }
 
 impl Default for Engine {
@@ -266,6 +270,8 @@ impl Engine {
             physics_runtime: PhysicsRuntime::default(),
             physics2d_runtime: Physics2DRuntime::default(),
             pending_destroy: Vec::new(),
+            ui_occlusion: Vec::new(),
+            ui_occlusion_size: (0, 0),
         }
     }
 
@@ -684,13 +690,39 @@ impl Engine {
             ),
             None => ui::compute(&self.scene, self.ui_screen_size),
         };
-        let ui_events = ui::step_ui(
-            &mut self.scene,
-            &self.input,
-            &layout,
-            &mut self.ui,
-            scaled_dt,
-        );
+        // Use the last rendered world depth so hidden canvases do not take pointer events.
+        let ui_w = if self.ui_screen_size.x.is_finite() {
+            self.ui_screen_size.x.round().max(0.0) as usize
+        } else {
+            0
+        };
+        let ui_h = if self.ui_screen_size.y.is_finite() {
+            self.ui_screen_size.y.round().max(0.0) as usize
+        } else {
+            0
+        };
+        let depth_matches = ui_w > 0
+            && ui_h > 0
+            && self.ui_occlusion_size == (ui_w, ui_h)
+            && self.ui_occlusion.len() == ui_w.saturating_mul(ui_h);
+        let ui_events = if depth_matches {
+            ui::step_ui_with_depth(
+                &mut self.scene,
+                &self.input,
+                &layout,
+                &mut self.ui,
+                scaled_dt,
+                &self.ui_occlusion,
+            )
+        } else {
+            ui::step_ui(
+                &mut self.scene,
+                &self.input,
+                &layout,
+                &mut self.ui,
+                scaled_dt,
+            )
+        };
         for event in &ui_events {
             let target = event.target;
             self.dispatch_entity(target, |behaviour, eng, e| {
@@ -954,6 +986,10 @@ impl Engine {
             ..RenderStats::default()
         };
         let screen_size = Vec2::new(w as f32, h as f32);
+        let preferred_camera = self
+            .active_camera()
+            .filter(|entity| cameras.contains(entity))
+            .unwrap_or(first_camera);
 
         for &camera_entity in &cameras {
             let camera = self
@@ -972,19 +1008,22 @@ impl Engine {
                 &billboards,
             );
             let mut cam_image = frame.image;
-            let depth = frame.depth;
+            let mut depth = frame.depth;
             let mut cam_stats = frame.stats;
 
-            // Tilemaps are drawn over the world with their own depth pass.
-            tilemap::render_tilemaps(
+            // Tilemaps are drawn over the world with their own depth pass. Merge tile depths into
+            // the world-surface depth buffer so tilemaps occlude UI rendering and picking.
+            tilemap::render_tilemaps_with_occlusion(
                 &self.scene,
                 &camera,
                 camera_world,
                 &mut cam_image,
                 &mut cam_stats,
+                &mut depth,
             );
 
-            // World-space and camera-space canvases are depth-tested against opaque 3D geometry.
+            // World-space and camera-space canvases are depth-tested against rendered world
+            // surfaces.
             let layout = ui::compute_with_camera(
                 &self.scene,
                 screen_size,
@@ -1011,13 +1050,14 @@ impl Engine {
                 }
             }
             merge_render_stats(&mut stats, &cam_stats);
+            if camera_entity == preferred_camera {
+                self.ui_occlusion = depth;
+                self.ui_occlusion_size = (w, h);
+            }
         }
 
         // Overlay canvases draw once, on top of every camera and its viewport.
-        let overlay_camera = self
-            .active_camera()
-            .filter(|entity| cameras.contains(entity))
-            .unwrap_or(first_camera);
+        let overlay_camera = preferred_camera;
         let camera = self
             .scene
             .get(overlay_camera)

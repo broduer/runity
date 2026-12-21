@@ -5,7 +5,8 @@ use runity::core::*;
 use runity::engine::*;
 use runity::math::*;
 use runity::physics::*;
-use runity::render::{BackgroundMode, Camera};
+use runity::render::{BackgroundMode, Camera, Material, MeshRenderer};
+use runity::tilemap::{Tile, Tilemap, TilemapRenderer};
 use runity::ui::*;
 
 type Log = Rc<RefCell<Vec<String>>>;
@@ -481,6 +482,245 @@ fn world_space_ui_renders_and_clicks_through_engine() {
     engine.input.mouse_release(MouseButton::Left);
     engine.update(1.0 / 60.0);
     assert_eq!(clicks.get(), 1, "world-space button click should dispatch");
+}
+
+fn click_engine_at(engine: &mut Engine, point: Vec2) {
+    engine.input.set_mouse_position(point);
+    engine.input.mouse_press(MouseButton::Left);
+    engine.update(1.0 / 60.0);
+    engine.input.mouse_release(MouseButton::Left);
+    engine.update(1.0 / 60.0);
+}
+
+fn add_world_click_button(
+    engine: &mut Engine,
+    color: Color,
+    sorting_order: i32,
+) -> (Entity, Rc<Cell<u32>>) {
+    let canvas = engine.scene.create_game_object("World Canvas");
+    engine.scene.set_scale(canvas, Vec3::splat(0.01));
+    {
+        let obj = engine.scene.get_mut(canvas).unwrap();
+        let mut c = Canvas::with_render_mode(CanvasRenderMode::WorldSpace);
+        c.sorting_order = sorting_order;
+        obj.add(c);
+        obj.add(RectTransform::center(Vec2::new(200.0, 100.0)));
+    }
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 80.0)));
+        obj.add(Image::colored(color));
+        obj.add(Button::new());
+    }
+    let clicks = Rc::new(Cell::new(0));
+    assert!(engine.add_behaviour(button, ClickCounter(clicks.clone())));
+    (button, clicks)
+}
+
+#[test]
+fn hidden_world_space_button_behind_opaque_and_transparent_geometry_does_not_take_click() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+    let (button, clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let canvas = engine.scene.parent(button).unwrap();
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+
+    // The cube hides the button center, so a click there must not reach the button.
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 0, "hidden center must not click the button");
+
+    // The button edge outside the cube silhouette stays clickable.
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(226.0, 150.0));
+    assert_eq!(clicks.get(), 1, "visible button edge must click");
+
+    // A transparent blocker must also occlude picking.
+    {
+        let mr = engine
+            .scene
+            .get_mut(blocker)
+            .unwrap()
+            .get_mut::<MeshRenderer>()
+            .unwrap();
+        mr.materials[0] = Material::phong(Color::new(0.2, 0.4, 0.8, 0.5));
+        assert!(mr.materials[0].is_transparent());
+    }
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 1, "transparent mesh must occlude picking");
+
+    // In front of the blocker the same button is visible and clickable again.
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, -2.0));
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 2, "button in front of the blocker must click");
+}
+
+#[test]
+fn hidden_camera_space_button_behind_cube_does_not_take_click() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine
+        .scene
+        .get_mut(camera)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .far_clip_plane = 12.0;
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+
+    let canvas = engine.scene.create_game_object("Camera Canvas");
+    engine.scene.get_mut(canvas).unwrap().add(
+        Canvas::with_render_mode(CanvasRenderMode::ScreenSpaceCamera).with_plane_distance(10.0),
+    );
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 80.0)));
+        obj.add(Image::colored(Color::RED));
+        obj.add(Button::new());
+    }
+    let clicks = Rc::new(Cell::new(0));
+    assert!(engine.add_behaviour(button, ClickCounter(clicks.clone())));
+
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        clicks.get(),
+        0,
+        "camera-space button behind cube must not click"
+    );
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(250.0, 150.0));
+    assert_eq!(clicks.get(), 1, "visible camera-space edge must click");
+
+    // Moving the plane in front of the cube makes the center clickable.
+    engine
+        .scene
+        .get_mut(canvas)
+        .unwrap()
+        .get_mut::<Canvas>()
+        .unwrap()
+        .plane_distance = 2.0;
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 2, "camera-plane in front of cube must click");
+}
+
+#[test]
+fn tilemap_occludes_ui_picking_and_rendering() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let (button, clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let canvas = engine.scene.parent(button).unwrap();
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+
+    let map = engine.scene.create_game_object("Tilemap");
+    engine.scene.set_position(map, Vec3::new(0.0, 0.0, 0.5));
+    {
+        let mut tm = Tilemap::with_cell_size(2.0);
+        for x in -1..=0 {
+            for y in -1..=0 {
+                tm.set_tile((x, y), Tile::colored(Color::BLUE));
+            }
+        }
+        let obj = engine.scene.get_mut(map).unwrap();
+        obj.add(tm);
+        obj.add(TilemapRenderer::default());
+    }
+
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.b > 0.6 && center.r < 0.3,
+        "tilemap must draw over the button behind it: {center:?}"
+    );
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 0, "tile covered by tilemap must not click");
+
+    // A tilemap behind the canvas does not hide or block the button.
+    engine.scene.set_position(map, Vec3::new(0.0, 0.0, 2.0));
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.r > 0.6 && center.b < 0.3,
+        "button in front of tilemap must draw: {center:?}"
+    );
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 1, "button in front of tilemap must click");
+}
+
+#[test]
+fn overlapping_world_space_canvases_render_and_pick_the_nearest_surface() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let (near_button, near_clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let near_canvas = engine.scene.parent(near_button).unwrap();
+    engine
+        .scene
+        .set_position(near_canvas, Vec3::new(0.0, 0.0, 0.0));
+    let (far_button, far_clicks) = add_world_click_button(&mut engine, Color::GREEN, 10);
+    let far_canvas = engine.scene.parent(far_button).unwrap();
+    engine
+        .scene
+        .set_position(far_canvas, Vec3::new(0.0, 0.0, 1.0));
+
+    // The farther canvas has the higher sorting order, but depth must keep the nearer one on top.
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        center.r > 0.6 && center.g < 0.3,
+        "nearer world canvas must draw over the farther one: {center:?}"
+    );
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        near_clicks.get(),
+        1,
+        "nearest world canvas must take the click"
+    );
+    assert_eq!(
+        far_clicks.get(),
+        0,
+        "farther world canvas must not take the click"
+    );
+}
+
+#[test]
+fn screen_space_overlay_still_clicks_over_3d_geometry() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    engine.scene.set_position(camera, Vec3::new(0.0, 0.0, -5.0));
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+    let canvas = engine.scene.create_game_object("Overlay");
+    engine.scene.get_mut(canvas).unwrap().add(Canvas::new());
+    let button = engine.scene.create_child(canvas, "Button").unwrap();
+    {
+        let obj = engine.scene.get_mut(button).unwrap();
+        obj.add(RectTransform::center(Vec2::new(160.0, 80.0)));
+        obj.add(Image::colored(Color::RED));
+        obj.add(Button::new());
+    }
+    let clicks = Rc::new(Cell::new(0));
+    assert!(engine.add_behaviour(button, ClickCounter(clicks.clone())));
+
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(clicks.get(), 1, "overlay UI must ignore scene depth");
 }
 
 #[test]

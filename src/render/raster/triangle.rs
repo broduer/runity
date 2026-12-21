@@ -70,6 +70,9 @@ pub(super) struct Frame {
     pub(super) height: usize,
     pub(super) color: Vec<Rgb>,
     pub(super) depth: Vec<f32>,
+    /// Optional depth buffer that records every drawn fragment, including transparent ones.
+    /// Empty for internal passes such as the shadow map.
+    pub(super) occlusion: Vec<f32>,
 }
 
 impl Frame {
@@ -79,6 +82,23 @@ impl Frame {
             height,
             color: vec![[0.0; 3]; width * height],
             depth: vec![f32::INFINITY; width * height],
+            occlusion: Vec::new(),
+        }
+    }
+
+    /// Creates a frame that also records a full world-surface depth buffer for UI occlusion.
+    pub(super) fn with_occlusion(width: usize, height: usize) -> Self {
+        let mut frame = Self::new(width, height);
+        frame.occlusion = vec![f32::INFINITY; width * height];
+        frame
+    }
+
+    /// Records a drawn fragment depth in the optional occlusion buffer.
+    pub(super) fn record_occlusion(&mut self, idx: usize, z: f32) {
+        if let Some(stored) = self.occlusion.get_mut(idx) {
+            if z < *stored {
+                *stored = z;
+            }
         }
     }
 }
@@ -300,11 +320,13 @@ fn draw_raster_triangle(
                 if depth_write {
                     frame.depth[idx] = z;
                 }
+                frame.record_occlusion(idx, z);
             } else {
                 frame.color[idx] = [src[0], src[1], src[2]];
                 if depth_write {
                     frame.depth[idx] = z;
                 }
+                frame.record_occlusion(idx, z);
             }
         }
     }

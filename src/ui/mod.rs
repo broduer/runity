@@ -20,8 +20,13 @@ pub mod render;
 
 pub use components::*;
 pub use events::{
-    find_widget, hit_test, step_ui, widget_kind, UiEvent, UiEventKind, UiState, WidgetKind,
+    find_widget, hit_test, hit_test_with_depth, step_ui, step_ui_with_depth, widget_kind, UiEvent,
+    UiEventKind, UiState, WidgetKind,
 };
+
+/// Depth tolerance for UI occlusion tests. Fragments within this distance of the stored scene
+/// depth count as visible, which keeps coplanar UI from flickering.
+pub(crate) const DEPTH_EPSILON: f32 = 1e-4;
 pub use layout::{
     compute, compute_with_camera, directional_fraction, directional_point, dropdown_option_rects,
     UiCamera, UiLayout, UiRect,

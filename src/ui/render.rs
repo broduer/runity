@@ -20,9 +20,7 @@ const EMPTY: UiRect = UiRect {
     height: 0.0,
 };
 
-/// Depth tolerance for occlusion tests: fragments within this distance of the stored scene depth
-/// count as visible, which keeps coplanar UI from flickering.
-const DEPTH_EPSILON: f32 = 1e-4;
+use super::DEPTH_EPSILON;
 
 struct Painter<'a> {
     target: &'a mut ImageBuffer,
@@ -1006,9 +1004,10 @@ fn render_screen_camera_canvas(
     render_screen_canvas(scene, layout, canvas, target, stats, occlusion);
 }
 
-/// Renders world-space and `ScreenSpaceCamera` canvases in layout order. `depth` is the opaque
-/// geometry depth buffer for the camera; when supplied, fragments behind scene geometry are
-/// skipped. `ScreenSpaceOverlay` canvases are not drawn.
+/// Renders world-space and `ScreenSpaceCamera` canvases in layout order. `depth` is the world
+/// surface depth buffer for the camera; when supplied, fragments behind scene geometry are
+/// skipped. Overlapping world-space canvases compare depth, while `ScreenSpaceCamera` canvases
+/// draw after them. `ScreenSpaceOverlay` canvases are not drawn.
 fn render_camera_layers(
     scene: &Scene,
     layout: &UiLayout,
@@ -1016,10 +1015,24 @@ fn render_camera_layers(
     stats: &mut RenderStats,
     depth: Option<&[f32]>,
 ) {
+    // Nearest world-space canvas surface per pixel, used to depth-sort overlapping world-space
+    // canvases while keeping screen-space layers above them.
+    let mut world_ui_depth: Vec<f32> = Vec::new();
     for &canvas in &layout.canvases {
         match layout.canvas_mode(canvas) {
             Some(CanvasRenderMode::WorldSpace) => {
-                render_world_canvas(scene, layout, canvas, target, stats, depth);
+                if world_ui_depth.len() != target.width * target.height {
+                    world_ui_depth = vec![f32::INFINITY; target.width * target.height];
+                }
+                render_world_canvas(
+                    scene,
+                    layout,
+                    canvas,
+                    target,
+                    stats,
+                    depth,
+                    Some(world_ui_depth.as_mut_slice()),
+                );
             }
             Some(CanvasRenderMode::ScreenSpaceCamera) => {
                 render_screen_camera_canvas(scene, layout, canvas, target, stats, depth);
@@ -1065,12 +1078,13 @@ pub fn render_ui(
 }
 
 /// Like [`render_ui`], but depth-tests `WorldSpace` and `ScreenSpaceCamera` canvases against the
-/// opaque scene depth buffer `depth` (row-major, top row first, as returned in
+/// world-surface depth buffer `depth` (row-major, top row first, as returned in
 /// [`RenderFrame::depth`](crate::render::RenderFrame::depth)).
 ///
 /// Each world-space canvas fragment and each camera-plane canvas pixel is skipped when its NDC
-/// depth lies behind the stored scene depth. `ScreenSpaceOverlay` canvases do not use the depth
-/// buffer and draw last.
+/// depth lies behind the stored scene depth. Overlapping world-space canvases compare depth and
+/// keep the nearest surface; equal depths keep draw order. `ScreenSpaceOverlay` canvases do not
+/// use the depth buffer and draw last.
 pub fn render_ui_with_depth(
     scene: &Scene,
     layout: &UiLayout,
@@ -1256,6 +1270,7 @@ fn raster_offscreen_triangle(
     offscreen: &ImageBuffer,
     target: &mut ImageBuffer,
     depth: Option<&[f32]>,
+    mut world_ui_depth: Option<&mut [f32]>,
     clip: (i32, i32, i32, i32),
 ) -> usize {
     let [a, b, c] = tri;
@@ -1328,6 +1343,13 @@ fn raster_offscreen_triangle(
                     }
                 }
             }
+            if let Some(ui_depth) = world_ui_depth.as_deref() {
+                if let Some(&stored) = ui_depth.get(idx) {
+                    if z > stored + DEPTH_EPSILON {
+                        continue;
+                    }
+                }
+            }
             let alpha = src.a.clamp(0.0, 1.0);
             let dst = target.pixels[idx];
             let inv = 1.0 - alpha;
@@ -1338,6 +1360,13 @@ fn raster_offscreen_triangle(
                 src.b + dst.b * inv,
                 (alpha + dst.a * inv).clamp(0.0, 1.0),
             );
+            if let Some(ui_depth) = world_ui_depth.as_deref_mut() {
+                if let Some(stored) = ui_depth.get_mut(idx) {
+                    if z < *stored {
+                        *stored = z;
+                    }
+                }
+            }
             written += 1;
         }
     }
@@ -1353,6 +1382,7 @@ fn composite_world_canvas(
     offscreen: &ImageBuffer,
     target: &mut ImageBuffer,
     depth: Option<&[f32]>,
+    mut world_ui_depth: Option<&mut [f32]>,
 ) -> usize {
     let (x0, y0) = (bounds.x, bounds.y);
     let (x1, y1) = (bounds.x_max(), bounds.y_max());
@@ -1446,6 +1476,7 @@ fn composite_world_canvas(
             offscreen,
             target,
             depth,
+            world_ui_depth.as_deref_mut(),
             clip,
         );
     }
@@ -1462,6 +1493,7 @@ fn render_world_canvas(
     target: &mut ImageBuffer,
     stats: &mut RenderStats,
     depth: Option<&[f32]>,
+    world_ui_depth: Option<&mut [f32]>,
 ) {
     let Some(view) = layout.camera_view.as_ref() else {
         return;
@@ -1526,7 +1558,15 @@ fn render_world_canvas(
         return;
     }
     let canvas_world = scene.world_matrix(canvas_entity);
-    let composited = composite_world_canvas(view, canvas_world, bounds, &offscreen, target, depth);
+    let composited = composite_world_canvas(
+        view,
+        canvas_world,
+        bounds,
+        &offscreen,
+        target,
+        depth,
+        world_ui_depth,
+    );
     // Only count work that reached the target; a canvas behind the camera or outside the view is
     // not visible UI.
     if composited > 0 {

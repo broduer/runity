@@ -4,6 +4,7 @@ use crate::core::{Entity, Scene};
 use crate::math::Vec2;
 use crate::ui::components::*;
 use crate::ui::layout::UiLayout;
+use crate::ui::DEPTH_EPSILON;
 
 use super::state::{UiEvent, UiEventKind, WidgetKind};
 
@@ -136,16 +137,74 @@ fn is_raycast_target(scene: &Scene, entity: Entity) -> bool {
     widget_kind(scene, entity).is_some()
 }
 
+/// Reads the render depth buffer at a UI screen point (origin bottom-left, +Y up).
+///
+/// Returns `None` when the point maps outside the buffer or when `depth` does not match the
+/// layout screen size.
+pub(super) fn scene_depth_at(layout: &UiLayout, point: Vec2, depth: &[f32]) -> Option<f32> {
+    let w = layout.screen_size.x.round();
+    let h = layout.screen_size.y.round();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let w = w as usize;
+    let h = h as usize;
+    if depth.len() != w.checked_mul(h)? || !point.is_finite() {
+        return None;
+    }
+    let px = point.x.floor() as i64;
+    if px < 0 || px >= w as i64 {
+        return None;
+    }
+    let py = ((layout.screen_size.y - point.y).floor() as i64).clamp(0, h as i64 - 1);
+    depth.get(py as usize * w + px as usize).copied()
+}
+
+/// True when a UI surface depth is in front of the scene depth at the same pixel.
+pub(super) fn depth_allows(ui_depth: Option<f32>, scene_depth: Option<f32>) -> bool {
+    match (ui_depth, scene_depth) {
+        (Some(ui_z), Some(scene_z)) => ui_z <= scene_z + DEPTH_EPSILON,
+        _ => true,
+    }
+}
+
 /// Topmost raycast target at `point` (UI screen pixels, origin bottom-left), honoring clipping,
-/// the Canvas GraphicRaycaster and world-space canvas projection.
+/// the Canvas GraphicRaycaster and world-space canvas projection, but ignoring scene geometry.
 ///
 /// Canvases are tested in reverse draw order: `ScreenSpaceOverlay` above `ScreenSpaceCamera`
 /// above `WorldSpace`. World-space elements are hit only when the layout has camera context and
-/// the camera ray through `point` hits the canvas
-/// plane inside the element's local rectangle and clip bounds. Hit testing does not apply the
-/// opaque depth test used for rendering, so a canvas hidden behind 3D geometry can still receive
-/// pointer events.
+/// the camera ray through `point` hits the canvas plane inside the element's local rectangle and
+/// clip bounds. Use [`hit_test_with_depth`] to skip canvases hidden behind rendered world
+/// surfaces.
 pub fn hit_test(scene: &Scene, layout: &UiLayout, point: Vec2) -> Option<Entity> {
+    hit_test_impl(scene, layout, point, None)
+}
+
+/// Topmost raycast target at `point`, skipping UI hidden behind rendered world surfaces.
+///
+/// `depth` is the render depth buffer in row-major order with the top row first, matching
+/// [`RenderFrame::depth`](crate::render::RenderFrame::depth) and
+/// [`render_ui_with_depth`](crate::ui::render_ui_with_depth). Overlay canvases ignore scene
+/// depth. Camera-space and world-space canvases are skipped when their surface depth lies behind
+/// the stored scene depth at the pointer. Overlapping world-space canvases choose the nearest
+/// surface; equal depths keep draw order. `ScreenSpaceOverlay` above `ScreenSpaceCamera` above
+/// `WorldSpace` still takes priority across canvas classes. When `depth` does not match the
+/// layout screen size, scene depth is ignored.
+pub fn hit_test_with_depth(
+    scene: &Scene,
+    layout: &UiLayout,
+    point: Vec2,
+    depth: &[f32],
+) -> Option<Entity> {
+    hit_test_impl(scene, layout, point, Some(depth))
+}
+
+pub(super) fn hit_test_impl(
+    scene: &Scene,
+    layout: &UiLayout,
+    point: Vec2,
+    depth: Option<&[f32]>,
+) -> Option<Entity> {
     if !point.is_finite() {
         return None;
     }
@@ -156,6 +215,8 @@ pub fn hit_test(scene: &Scene, layout: &UiLayout, point: Vec2) -> Option<Entity>
     {
         return None;
     }
+    let scene_z = depth.and_then(|d| scene_depth_at(layout, point, d));
+    let mut best_world: Option<(Entity, f32)> = None;
     for &entity in layout.order.iter().rev() {
         if !canvas_raycast_enabled(scene, layout, entity) {
             continue;
@@ -163,13 +224,10 @@ pub fn hit_test(scene: &Scene, layout: &UiLayout, point: Vec2) -> Option<Entity>
         let Some(rect) = layout.rects.get(&entity) else {
             continue;
         };
-        let local_point = if layout.is_world_space(entity) {
-            match layout.pointer_to_local(scene, entity, point) {
-                Some(local) => local,
-                None => continue,
-            }
-        } else {
-            point
+        let Some((local_point, ui_depth)) =
+            layout.pointer_to_local_with_depth(scene, entity, point)
+        else {
+            continue;
         };
         if !rect.contains(local_point) {
             continue;
@@ -181,9 +239,32 @@ pub fn hit_test(scene: &Scene, layout: &UiLayout, point: Vec2) -> Option<Entity>
         if !clip.contains(local_point) {
             continue;
         }
-        return Some(entity);
+        if depth.is_none() {
+            return Some(entity);
+        }
+        match layout.canvas_mode_for(entity) {
+            CanvasRenderMode::ScreenSpaceOverlay => return Some(entity),
+            CanvasRenderMode::ScreenSpaceCamera => {
+                if !depth_allows(ui_depth, scene_z) {
+                    continue;
+                }
+                return Some(entity);
+            }
+            CanvasRenderMode::WorldSpace => {
+                if !depth_allows(ui_depth, scene_z) {
+                    continue;
+                }
+                let Some(ui_z) = ui_depth else {
+                    continue;
+                };
+                match best_world {
+                    Some((_, best_z)) if ui_z >= best_z - DEPTH_EPSILON => {}
+                    _ => best_world = Some((entity, ui_z)),
+                }
+            }
+        }
     }
-    None
+    best_world.map(|(entity, _)| entity)
 }
 
 pub(super) fn open_dropdowns(scene: &Scene, layout: &UiLayout) -> Vec<Entity> {

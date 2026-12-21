@@ -328,6 +328,23 @@ impl UiLayout {
         entity: Entity,
         screen_point: Vec2,
     ) -> Option<Vec2> {
+        self.pointer_to_local_with_depth(scene, entity, screen_point)
+            .map(|(local, _)| local)
+    }
+
+    /// Converts a UI screen point into the local layout space of the owning canvas and returns the
+    /// canvas surface's normalized device depth at that point.
+    ///
+    /// Overlay canvases and camera-space canvases without camera context return `None` for the
+    /// depth. `ScreenSpaceCamera` canvases use their `plane_distance`; a plane outside the camera
+    /// near/far range returns `None` because that canvas is not rendered. `WorldSpace` canvases
+    /// return the NDC depth where the camera ray hits the canvas plane.
+    pub fn pointer_to_local_with_depth(
+        &self,
+        scene: &Scene,
+        entity: Entity,
+        screen_point: Vec2,
+    ) -> Option<(Vec2, Option<f32>)> {
         if !screen_point.is_finite() {
             return None;
         }
@@ -337,43 +354,58 @@ impl UiLayout {
             .get(&canvas)
             .copied()
             .unwrap_or(CanvasRenderMode::ScreenSpaceOverlay);
-        if mode != CanvasRenderMode::WorldSpace {
-            return Some(screen_point);
-        }
-        let view = self.camera_view.as_ref()?;
-        let (ray_origin, ray_dir) = view.screen_ray(screen_point)?;
-        let world = scene.world_matrix(canvas);
-        let inv_world = world.inverse()?;
-        let plane_point = world.transform_point(Vec3::ZERO);
-        let mut normal = world.transform_vector(Vec3::FORWARD);
-        if !plane_point.is_finite() || !normal.is_finite() || normal.sqr_magnitude() < 1e-16 {
-            return None;
-        }
-        normal = normal.normalized();
-        let denom = ray_dir.dot(normal);
-        if denom.abs() < 1e-7 {
-            return None;
-        }
-        let t = (plane_point - ray_origin).dot(normal) / denom;
-        if !t.is_finite() || t < -1e-4 {
-            return None;
-        }
-        let hit = ray_origin + ray_dir * t.max(0.0);
-        let clip = view
-            .view_projection
-            .mul_vec4(Vec4::new(hit.x, hit.y, hit.z, 1.0));
-        if !clip.is_finite() || clip.w <= 0.0 {
-            return None;
-        }
-        let ndc_z = clip.z / clip.w;
-        if !(0.0..=1.0).contains(&ndc_z) {
-            return None;
-        }
-        let local = inv_world.transform_point(hit);
-        if local.is_finite() {
-            Some(Vec2::new(local.x, local.y))
-        } else {
-            None
+        match mode {
+            CanvasRenderMode::ScreenSpaceOverlay => Some((screen_point, None)),
+            CanvasRenderMode::ScreenSpaceCamera => {
+                let Some(view) = self.camera_view.as_ref() else {
+                    return Some((screen_point, None));
+                };
+                let plane_distance = scene
+                    .get(canvas)
+                    .and_then(|o| o.get::<Canvas>())
+                    .map(|c| c.effective_plane_distance())
+                    .unwrap_or(100.0);
+                let plane_z = view.plane_ndc_z(plane_distance)?;
+                Some((screen_point, Some(plane_z)))
+            }
+            CanvasRenderMode::WorldSpace => {
+                let view = self.camera_view.as_ref()?;
+                let (ray_origin, ray_dir) = view.screen_ray(screen_point)?;
+                let world = scene.world_matrix(canvas);
+                let inv_world = world.inverse()?;
+                let plane_point = world.transform_point(Vec3::ZERO);
+                let mut normal = world.transform_vector(Vec3::FORWARD);
+                if !plane_point.is_finite() || !normal.is_finite() || normal.sqr_magnitude() < 1e-16
+                {
+                    return None;
+                }
+                normal = normal.normalized();
+                let denom = ray_dir.dot(normal);
+                if denom.abs() < 1e-7 {
+                    return None;
+                }
+                let t = (plane_point - ray_origin).dot(normal) / denom;
+                if !t.is_finite() || t < -1e-4 {
+                    return None;
+                }
+                let hit = ray_origin + ray_dir * t.max(0.0);
+                let clip = view
+                    .view_projection
+                    .mul_vec4(Vec4::new(hit.x, hit.y, hit.z, 1.0));
+                if !clip.is_finite() || clip.w <= 0.0 {
+                    return None;
+                }
+                let ndc_z = clip.z / clip.w;
+                if !(0.0..=1.0).contains(&ndc_z) {
+                    return None;
+                }
+                let local = inv_world.transform_point(hit);
+                if local.is_finite() {
+                    Some((Vec2::new(local.x, local.y), Some(ndc_z)))
+                } else {
+                    None
+                }
+            }
         }
     }
 

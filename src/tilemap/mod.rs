@@ -18,7 +18,7 @@ pub use collision::{point_in_solid_tile, raycast_tilemaps_2d, solid_tile_collide
 pub use components::{TilemapCollider, TilemapRenderer};
 pub use grid::Grid;
 pub use map::Tilemap;
-pub use render::{render_tilemaps, render_tilemaps_for_entity};
+pub use render::{render_tilemaps, render_tilemaps_for_entity, render_tilemaps_with_occlusion};
 pub use tile::{Cell, Tile};
 
 /// Maximum number of cells a single [`Tilemap::fill_rect`] call may create.

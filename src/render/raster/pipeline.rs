@@ -26,18 +26,20 @@ fn finite_or_zero(v: [f32; 3]) -> Rgb {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// One rendered camera frame: the sRGB image, the opaque-geometry depth buffer and render stats.
+/// One rendered camera frame: the sRGB image, the world-surface depth buffer and render stats.
 ///
 /// `depth` has one entry per pixel in row-major order (top row first), matching
 /// [`ImageBuffer::pixels`]. Values are normalized device coordinates in `0.0..=1.0` where `0.0`
-/// is the near plane and `1.0` is the far plane; pixels with no opaque geometry are
-/// `f32::INFINITY`. Transparent objects do not write depth. UI compositors use this buffer to
-/// occlusion-test world-space and camera-plane canvases against opaque 3D geometry.
+/// is the near plane and `1.0` is the far plane; pixels with no drawn geometry are
+/// `f32::INFINITY`. The buffer records the nearest drawn fragment from opaque meshes,
+/// transparent meshes, sprites, lines, trails and particle billboards. Engine tilemap rendering
+/// merges tile surfaces into the same buffer. UI compositors and depth-aware picking use it to
+/// occlusion-test world-space and camera-plane canvases.
 #[derive(Clone, Debug)]
 pub struct RenderFrame {
     /// Final sRGB RGBA image for the camera.
     pub image: ImageBuffer,
-    /// Opaque-geometry depth buffer, row-major, top row first; `INFINITY` means empty.
+    /// World-surface depth buffer, row-major, top row first; `INFINITY` means empty.
     pub depth: Vec<f32>,
     /// Counters collected while rendering this camera frame.
     pub stats: RenderStats,
@@ -137,7 +139,7 @@ pub fn render_scene_frame_with_billboards(
         camera_pos: camera_world.translation_part(),
     };
     let lighting = prepare_lighting(scene, settings, &mut stats, view.camera_pos);
-    let mut frame = Frame::new(width, height);
+    let mut frame = Frame::with_occlusion(width, height);
     let sun = lighting
         .lights
         .iter()
@@ -337,7 +339,7 @@ pub fn render_scene_frame_with_billboards(
     }
     RenderFrame {
         image: out,
-        depth: frame.depth,
+        depth: frame.occlusion,
         stats,
     }
 }

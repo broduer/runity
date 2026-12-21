@@ -1075,3 +1075,60 @@ fn world_canvas_render_clips_to_partial_camera_viewport() {
     }
     assert!(stats.ui_elements >= 1);
 }
+
+#[test]
+fn depth_aware_hit_test_skips_occluded_world_button_and_keeps_overlay() {
+    let mut scene = Scene::new("ui-depth-pick");
+    let camera_entity = add_camera(&mut scene);
+    let camera = scene
+        .get(camera_entity)
+        .unwrap()
+        .get::<Camera>()
+        .unwrap()
+        .clone();
+    let canvas = add_world_canvas(&mut scene, Vec2::new(200.0, 100.0));
+    scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+    let button = add_button(
+        &mut scene,
+        canvas,
+        "World",
+        RectTransform::center(Vec2::new(160.0, 80.0)),
+        Color::RED,
+    );
+    let layout = layout_with(&scene, camera_entity, &camera, SCREEN);
+    assert_eq!(
+        hit_test(&scene, &layout, Vec2::new(200.0, 150.0)),
+        Some(button)
+    );
+
+    // A nearer scene surface at the center hides the button there, but not at its visible edge.
+    let mut depth = vec![f32::INFINITY; 400 * 300];
+    let center_idx = (300 - 150) * 400 + 200;
+    depth[center_idx] = 0.2;
+    assert_eq!(
+        hit_test_with_depth(&scene, &layout, Vec2::new(200.0, 150.0), &depth),
+        None,
+        "button behind a nearer scene surface must not be picked"
+    );
+    assert_eq!(
+        hit_test_with_depth(&scene, &layout, Vec2::new(226.0, 150.0), &depth),
+        Some(button),
+        "unoccluded button edge must still be picked"
+    );
+
+    // Overlay canvases ignore scene depth entirely.
+    let overlay = add_overlay_canvas(&mut scene);
+    let overlay_button = add_button(
+        &mut scene,
+        overlay,
+        "Overlay",
+        RectTransform::center(Vec2::new(160.0, 80.0)),
+        Color::BLUE,
+    );
+    let layout = layout_with(&scene, camera_entity, &camera, SCREEN);
+    assert_eq!(
+        hit_test_with_depth(&scene, &layout, Vec2::new(200.0, 150.0), &depth),
+        Some(overlay_button),
+        "overlay button must ignore scene depth"
+    );
+}
