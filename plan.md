@@ -166,6 +166,7 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 - [x] **Step 2:** Implement clip synth and WAV.
 - [x] **Step 3:** Implement mixer + runtime + engine-facing mix.
 - [x] **Step 4:** Verify with `cargo test --lib audio`.
+- [x] **Step 5:** Add the workspace `audio` crate with `AudioClip` and 8/16-bit mono/stereo WAV load/save, `AudioSource` clip handles and play state, the `AudioEngine` trait with `NullAudioEngine`, an offline `AudioMixer`, tests for malformed headers, looping, pitch, volume, pause/resume, stop and two-source mixing, a README section and the `audio_core` example. Verify with `cargo test -p audio` and `cargo run -p audio --example audio_core`.
 
 ### Task 7: AI — navmesh, agents, obstacles, off-mesh links, behavior trees, steering, perception
 

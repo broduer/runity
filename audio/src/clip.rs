@@ -1,0 +1,184 @@
+//! In-memory PCM clips and clip handles.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::wav::{self, WavError};
+
+/// A shared handle to an [`AudioClip`].
+///
+/// Handles are cheap to clone. An [`AudioSource`](crate::AudioSource) stores an optional handle,
+/// so several sources can play the same clip without copying its samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipHandle(Arc<AudioClip>);
+
+impl ClipHandle {
+    /// Creates a handle that owns `clip`.
+    pub fn new(clip: AudioClip) -> Self {
+        Self(Arc::new(clip))
+    }
+
+    /// Creates a handle from an existing shared clip.
+    pub fn from_arc(clip: Arc<AudioClip>) -> Self {
+        Self(clip)
+    }
+
+    /// Returns the referenced clip.
+    pub fn clip(&self) -> &AudioClip {
+        &self.0
+    }
+
+    /// Returns the number of handles that share this clip, including this one.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+impl From<AudioClip> for ClipHandle {
+    fn from(clip: AudioClip) -> Self {
+        Self::new(clip)
+    }
+}
+
+impl From<Arc<AudioClip>> for ClipHandle {
+    fn from(clip: Arc<AudioClip>) -> Self {
+        Self::from_arc(clip)
+    }
+}
+
+impl AsRef<AudioClip> for ClipHandle {
+    fn as_ref(&self) -> &AudioClip {
+        self.clip()
+    }
+}
+
+/// A PCM clip stored as interleaved 32-bit float samples.
+///
+/// Samples are stored frame by frame: for stereo clips the order is left, right, left, right.
+/// Samples passed to [`AudioClip::new`] are clamped to `-1.0..=1.0` and non-finite values become
+/// `0.0`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioClip {
+    /// Interleaved samples in `-1.0..=1.0`.
+    pub samples: Vec<f32>,
+    /// Sample rate in frames per second (Hz).
+    pub sample_rate: u32,
+    /// Number of interleaved channels (`1` = mono, `2` = stereo).
+    pub channels: u16,
+}
+
+impl AudioClip {
+    /// Creates a clip from interleaved `samples`.
+    ///
+    /// A zero channel count is treated as mono. A trailing partial frame is truncated, and each
+    /// sample is clamped to `-1.0..=1.0`; non-finite samples become `0.0`.
+    pub fn new(mut samples: Vec<f32>, sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.max(1);
+        let channel_count = channels as usize;
+        let complete = samples.len() - samples.len() % channel_count;
+        samples.truncate(complete);
+        for sample in &mut samples {
+            *sample = sanitize_sample(*sample);
+        }
+        Self {
+            samples,
+            sample_rate,
+            channels,
+        }
+    }
+
+    /// Creates a mono clip from interleaved single-channel samples.
+    pub fn mono(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self::new(samples, sample_rate, 1)
+    }
+
+    /// Creates a stereo clip from interleaved left/right samples.
+    pub fn stereo(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self::new(samples, sample_rate, 2)
+    }
+
+    /// Creates a silent clip with `frames` frames at `sample_rate`.
+    pub fn silence(frames: usize, sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.max(1);
+        Self {
+            samples: vec![0.0; frames.saturating_mul(channels as usize)],
+            sample_rate,
+            channels,
+        }
+    }
+
+    /// Alias for [`AudioClip::new`] that emphasizes construction from a sample buffer.
+    pub fn from_samples(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Self {
+        Self::new(samples, sample_rate, channels)
+    }
+
+    /// Number of audio frames (one sample per channel).
+    pub fn frames(&self) -> usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / self.channels as usize
+        }
+    }
+
+    /// Duration in seconds. Returns `0.0` when the clip is empty or its sample rate is zero.
+    pub fn duration(&self) -> f32 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames() as f32 / self.sample_rate as f32
+        }
+    }
+
+    /// Returns `true` when the clip has no frames or a zero sample rate.
+    pub fn is_empty(&self) -> bool {
+        self.frames() == 0 || self.sample_rate == 0
+    }
+
+    /// Returns the sample at `(frame, channel)`, or `0.0` when the index is out of range.
+    pub fn sample(&self, frame: usize, channel: usize) -> f32 {
+        let channels = self.channels.max(1) as usize;
+        if channel >= channels || frame >= self.frames() {
+            return 0.0;
+        }
+        self.samples[frame * channels + channel]
+    }
+
+    /// Converts this clip into a shared [`ClipHandle`].
+    pub fn handle(self) -> ClipHandle {
+        ClipHandle::new(self)
+    }
+
+    /// Decodes a WAV byte buffer into a clip.
+    ///
+    /// The loader accepts uncompressed PCM mono or stereo files with 8-bit unsigned or 16-bit
+    /// signed samples. Malformed headers and unsupported formats return a [`WavError`].
+    pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self, WavError> {
+        wav::decode_wav(bytes)
+    }
+
+    /// Loads and decodes a WAV file from `path`.
+    pub fn load_wav(path: impl AsRef<Path>) -> Result<Self, WavError> {
+        wav::load_wav(path)
+    }
+
+    /// Encodes this clip as a 16-bit PCM WAV buffer.
+    ///
+    /// Only mono and stereo clips with a non-zero sample rate can be encoded.
+    pub fn to_wav_bytes(&self) -> Result<Vec<u8>, WavError> {
+        wav::encode_wav(self)
+    }
+
+    /// Writes this clip to `path` as a 16-bit PCM WAV file.
+    pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<(), WavError> {
+        wav::write_wav(self, path)
+    }
+}
+
+pub(crate) fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}

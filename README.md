@@ -16,9 +16,32 @@ cargo run -- features                   # list feature areas
 cargo run --example hello_runity        # minimal API example
 cargo run --example ecs_game            # staged ECS systems with linked rendering and physics objects
 cargo run --example animated_mesh       # layered imported mesh plus a character walking from ECS-applied root motion, writes target/animated_mesh.png
+cargo run -p audio --example audio_core # WAV round-trip, audio sources, null engine and mixer output
 ```
 
 Open `showcase/index.html` to view the rendered frames, metrics, and artifact list.
+
+## Audio core crate
+
+The workspace member `audio/` is a deterministic, device-free audio core:
+
+- `AudioClip` stores interleaved float samples with a sample rate and channel count, loads and writes 8-bit or 16-bit PCM mono/stereo WAV files, and rejects malformed or unsupported headers.
+- `AudioSource` is a component with a shared `ClipHandle`, volume, pitch, loop flag, play state (`Playing`, `Paused`, `Stopped`), and a playback cursor.
+- `AudioEngine` defines `play`, `pause`, `stop`, `set_volume`, `set_pitch`, and `update(dt)`. `NullAudioEngine` applies these commands in memory with no audio device for headless tests and CI.
+- `AudioMixer` sums playing sources into one interleaved buffer, applies volume and pitch-based playback rate with linear interpolation, wraps looping clips, converts mono/stereo channels and sample rates, and clips the final result to `-1.0..=1.0`.
+
+```rust
+use audio::{AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine};
+
+let clip = AudioClip::mono(vec![0.0, 0.25, 0.5, 0.25], 8_000);
+let mut source = AudioSource::new(clip).with_volume(0.5).with_looping(true);
+let mut engine = NullAudioEngine::new();
+engine.play(&mut source);
+let mut mixer = AudioMixer::new(8_000, 1);
+let samples = mixer.mix(std::slice::from_mut(&mut source), 6);
+```
+
+Run the example with `cargo run -p audio --example audio_core`.
 
 ## API example
 
@@ -115,8 +138,8 @@ Scripts are Rust types implementing `Behaviour` and attached with `engine.add_be
 
 ## Architecture
 
-- Single library crate `runity` (`#![forbid(unsafe_code)]`) plus the `runity` binary.
-- Dependencies: `serde`, `serde_json`, `typetag` only.
+- Workspace with the `runity` library and binary (`#![forbid(unsafe_code)]`) and the standalone `audio` core crate.
+- `runity` runtime dependencies: `serde`, `serde_json`, `typetag` only. The `audio` crate uses only the Rust standard library and is a dev-dependency for README doctests.
 - Components are serializable trait objects stored per object; runtime-only fields use `#[serde(skip)]`.
 - `Engine` orchestrates a deterministic frame: UI events -> lifecycle -> ECS `Init` (once) -> script `Update` -> ECS `Update` -> fixed loop (script `FixedUpdate`, ECS `FixedUpdate`, 3D/2D physics and callbacks) -> animation/timeline -> AI -> particles -> trails -> video -> networking -> coroutines -> offline audio mix -> script `LateUpdate` -> ECS `LateUpdate` -> deferred destroy -> input frame end.
 - `Engine::ecs` is linked to scene objects through `SceneLink` and the core `Transform` component. `Engine::spawn_ecs_object`, `Engine::link_ecs_entity` and `Engine::despawn_ecs_object` manage one-to-one links; `sync_ecs_to_scene` and `sync_scene_to_ecs` run around each ECS stage, after physics and after destruction. Linked scene objects carry `MeshFilter`/`MeshRenderer`, `Rigidbody`, and `Collider` components, so ECS transforms drive rendering and physics and physics poses flow back to ECS transforms. Systems get `EcsTime`, `SceneCommands` and `AnimationCommands` resources: a system can spawn an ECS entity and queue `SceneCommands::spawn` to create a linked scene object with a setup closure for rendering/physics components right after that stage, and can queue `AnimationCommands::play`, `crossfade`, `set_speed`, `stop`, `set_layer_weight`, `set_layer_speed`, `set_layer_enabled`, `set_root_motion`, `reset_root_motion` and `apply_root_motion` for the `Animator` on a linked scene object; the engine applies them after each ECS stage (Init, Update and FixedUpdate commands apply before that frame's animation step, while LateUpdate commands apply after it). `apply_root_motion` consumes the linked animator's accumulated motion, composes its rotation, moves the character through `character_move` with the stage delta time so collisions apply, and updates the linked ECS transform before the following sync. Animation steps evaluate the base clip or controller pose, blend enabled layers in order, and extract/strip root motion when enabled. Despawning a linked ECS entity destroys its scene object, while removing `SceneLink` only unlinks. `EcsWorld::clear` unlinks scene objects without destroying them and lets `Init` run again. `Scene::load`/`Prefab::load` (and `load_scene`/`load_prefab`) resolve `ExternalAnimationClip` JSON paths relative to the scene or prefab file and attach a playing `Animator`; `Engine::update` steps every scene `Animator`.

@@ -1,0 +1,496 @@
+use audio::{
+    decode_wav, encode_wav, load_wav, mix_sources, write_wav, AudioClip, AudioEngine, AudioMixer,
+    AudioSource, NullAudioEngine, PlayState,
+};
+
+fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+    let block_align = channels * (bits / 8);
+    let byte_rate = rate * block_align as u32;
+    let data_len = data.len() as u32;
+    let mut bytes = Vec::with_capacity(44 + data.len());
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&audio_format.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&bits.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.extend_from_slice(data);
+    bytes
+}
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+fn assert_samples(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len(), "sample count");
+    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert!(approx(*a, *e), "sample {index}: got {a}, expected {e}");
+    }
+}
+
+#[test]
+fn clip_constructor_keeps_whole_frames_and_sanitizes_samples() {
+    let clip = AudioClip::new(vec![0.5, -0.5, f32::NAN, 2.0, -2.0], 8_000, 2);
+    assert_eq!(clip.channels, 2);
+    assert_eq!(clip.frames(), 2);
+    assert_eq!(clip.samples, vec![0.5, -0.5, 0.0, 1.0]);
+    assert!(approx(clip.duration(), 2.0 / 8_000.0));
+    assert_eq!(clip.sample(0, 0), 0.5);
+    assert_eq!(clip.sample(1, 1), 1.0);
+    assert_eq!(clip.sample(9, 0), 0.0);
+    assert_eq!(clip.sample(0, 9), 0.0);
+
+    let mono = AudioClip::from_samples(vec![0.25, 0.75], 8_000, 0);
+    assert_eq!(mono.channels, 1);
+    assert_eq!(mono.samples, vec![0.25, 0.75]);
+    assert!(!mono.is_empty());
+    assert!(AudioClip::silence(0, 8_000, 2).is_empty());
+    assert_eq!(AudioClip::silence(3, 8_000, 2).samples.len(), 6);
+    assert!(AudioClip::mono(vec![0.0], 0).is_empty());
+}
+
+#[test]
+fn wav_loader_reads_16_bit_mono_and_stereo() {
+    let mut mono_data = Vec::new();
+    for value in [-32768i16, 0, 16384, 32767] {
+        mono_data.extend_from_slice(&value.to_le_bytes());
+    }
+    let mono = AudioClip::from_wav_bytes(&wav_bytes(1, 1, 8_000, 16, &mono_data)).unwrap();
+    assert_eq!(mono.sample_rate, 8_000);
+    assert_eq!(mono.channels, 1);
+    assert_eq!(mono.frames(), 4);
+    assert_samples(&mono.samples, &[-1.0, 0.0, 0.5, 32767.0 / 32768.0]);
+
+    let mut stereo_data = Vec::new();
+    for value in [1000i16, -1000, 32767, -32768] {
+        stereo_data.extend_from_slice(&value.to_le_bytes());
+    }
+    let stereo = AudioClip::from_wav_bytes(&wav_bytes(1, 2, 44_100, 16, &stereo_data)).unwrap();
+    assert_eq!(stereo.sample_rate, 44_100);
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.frames(), 2);
+    assert!(approx(stereo.sample(0, 0), 1000.0 / 32768.0));
+    assert!(approx(stereo.sample(0, 1), -1000.0 / 32768.0));
+    assert!(approx(stereo.sample(1, 0), 32767.0 / 32768.0));
+    assert_eq!(stereo.sample(1, 1), -1.0);
+}
+
+#[test]
+fn wav_loader_reads_8_bit_mono_and_stereo_and_skips_extra_chunks() {
+    let mono = decode_wav(&wav_bytes(1, 1, 11_025, 8, &[0, 64, 128, 192, 255])).unwrap();
+    assert_eq!(mono.channels, 1);
+    assert_eq!(mono.frames(), 5);
+    assert_samples(&mono.samples, &[-1.0, -0.5, 0.0, 0.5, 127.0 / 128.0]);
+
+    let stereo = AudioClip::from_wav_bytes(&wav_bytes(1, 2, 8_000, 8, &[255, 0, 128, 64])).unwrap();
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.frames(), 2);
+    assert_samples(&stereo.samples, &[127.0 / 128.0, -1.0, 0.0, -0.5]);
+
+    // Insert an odd-sized JUNK chunk before fmt and a LIST chunk between fmt and data.
+    let base = wav_bytes(1, 1, 8_000, 8, &[128, 192]);
+    let fmt_chunk = &base[12..36];
+    let data_chunk = &base[36..];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    let junk_body = b"abc";
+    let list_body = b"INFO";
+    let total = 4 + (8 + 4) + fmt_chunk.len() + (8 + list_body.len()) + data_chunk.len();
+    bytes.extend_from_slice(&(total as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"JUNK");
+    bytes.extend_from_slice(&(junk_body.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(junk_body);
+    bytes.push(0);
+    bytes.extend_from_slice(fmt_chunk);
+    bytes.extend_from_slice(b"LIST");
+    bytes.extend_from_slice(&(list_body.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(list_body);
+    bytes.extend_from_slice(data_chunk);
+    let clip = decode_wav(&bytes).unwrap();
+    assert_eq!(clip.frames(), 2);
+    assert_samples(&clip.samples, &[0.0, 0.5]);
+}
+
+#[test]
+fn wav_loader_rejects_malformed_headers_and_unsupported_formats() {
+    let valid = wav_bytes(1, 1, 8_000, 16, &[0, 0, 0, 0]);
+    assert!(decode_wav(b"RIFF").is_err());
+    assert!(decode_wav(&[]).is_err());
+
+    let mut bad_riff = valid.clone();
+    bad_riff[0..4].copy_from_slice(b"NOPE");
+    assert!(decode_wav(&bad_riff).is_err());
+
+    let mut bad_wave = valid.clone();
+    bad_wave[8..12].copy_from_slice(b"NOPE");
+    assert!(decode_wav(&bad_wave).is_err());
+
+    assert!(decode_wav(&valid[..valid.len() - 1]).is_err());
+    let mut huge_riff = valid.clone();
+    huge_riff[4..8].copy_from_slice(&999_999u32.to_le_bytes());
+    assert!(decode_wav(&huge_riff).is_err());
+
+    // Wrong PCM format, channel count, bits, sample rate, block align, and byte rate.
+    assert!(decode_wav(&wav_bytes(3, 1, 8_000, 16, &[0, 0])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 3, 8_000, 16, &[0; 6])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 1, 8_000, 24, &[0; 3])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 1, 0, 16, &[0, 0])).is_err());
+    let mut bad_align = valid.clone();
+    bad_align[32..34].copy_from_slice(&99u16.to_le_bytes());
+    assert!(decode_wav(&bad_align).is_err());
+    let mut bad_rate = valid.clone();
+    bad_rate[28..32].copy_from_slice(&1u32.to_le_bytes());
+    assert!(decode_wav(&bad_rate).is_err());
+
+    // Missing fmt or data chunks.
+    let mut only_fmt = Vec::new();
+    only_fmt.extend_from_slice(b"RIFF");
+    only_fmt.extend_from_slice(&28u32.to_le_bytes());
+    only_fmt.extend_from_slice(b"WAVE");
+    only_fmt.extend_from_slice(&valid[12..36]);
+    assert!(decode_wav(&only_fmt).is_err());
+
+    let mut only_data = Vec::new();
+    only_data.extend_from_slice(b"RIFF");
+    only_data.extend_from_slice(&20u32.to_le_bytes());
+    only_data.extend_from_slice(b"WAVE");
+    only_data.extend_from_slice(&valid[36..]);
+    assert!(decode_wav(&only_data).is_err());
+
+    // A fmt chunk shorter than 16 bytes and a truncated chunk body.
+    let mut short_fmt = Vec::new();
+    short_fmt.extend_from_slice(b"RIFF");
+    short_fmt.extend_from_slice(&20u32.to_le_bytes());
+    short_fmt.extend_from_slice(b"WAVE");
+    short_fmt.extend_from_slice(b"fmt ");
+    short_fmt.extend_from_slice(&8u32.to_le_bytes());
+    short_fmt.extend_from_slice(&[0; 8]);
+    assert!(decode_wav(&short_fmt).is_err());
+
+    let mut truncated_body = Vec::new();
+    truncated_body.extend_from_slice(b"RIFF");
+    truncated_body.extend_from_slice(&40u32.to_le_bytes());
+    truncated_body.extend_from_slice(b"WAVE");
+    truncated_body.extend_from_slice(b"fmt ");
+    truncated_body.extend_from_slice(&80u32.to_le_bytes());
+    truncated_body.extend_from_slice(&[0; 16]);
+    assert!(decode_wav(&truncated_body).is_err());
+
+    // A stereo 16-bit data chunk with an odd byte count is not a whole frame.
+    assert!(decode_wav(&wav_bytes(1, 2, 8_000, 16, &[0, 0, 0])).is_err());
+
+    assert!(load_wav("/definitely/missing/audio_core_test.wav").is_err());
+}
+
+#[test]
+fn wav_writer_round_trips_and_writes_files() {
+    let mono = AudioClip::mono(vec![0.0, 0.25, -0.5, 1.0], 8_000);
+    let bytes = encode_wav(&mono).unwrap();
+    assert_eq!(bytes.len(), 44 + mono.samples.len() * 2);
+    let decoded = AudioClip::from_wav_bytes(&bytes).unwrap();
+    assert_eq!(decoded.sample_rate, 8_000);
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.frames(), 4);
+    for (actual, expected) in decoded.samples.iter().zip(&mono.samples) {
+        assert!(
+            approx(*actual, *expected),
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    let stereo = AudioClip::stereo(vec![0.5, -0.5, 0.25, -0.25], 22_050);
+    let decoded = stereo.to_wav_bytes().unwrap();
+    let stereo_roundtrip = AudioClip::from_wav_bytes(&decoded).unwrap();
+    assert_eq!(stereo_roundtrip.channels, 2);
+    assert_eq!(stereo_roundtrip.sample_rate, 22_050);
+    for (actual, expected) in stereo_roundtrip.samples.iter().zip(&stereo.samples) {
+        assert!(
+            approx(*actual, *expected),
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    let path = std::env::temp_dir().join(format!("audio_core_wav_test_{}.wav", std::process::id()));
+    write_wav(&mono, &path).unwrap();
+    let loaded = load_wav(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded.channels, 1);
+    assert_eq!(loaded.frames(), 4);
+
+    assert!(encode_wav(&AudioClip::new(vec![0.0; 6], 8_000, 3)).is_err());
+    assert!(encode_wav(&AudioClip::mono(vec![0.0], 0)).is_err());
+}
+
+#[test]
+fn null_engine_tracks_state_and_trait_commands() {
+    let clip = AudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000);
+    let mut source = AudioSource::new(clip);
+    let mut null = NullAudioEngine::new();
+
+    {
+        let engine: &mut dyn AudioEngine = &mut null;
+        engine.play(&mut source);
+        assert_eq!(source.play_state, PlayState::Playing);
+        assert_eq!(source.state(), PlayState::Playing);
+        assert!(source.is_playing());
+
+        source.seek_frames(3.0);
+        engine.pause(&mut source);
+        assert_eq!(source.play_state, PlayState::Paused);
+        assert_eq!(source.cursor_frames(), 3.0);
+        engine.play(&mut source);
+        assert_eq!(source.play_state, PlayState::Playing);
+        assert_eq!(source.cursor_frames(), 3.0, "play resumes a paused source");
+
+        engine.set_volume(&mut source, 0.35);
+        assert_eq!(source.volume, 0.35);
+        engine.set_volume(&mut source, f32::NAN);
+        assert_eq!(source.volume, 0.0);
+        engine.set_volume(&mut source, 99.0);
+        assert_eq!(source.volume, 8.0);
+        engine.set_pitch(&mut source, 2.0);
+        assert_eq!(source.pitch, 2.0);
+        engine.set_pitch(&mut source, 0.0);
+        assert_eq!(source.pitch, 1.0);
+        engine.set_pitch(&mut source, f32::INFINITY);
+        assert_eq!(source.pitch, 1.0);
+
+        engine.update(0.1);
+        engine.update(-1.0);
+        engine.update(f32::NAN);
+        engine.stop(&mut source);
+        assert_eq!(source.play_state, PlayState::Stopped);
+        assert_eq!(source.cursor_frames(), 0.0);
+    }
+
+    assert_eq!(null.updates(), 3);
+    assert_eq!(null.last_delta(), 0.0);
+    assert!((null.elapsed() - 0.1).abs() < 1e-6);
+    assert_eq!(null.play_calls(), 2);
+    assert_eq!(null.pause_calls(), 1);
+    assert_eq!(null.stop_calls(), 1);
+    null.reset();
+    assert_eq!(null.elapsed(), 0.0);
+    assert_eq!(null.updates(), 0);
+    assert_eq!(null.play_calls(), 0);
+}
+
+#[test]
+fn mixer_mixes_two_sources_and_clips_the_sum() {
+    let clip_a = AudioClip::mono(vec![0.4; 4], 8_000);
+    let clip_b = AudioClip::mono(vec![0.3; 4], 8_000);
+    let mut source_a = AudioSource::new(clip_a).with_volume(0.5);
+    let mut source_b = AudioSource::new(clip_b).with_volume(1.0);
+    source_a.play();
+    source_b.play();
+    let mut mixer = AudioMixer::new(8_000, 1);
+    let mut pair = [source_a, source_b];
+
+    let output = mixer.mix(&mut pair, 4);
+    assert_samples(&output, &[0.5; 4]);
+    assert_eq!(pair[0].play_state, PlayState::Stopped);
+    assert_eq!(pair[1].play_state, PlayState::Stopped);
+
+    let output = mixer.mix(&mut pair, 4);
+    assert_samples(&output, &[0.0; 4]);
+
+    // Two loud sources sum above 1.0 and are clipped. The cursor advances while playing.
+    let loud = AudioClip::mono(vec![0.8, -0.8, 0.8, -0.8], 8_000);
+    let mut a = AudioSource::new(loud.clone());
+    let mut b = AudioSource::new(loud);
+    a.play();
+    b.play();
+    let mut loud_pair = [a, b];
+    let clipped = mix_sources(&mut loud_pair, 8_000, 1, 2);
+    assert_samples(&clipped, &[1.0, -1.0]);
+    assert_eq!(loud_pair[0].play_state, PlayState::Playing);
+
+    // Paused and stopped sources contribute silence, and clipping happens after all sources mix.
+    let single = AudioClip::mono(vec![0.6, 0.6], 8_000);
+    let mut paused = AudioSource::new(single.clone());
+    paused.play();
+    paused.pause();
+    let mut stopped = AudioSource::new(single.clone());
+    stopped.stop();
+    let mut playing = AudioSource::new(single);
+    playing.play();
+    let mix = mixer.mix(&mut [paused, stopped, playing], 2);
+    assert_samples(&mix, &[0.6, 0.6]);
+}
+
+#[test]
+fn mixer_applies_volume_and_pitch_playback_rate() {
+    let ramp = AudioClip::mono(vec![0.0, 0.25, 0.5, 0.75], 8_000);
+    let mut mixer = AudioMixer::new(8_000, 1);
+
+    let mut normal = AudioSource::new(ramp.clone());
+    normal.play();
+    let output = mixer.mix(std::slice::from_mut(&mut normal), 4);
+    assert_samples(&output, &[0.0, 0.25, 0.5, 0.75]);
+    assert_eq!(normal.play_state, PlayState::Stopped);
+    assert_eq!(normal.cursor_frames(), 0.0);
+
+    let mut fast = AudioSource::new(ramp.clone()).with_pitch(2.0);
+    fast.play();
+    let output = mixer.mix(std::slice::from_mut(&mut fast), 4);
+    assert_samples(&output, &[0.0, 0.5, 0.0, 0.0]);
+    assert_eq!(fast.play_state, PlayState::Stopped);
+
+    let mut slow = AudioSource::new(ramp.clone()).with_pitch(0.5);
+    slow.play();
+    let output = mixer.mix(std::slice::from_mut(&mut slow), 4);
+    assert_samples(&output, &[0.0, 0.125, 0.25, 0.375]);
+    assert_eq!(slow.play_state, PlayState::Playing);
+    assert!(approx(slow.cursor_frames() as f32, 2.0));
+    let rest = mixer.mix(std::slice::from_mut(&mut slow), 4);
+    assert_samples(&rest, &[0.5, 0.625, 0.75, 0.75]);
+    assert_eq!(slow.play_state, PlayState::Stopped);
+
+    let mut quiet = AudioSource::new(ramp.clone());
+    quiet.set_volume(0.5);
+    quiet.play();
+    let output = mixer.mix(std::slice::from_mut(&mut quiet), 1);
+    assert_samples(&output, &[0.0]);
+    quiet.set_volume(0.25);
+    let output = mixer.mix(std::slice::from_mut(&mut quiet), 1);
+    assert_samples(&output, &[0.0625]);
+
+    // Zero volume still advances the cursor so unmuting resumes at the right position.
+    quiet.set_volume(0.0);
+    let output = mixer.mix(std::slice::from_mut(&mut quiet), 1);
+    assert_samples(&output, &[0.0]);
+    assert!(approx(quiet.cursor_frames() as f32, 3.0));
+    quiet.set_volume(1.0);
+    let output = mixer.mix(std::slice::from_mut(&mut quiet), 1);
+    assert_samples(&output, &[0.75]);
+}
+
+#[test]
+fn mixer_loops_with_wrap_around() {
+    let clip = AudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000);
+    let mut source = AudioSource::new(clip).with_looping(true);
+    source.play();
+    let mut mixer = AudioMixer::new(8_000, 1);
+
+    let output = mixer.mix(std::slice::from_mut(&mut source), 6);
+    assert_samples(&output, &[0.1, 0.2, 0.3, 0.4, 0.1, 0.2]);
+    assert_eq!(source.play_state, PlayState::Playing);
+    assert!((source.cursor_frames() - 2.0).abs() < 1e-6);
+
+    let output = mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&output, &[0.3, 0.4]);
+    assert!((source.cursor_frames() - 0.0).abs() < 1e-6);
+    assert_eq!(source.play_state, PlayState::Playing);
+
+    // Pitch and looping combine: a step of 2.0 visits frames 0 and 2 and wraps back to 0.
+    let mut fast = AudioSource::new(AudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000))
+        .with_looping(true)
+        .with_pitch(2.0);
+    fast.play();
+    let output = mixer.mix(std::slice::from_mut(&mut fast), 4);
+    assert_samples(&output, &[0.1, 0.3, 0.1, 0.3]);
+    assert_eq!(fast.play_state, PlayState::Playing);
+
+    // Fractional pitch interpolates across the loop seam.
+    let mut half = AudioSource::new(AudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000))
+        .with_looping(true)
+        .with_pitch(1.5);
+    half.play();
+    let output = mixer.mix(std::slice::from_mut(&mut half), 4);
+    assert_samples(&output, &[0.1, 0.25, 0.4, 0.15]);
+    assert_eq!(half.play_state, PlayState::Playing);
+}
+
+#[test]
+fn mixer_pause_resume_and_stop_control_playback() {
+    let clip = AudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000);
+    let mut source = AudioSource::new(clip);
+    let mut engine = NullAudioEngine::new();
+    let mut mixer = AudioMixer::new(8_000, 1);
+
+    engine.play(&mut source);
+    let first = mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&first, &[0.1, 0.2]);
+    assert!(approx(source.cursor_frames() as f32, 2.0));
+
+    engine.pause(&mut source);
+    let paused = mixer.mix(std::slice::from_mut(&mut source), 3);
+    assert_samples(&paused, &[0.0, 0.0, 0.0]);
+    assert_eq!(source.play_state, PlayState::Paused);
+    assert!(
+        approx(source.cursor_frames() as f32, 2.0),
+        "pause keeps the cursor"
+    );
+
+    engine.play(&mut source);
+    assert_eq!(source.play_state, PlayState::Playing);
+    let resumed = mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&resumed, &[0.3, 0.4]);
+    assert_eq!(
+        source.play_state,
+        PlayState::Stopped,
+        "non-looping clip ends"
+    );
+
+    engine.play(&mut source);
+    assert_eq!(
+        source.cursor_frames(),
+        0.0,
+        "play restarts a stopped source"
+    );
+    let restarted = mixer.mix(std::slice::from_mut(&mut source), 1);
+    assert_samples(&restarted, &[0.1]);
+    engine.stop(&mut source);
+    assert_eq!(source.play_state, PlayState::Stopped);
+    assert_eq!(source.cursor_frames(), 0.0);
+    let stopped = mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&stopped, &[0.0, 0.0]);
+}
+
+#[test]
+fn mixer_converts_channels_and_sample_rates() {
+    let stereo = AudioClip::stereo(vec![0.2, 0.4, 0.6, 0.8], 8_000);
+    let mut source = AudioSource::new(stereo.clone());
+    source.play();
+    let mut stereo_mixer = AudioMixer::new(8_000, 2);
+    let output = stereo_mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&output, &[0.2, 0.4, 0.6, 0.8]);
+
+    let mut mono_source = AudioSource::new(AudioClip::mono(vec![0.5, -0.5], 8_000));
+    mono_source.play();
+    let output = stereo_mixer.mix(std::slice::from_mut(&mut mono_source), 2);
+    assert_samples(&output, &[0.5, 0.5, -0.5, -0.5]);
+
+    let mut stereo_source = AudioSource::new(stereo);
+    stereo_source.play();
+    let mut mono_mixer = AudioMixer::new(8_000, 1);
+    let output = mono_mixer.mix(std::slice::from_mut(&mut stereo_source), 2);
+    assert_samples(&output, &[0.3, 0.7]);
+
+    // Clip rate 4000 Hz mixed at 8000 Hz advances half a clip frame per output frame.
+    let low_rate = AudioClip::mono(vec![0.2, 0.4, 0.8, 1.0], 4_000);
+    let mut source = AudioSource::new(low_rate);
+    source.play();
+    let mut mixer = AudioMixer::new(8_000, 1);
+    let output = mixer.mix(std::slice::from_mut(&mut source), 2);
+    assert_samples(&output, &[0.2, 0.3]);
+    assert!(approx(source.cursor_frames() as f32, 1.0));
+    assert_eq!(source.play_state, PlayState::Playing);
+
+    let mut timed = AudioSource::new(AudioClip::mono(vec![0.2; 8], 8_000));
+    timed.play();
+    let output = mono_mixer.mix_for(std::slice::from_mut(&mut timed), 0.001);
+    assert_samples(&output, &[0.2; 8]);
+    assert!(mono_mixer
+        .mix_for(std::slice::from_mut(&mut timed), 0.0)
+        .is_empty());
+}

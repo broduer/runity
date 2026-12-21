@@ -1,0 +1,13 @@
+[package]
+name = "audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic headless audio core for Runity"
+repository = "https://github.com/broduer/runity"
+
+[lib]
+name = "audio"
+path = "src/lib.rs"
+
+[dependencies]
