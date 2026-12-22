@@ -6,7 +6,7 @@ use crate::ai;
 use crate::animation::commands::AnimationCommand;
 use crate::animation::{self, AnimationCommands, AnimationEvent, Animator};
 use crate::assets::AssetDatabase;
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, SceneAudioBackend, SceneAudioEngine};
 use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, LogBuffer, PlayerPrefs,
     Prefab, Scene, Time, Transform,
@@ -233,8 +233,19 @@ pub struct Engine {
     pub events: EventBus,
     /// Engine-owned deterministic random number generator.
     pub rng: Rng,
-    /// Offline audio engine with audio sources and mixing state.
+    /// Built-in offline audio engine with audio sources and mixing state. It renders scene
+    /// sources during [`Engine::update`] when [`Engine::audio_backend`] is
+    /// [`SceneAudioBackend::Builtin`].
     pub audio: AudioEngine,
+    /// Scene playback engine backed by the deterministic `audio` core crate. It renders scene
+    /// sources during [`Engine::update`] when [`Engine::audio_backend`] is
+    /// [`SceneAudioBackend::Core`].
+    pub scene_audio: SceneAudioEngine,
+    /// Selects which audio engine renders active scene
+    /// [`AudioSource`](crate::audio::AudioSource) components during [`Engine::update`].
+    /// Defaults to [`SceneAudioBackend::Builtin`]; set it to [`SceneAudioBackend::Core`] to play
+    /// scenes through the `audio` core crate.
+    pub audio_backend: SceneAudioBackend,
     /// Lighting, sky, fog, shadow and post-processing settings used by [`Engine::render`].
     pub render_settings: RenderSettings,
     /// Settings for fixed-step 3D physics (gravity, solver iterations and sleeping).
@@ -304,6 +315,8 @@ impl Engine {
             events: EventBus::new(),
             rng: Rng::new(0x5255_4E49_5459_0001),
             audio: AudioEngine::default(),
+            scene_audio: SceneAudioEngine::default(),
+            audio_backend: SceneAudioBackend::Builtin,
             render_settings: RenderSettings::default(),
             physics_settings: PhysicsSettings::default(),
             physics2d_settings: Physics2DSettings::default(),
@@ -1117,7 +1130,8 @@ impl Engine {
     /// Order: UI events -> lifecycle (Awake/OnEnable/Start) -> ECS Init (first frame only) ->
     /// script Update -> ECS Update -> fixed loop (script FixedUpdate, ECS FixedUpdate, physics,
     /// collision callbacks) -> animation/timeline -> AI -> particles -> trails -> video ->
-    /// network -> coroutines -> audio mix -> script LateUpdate -> ECS LateUpdate -> deferred
+    /// network -> coroutines -> scene audio mix (built-in engine or core bridge) -> script
+    /// LateUpdate -> ECS LateUpdate -> deferred
     /// destroy -> input end. Scene transforms and linked ECS [`Transform`] components sync
     /// before and after each ECS stage, and after physics and destruction.
     pub fn update(&mut self, dt: f32) {
@@ -1290,8 +1304,15 @@ impl Engine {
         // Coroutines.
         self.step_coroutines(scaled_dt);
 
-        // Offline audio mix.
-        self.audio.mix(&mut self.scene, scaled_dt);
+        // Scene audio mix through the selected backend.
+        match self.audio_backend {
+            SceneAudioBackend::Builtin => {
+                self.audio.mix(&mut self.scene, scaled_dt);
+            }
+            SceneAudioBackend::Core => {
+                self.scene_audio.mix(&mut self.scene, scaled_dt);
+            }
+        }
 
         // LateUpdate.
         for entity in self.script_entities() {

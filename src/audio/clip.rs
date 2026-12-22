@@ -519,6 +519,21 @@ impl AudioClip {
         }
         Ok(clip)
     }
+
+    /// Converts this clip into a clip of the standalone `audio` core crate.
+    ///
+    /// Samples are copied and sanitized as in [`AudioClip::new`]. The core clip has no display
+    /// name.
+    pub fn to_core(&self) -> ::audio::AudioClip {
+        ::audio::AudioClip::new(self.samples.clone(), self.sample_rate, self.channels)
+    }
+
+    /// Creates a Runity clip from a clip of the standalone `audio` core crate.
+    ///
+    /// Samples are copied and sanitized as in [`AudioClip::new`].
+    pub fn from_core(name: impl Into<String>, clip: &::audio::AudioClip) -> Self {
+        Self::new(name, clip.sample_rate, clip.channels, clip.samples.clone())
+    }
 }
 
 fn duration_frames(duration: f32, sample_rate: u32) -> usize {

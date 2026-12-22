@@ -6,7 +6,7 @@
 
 **Architecture:** A single Rust library crate `runity` plus the `runity` CLI binary. Modules mirror Unity namespaces (`core`, `render`, `physics`, `animation`, `audio`, `ai`, `particles`, `ui`, `tilemap`, `terrain`, `ecs`, `assets`, `networking`, `video`, `services`, `editor`). `Engine` owns the `Scene`, runtime services, script lifecycle, coroutines, physics state, UI state, audio engine, and network runtime. Components are serializable trait objects (`Box<dyn Component>`) attached to `GameObject`s. Rendering and audio are deterministic CPU implementations so tests and the showcase run headless. The CLI exposes project scaffolding, playback/render, feature listing, and a scriptable terminal editor.
 
-**Tech Stack:** Rust 2021 (stable, tested with 1.100.1), `serde` 1 (derive), `serde_json` 1, `typetag` 0.2. No GPU, windowing, or audio-device dependency. PNG and WAV are encoded by built-in encoders.
+**Tech Stack:** Rust 2021 (stable, tested with 1.100.1), `serde` 1 (derive), `serde_json` 1, `typetag` 0.2, and the local workspace `audio` core crate (standard library only). No GPU, windowing, or audio-device dependency. PNG and WAV are encoded by built-in encoders.
 
 **Spec:** This document (the original `plan.md` was empty; this plan is the agreed design and task list).
 
@@ -25,7 +25,7 @@ No claim is made of binary compatibility with Unity assets, C# scripts, or `.uni
 ## Global Constraints
 
 - Crate name `runity`, edition 2021, version `0.1.0`, license MIT.
-- Only dependencies: `serde` (derive), `serde_json`, `typetag`. No `unsafe` code in the crate (`#![forbid(unsafe_code)]`).
+- Only dependencies: `serde` (derive), `serde_json`, `typetag`, and the local workspace `audio` core crate (standard library only). No `unsafe` code in the crate (`#![forbid(unsafe_code)]`).
 - Deterministic behavior for identical inputs: seeded RNG, fixed-step physics, deterministic renderer and audio mixer.
 - All built-in components are `Clone + Serialize + Deserialize + Debug`; runtime-only fields use `#[serde(skip)]` and recreate safely after load.
 - World math follows Unity conventions: left-handed, Y up, Z forward, degrees for Euler angles, Euler order ZXY (Z, then X, then Y), quaternions stored `(x, y, z, w)`.
@@ -45,7 +45,7 @@ No claim is made of binary compatibility with Unity assets, C# scripts, or `.uni
 | 3D physics: Rigidbody, Sphere/Box/Capsule/Plane/Mesh colliders, triggers, contacts, Spring/Distance/Fixed/Hinge joints, raycast, spherecast, overlap, CharacterController | `physics` | Implemented (deterministic sweep-and-prune broad phase, sequential-impulse solver with angular inertia, 15-axis box SAT, closest-point capsule-box contacts, triangle mesh contacts for primitives and up-to-four-point mesh-mesh contact manifolds, terrain rotated-footprint contact manifolds, breakable/filtered orientation-aligning joints and sleep delay) |
 | 2D physics: Rigidbody2D, Circle/Box colliders, triggers, raycast, overlaps, tilemap ground | `physics` | Implemented (deterministic sweep-and-prune broad phase) |
 | AnimationCurve, AnimationClip, AnimatorController state machines, parameters, triggers, crossfade, events, Timeline/PlayableDirector, two-bone IK | `animation` | Implemented (PlayableDirector play-on-awake supported) |
-| AudioClip, AudioSource, AudioListener, AudioMixer buses/effects, synthesis, spatial attenuation, WAV I/O | `audio` | Implemented (offline mixer) |
+| AudioClip, AudioSource, AudioListener, AudioMixer buses/effects, synthesis, spatial attenuation, WAV I/O, scene bridge to the `audio` core crate | `audio` | Implemented (offline mixer and `audio` core bridge) |
 | NavMesh, NavMeshSurface, NavMeshAgent, NavMeshObstacle, OffMeshLink, behavior trees, steering, perception | `ai` | Implemented (transform-aware terrain sampling, layered height-aware scene/auto baking with stacked overhang surfaces and headroom, agent-height filtering, vertical-extent-aware rotated carving, per-agent clearance) |
 | ParticleSystem, bursts, shapes, gradients, size curves, billboard rendering, LineRenderer, TrailRenderer | `particles`, `render` | Implemented (automatic trail emission/ageing integrated in Engine) |
 | Canvas, RectTransform, anchors, layout groups, fitters, Image/RawImage/Text, Button, Toggle, Slider, Scrollbar, ScrollRect, InputField, Dropdown, Mask/RectMask2D, UI events | `ui` | Implemented (overlay, camera-viewport `ScreenSpaceCamera` canvases honoring `plane_distance`, and projected world-space canvases; camera-space and world-space UI are depth-tested and depth-picked against world surfaces, including tilemaps and transparent geometry; overlapping world-space canvases compare depth) |
@@ -157,16 +157,17 @@ Inputs/conditions most likely to break and their required behavior (each is pinn
 ### Task 6: Audio clip synthesis, mixer, runtime, WAV
 
 **Files:**
-- Create: `src/audio/mod.rs`, `clip.rs`, `mixer.rs`, `runtime/` (submodules)
+- Create: `src/audio/mod.rs`, `clip.rs`, `mixer.rs`, `runtime/` (submodules), `scene.rs`
 
 **Interfaces:**
-- `AudioClip` (PCM f32 interleaved, duration, sample, synth generators: sine/square/saw/triangle/noise/ADSR, mix, WAV encode/decode), `AudioSource` component, `AudioListener` component, `AudioMixer`/`MixerBus`/`BusEffect` (low-pass, high-pass, distortion, mute/volume dB), `AudioEngine` (`mix(scene, dt)`, `take_buffer`, `render_to_wav`, one-shots, spatial attenuation from listener, loop, pitch resampling).
+- `AudioClip` (PCM f32 interleaved, duration, sample, synth generators: sine/square/saw/triangle/noise/ADSR, mix, WAV encode/decode, `to_core`/`from_core`), `AudioSource` component, `AudioListener` component, `AudioMixer`/`MixerBus`/`BusEffect` (low-pass, high-pass, distortion, mute/volume dB), `AudioEngine` (`mix(scene, dt)`, `take_buffer`, `render_to_wav`, one-shots, spatial attenuation from listener, loop, pitch resampling), `SceneAudioEngine`/`SceneAudioBackend` scene playback bridge over the `audio` core crate (`mix`, `play`/`pause`/`stop`/`set_volume`/`set_pitch` through the core `AudioEngine` trait backend, core `AudioMixer` rendering, offline `render_to_buffer`/WAV bounce, `CoreAudio*` re-exports).
 
 - [x] **Step 1:** Tests: WAV round-trip and malformed header rejection; sine peak/frequency sanity; source plays, loops, stops; mixer dB/mute; spatial falloff; offline render to WAV; pitch changes duration.
 - [x] **Step 2:** Implement clip synth and WAV.
 - [x] **Step 3:** Implement mixer + runtime + engine-facing mix.
 - [x] **Step 4:** Verify with `cargo test --lib audio`.
 - [x] **Step 5:** Add the workspace `audio` crate with `AudioClip` and 8/16-bit mono/stereo WAV load/save, `AudioSource` clip handles and play state, the `AudioEngine` trait with `NullAudioEngine`, an offline `AudioMixer`, tests for malformed headers, looping, pitch, volume, pause/resume, stop and two-source mixing, a README section and the `audio_core` example. Verify with `cargo test -p audio` and `cargo run -p audio --example audio_core`.
+- [x] **Step 6:** Connect the `audio` crate to `runity` scene playback with `SceneAudioEngine`, core clip conversions and `CoreAudio*` re-exports, scene command methods through a core `AudioEngine` trait backend, core `AudioMixer` rendering and offline bounce, the opt-in `SceneAudioBackend::Core` backend in `Engine::update`, README and plan docs, and tests for clip conversion, scene mixing and clipping, looping, pitch/volume, skipped sources, transport commands, finish/restart, clip cache refresh, offline rendering and engine integration. Verify with `cargo test` and strict workspace docs.
 
 ### Task 7: AI — navmesh, agents, obstacles, off-mesh links, behavior trees, steering, perception
 

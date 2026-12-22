@@ -23,8 +23,6 @@ path = "src/bin/runity/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 typetag = "0.2"
-
-[dev-dependencies]
 audio = { path = "audio" }
 
 [profile.release]

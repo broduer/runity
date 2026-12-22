@@ -1,16 +1,25 @@
-//! Audio: clips and synthesis, WAV I/O, mixer buses/effects, and the offline/streaming audio engine.
+//! Audio: clips and synthesis, WAV I/O, mixer buses/effects, the offline/streaming audio engine,
+//! and scene playback backed by the standalone `audio` core crate.
 //!
 //! Runtime playback is an offline mixer: the host calls [`AudioEngine::mix`] each frame and
 //! drains interleaved samples with [`AudioEngine::take_buffer`], or bounces deterministically
-//! to WAV with [`AudioEngine::render_to_wav`]. No audio device is required.
+//! to WAV with [`AudioEngine::render_to_wav`]. No audio device is required. [`SceneAudioEngine`]
+//! offers a scene-driven playback path through the `audio` crate's [`CoreAudioSource`],
+//! [`CoreAudioEngine`] trait and [`CoreAudioMixer`].
 
 mod clip;
 mod mixer;
 mod runtime;
+mod scene;
 
+pub use ::audio::{
+    AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer,
+    AudioSource as CoreAudioSource, ClipHandle, NullAudioEngine, PlayState,
+};
 pub use clip::{adsr_envelope, mix_clips, AudioClip, Waveform};
 pub use mixer::{
     db_to_linear, linear_to_db, process_bus, AudioMixer, BusEffect, BusState, MixerBus,
     MixerRuntime,
 };
 pub use runtime::{AudioEngine, AudioListener, AudioSource, OneShot};
+pub use scene::{SceneAudioBackend, SceneAudioEngine};
