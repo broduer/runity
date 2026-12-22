@@ -25,22 +25,83 @@ struct ClipIdentity {
     len: usize,
     sample_rate: u32,
     channels: u16,
+    probe: [u32; 3],
 }
 
 impl ClipIdentity {
     fn new(clip: &AudioClip) -> Self {
+        let channels = clip.channels.max(1);
+        let channel_count = channels as usize;
+        let len = clip.samples.len() - clip.samples.len() % channel_count;
+        let samples = &clip.samples[..len];
         Self {
             ptr: clip.samples.as_ptr() as usize,
-            len: clip.samples.len(),
+            len,
             sample_rate: clip.sample_rate,
-            channels: clip.channels,
+            channels,
+            probe: [
+                probe_sample(samples.first()),
+                probe_sample(samples.get(len / 2)),
+                probe_sample(samples.last()),
+            ],
         }
+    }
+}
+
+fn probe_sample(sample: Option<&f32>) -> u32 {
+    match sample {
+        Some(sample) if sample.is_finite() => sample.clamp(-1.0, 1.0).to_bits(),
+        _ => 0.0_f32.to_bits(),
     }
 }
 
 struct CachedClip {
     identity: ClipIdentity,
     handle: ClipHandle,
+}
+
+#[derive(Default)]
+struct ClipCache {
+    clips: BTreeMap<Entity, CachedClip>,
+}
+
+impl ClipCache {
+    fn handle(&mut self, entity: Entity, clip: &AudioClip) -> ClipHandle {
+        let identity = ClipIdentity::new(clip);
+        if let Some(cached) = self.clips.get(&entity) {
+            if cached.identity == identity {
+                return cached.handle.clone();
+            }
+        }
+        let handle = ClipHandle::new(clip.to_core());
+        self.clips.insert(
+            entity,
+            CachedClip {
+                identity,
+                handle: handle.clone(),
+            },
+        );
+        handle
+    }
+
+    fn prune(&mut self, scene: &Scene) {
+        self.clips.retain(|entity, _| {
+            scene
+                .get(*entity)
+                .and_then(|obj| obj.get::<AudioSource>())
+                .and_then(|src| src.clip.as_ref())
+                .map(|clip| !clip.is_empty())
+                .unwrap_or(false)
+        });
+    }
+
+    fn refresh(&mut self, entity: Entity) -> bool {
+        self.clips.remove(&entity).is_some()
+    }
+
+    fn refresh_all(&mut self) {
+        self.clips.clear();
+    }
 }
 
 /// Selects which engine renders active scene [`AudioSource`] components during
@@ -65,9 +126,10 @@ pub enum SceneAudioBackend {
 /// pitch, looping, clip, play state and cursor, and the bridge writes advanced cursors and
 /// finished state back after every mix. Clips convert once and cache per entity, and every
 /// voice references its clip through a shared [`ClipHandle`]. The cache checks a cheap clip
-/// identity (sample-buffer pointer, sample count, sample rate and channel count), so replacing
-/// a clip or its sample buffer refreshes it automatically. After editing samples in place,
-/// call [`Self::refresh_clip`] or [`Self::refresh_clips`].
+/// identity (sample-buffer pointer, effective sample count, sample rate, channel count and the
+/// first, middle and last samples), so most replacements refresh automatically. Call
+/// [`Self::refresh_clip`] or [`Self::refresh_clips`] after editing samples in place or when a
+/// replacement is not detected.
 ///
 /// [`Self::play`], [`Self::pause`], [`Self::stop`], [`Self::set_volume`] and [`Self::set_pitch`]
 /// apply commands through the configured core [`CoreAudioEngine`] backend (a
@@ -83,7 +145,7 @@ pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     backend: B,
     buffer: Vec<f32>,
     buffer_format: (u32, u16),
-    clips: BTreeMap<Entity, CachedClip>,
+    clips: ClipCache,
 }
 
 impl Default for SceneAudioEngine {
@@ -105,7 +167,7 @@ impl SceneAudioEngine<NullAudioEngine> {
             mixer,
             backend: NullAudioEngine::new(),
             buffer: Vec::new(),
-            clips: BTreeMap::new(),
+            clips: ClipCache::default(),
         }
     }
 }
@@ -179,19 +241,18 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
 
     /// Drops every cached core clip so the next mix or transport command converts scene clips
     /// again. Call this after editing clip samples in place through the scene component's
-    /// public fields. Replacing a clip or its sample buffer is detected automatically.
+    /// public fields, or when a replacement reuses the old clip identity.
     pub fn refresh_clips(&mut self) {
-        self.clips.clear();
+        self.clips.refresh_all();
     }
 
     /// Drops the cached core clip for `entity` so the next mix or transport command converts
     /// its scene clip again. Returns `true` when a cached clip existed.
     ///
-    /// Replacing a clip or changing its sample buffer, sample count, sample rate or channel
-    /// count is detected automatically. Call this method after editing the clip's samples in
-    /// place, or call [`Self::refresh_clips`] for every entity.
+    /// Call this after editing the clip's samples in place or when a replacement reuses the
+    /// old clip identity, or call [`Self::refresh_clips`] for every entity.
     pub fn refresh_clip(&mut self, entity: Entity) -> bool {
-        self.clips.remove(&entity).is_some()
+        self.clips.refresh(entity)
     }
 
     /// Starts or resumes the scene source on `entity` through the core [`CoreAudioEngine`]
@@ -386,7 +447,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 entity_ids.push(entity);
             }
         });
-        self.prune_clip_cache(scene);
+        self.clips.prune(scene);
 
         let mut voice_entities: Vec<Entity> = Vec::new();
         let mut voices: Vec<CoreAudioSource> = Vec::new();
@@ -440,17 +501,6 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         }
     }
 
-    fn prune_clip_cache(&mut self, scene: &Scene) {
-        self.clips.retain(|entity, _| {
-            scene
-                .get(*entity)
-                .and_then(|obj| obj.get::<AudioSource>())
-                .and_then(|src| src.clip.as_ref())
-                .map(|clip| !clip.is_empty())
-                .unwrap_or(false)
-        });
-    }
-
     fn with_voice(
         &mut self,
         scene: &mut Scene,
@@ -475,7 +525,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         };
         match src.clip.as_ref().filter(|clip| !clip.is_empty()) {
             Some(clip) => {
-                let handle = self.clip_handle(entity, clip);
+                let handle = self.clips.handle(entity, clip);
                 let mut voice = CoreAudioSource::new(handle);
                 voice.set_volume(src.volume);
                 voice.set_pitch(src.pitch);
@@ -509,24 +559,6 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 voice
             }
         }
-    }
-
-    fn clip_handle(&mut self, entity: Entity, clip: &AudioClip) -> ClipHandle {
-        let identity = ClipIdentity::new(clip);
-        if let Some(cached) = self.clips.get(&entity) {
-            if cached.identity == identity {
-                return cached.handle.clone();
-            }
-        }
-        let handle = ClipHandle::new(clip.to_core());
-        self.clips.insert(
-            entity,
-            CachedClip {
-                identity,
-                handle: handle.clone(),
-            },
-        );
-        handle
     }
 }
 
