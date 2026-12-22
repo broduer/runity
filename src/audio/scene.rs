@@ -45,14 +45,17 @@ pub enum SceneAudioBackend {
 /// [`Self::play`], [`Self::pause`], [`Self::stop`], [`Self::set_volume`] and [`Self::set_pitch`]
 /// apply commands through the configured core [`CoreAudioEngine`] backend (a
 /// [`NullAudioEngine`] by default). [`Self::mix`] advances the backend clock and renders
-/// `dt` seconds through the core [`CoreAudioMixer`].
+/// `dt` seconds through the core [`CoreAudioMixer`]. The backend type parameter defaults to
+/// [`NullAudioEngine`]; use [`Self::with_backend`] to install another engine, then inspect it
+/// with [`Self::backend`] or [`Self::backend_mut`].
 ///
 /// The core mixer handles volume, pitch resampling, looping and mono/stereo conversion, but
 /// not spatial attenuation or panning, mixer buses or bus effects.
-pub struct SceneAudioEngine {
+pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     mixer: CoreAudioMixer,
-    backend: Box<dyn CoreAudioEngine>,
+    backend: B,
     buffer: Vec<f32>,
+    buffer_format: (u32, u16),
     clips: BTreeMap<Entity, ClipHandle>,
 }
 
@@ -62,28 +65,47 @@ impl Default for SceneAudioEngine {
     }
 }
 
-impl SceneAudioEngine {
+impl SceneAudioEngine<NullAudioEngine> {
     /// Creates an engine with output `sample_rate` and `channels`, and a [`NullAudioEngine`]
     /// backend.
     ///
     /// A zero sample rate becomes `1` and channels clamp to mono or stereo (`1..=2`), matching
     /// the core mixer.
     pub fn new(sample_rate: u32, channels: u16) -> Self {
+        let mixer = CoreAudioMixer::new(sample_rate, channels);
         Self {
-            mixer: CoreAudioMixer::new(sample_rate, channels),
-            backend: Box::new(NullAudioEngine::new()),
+            buffer_format: (mixer.sample_rate, mixer.channels),
+            mixer,
+            backend: NullAudioEngine::new(),
             buffer: Vec::new(),
             clips: BTreeMap::new(),
         }
     }
+}
 
+impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// Replaces the core backend that receives transport and parameter commands.
     ///
     /// Mixing always uses the engine's core mixer, so the backend does not have to render
-    /// samples or open an audio device.
-    pub fn with_backend<E: CoreAudioEngine + 'static>(mut self, backend: E) -> Self {
-        self.backend = Box::new(backend);
-        self
+    /// samples or open an audio device. Already buffered samples are kept.
+    pub fn with_backend<E: CoreAudioEngine>(self, backend: E) -> SceneAudioEngine<E> {
+        SceneAudioEngine {
+            mixer: self.mixer,
+            backend,
+            buffer: self.buffer,
+            buffer_format: self.buffer_format,
+            clips: self.clips,
+        }
+    }
+
+    /// Borrows the core backend that receives transport, parameter and clock updates.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Mutably borrows the core backend that receives transport, parameter and clock updates.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     /// Borrows the core mixer that determines the output sample rate and channel count.
@@ -92,7 +114,8 @@ impl SceneAudioEngine {
     }
 
     /// Mutably borrows the core mixer. The engine applies the effective output sample rate and
-    /// channel count from the mixer on the next mix.
+    /// channel count from the mixer on the next mix. If the format changes while frames are
+    /// buffered, the next mix clears the old-format buffer before it appends samples.
     pub fn mixer_mut(&mut self) -> &mut CoreAudioMixer {
         &mut self.mixer
     }
@@ -117,9 +140,14 @@ impl SceneAudioEngine {
         self.buffer.clear();
     }
 
-    /// Number of frames currently waiting in the output buffer.
+    /// Number of frames currently waiting in the output buffer, using the channel count of the
+    /// buffered format.
     pub fn buffered_frames(&self) -> usize {
-        self.buffer.len() / self.channels() as usize
+        if self.buffer.is_empty() {
+            0
+        } else {
+            self.buffer.len() / self.buffer_format.1.max(1) as usize
+        }
     }
 
     /// Starts or resumes the scene source on `entity` through the core [`CoreAudioEngine`]
@@ -129,31 +157,29 @@ impl SceneAudioEngine {
     /// cursor) resumes from its cursor. The resulting play state and cursor are written back
     /// to the scene component. Returns `false` when `entity` or its [`AudioSource`] is missing.
     pub fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(mut voice) = self.read_voice(scene, entity) else {
+        let Some(voice) = self.with_voice(scene, entity, |engine, voice| engine.play(voice)) else {
             return false;
         };
-        self.backend.play(&mut voice);
-        self.write_back(scene, entity, &voice)
+        write_back(scene, entity, &voice)
     }
 
     /// Pauses the scene source on `entity` through the core [`CoreAudioEngine`] backend,
     /// keeping its playback cursor. Returns `false` when the entity or source is missing.
     pub fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(mut voice) = self.read_voice(scene, entity) else {
+        let Some(voice) = self.with_voice(scene, entity, |engine, voice| engine.pause(voice))
+        else {
             return false;
         };
-        self.backend.pause(&mut voice);
-        self.write_back(scene, entity, &voice)
+        write_back(scene, entity, &voice)
     }
 
     /// Stops the scene source on `entity` through the core [`CoreAudioEngine`] backend and
     /// resets its cursor to frame zero. Returns `false` when the entity or source is missing.
     pub fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(mut voice) = self.read_voice(scene, entity) else {
+        let Some(voice) = self.with_voice(scene, entity, |engine, voice| engine.stop(voice)) else {
             return false;
         };
-        self.backend.stop(&mut voice);
-        self.write_back(scene, entity, &voice)
+        write_back(scene, entity, &voice)
     }
 
     /// Sets the linear volume of the scene source on `entity` through the core
@@ -162,10 +188,11 @@ impl SceneAudioEngine {
     /// The sanitized core value (`0.0..=8.0`; non-finite values become `0.0`) is written back to
     /// the scene component. Returns `false` when the entity or source is missing.
     pub fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool {
-        let Some(mut voice) = self.read_voice(scene, entity) else {
+        let Some(voice) = self.with_voice(scene, entity, |engine, voice| {
+            engine.set_volume(voice, volume)
+        }) else {
             return false;
         };
-        self.backend.set_volume(&mut voice, volume);
         let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
@@ -180,10 +207,11 @@ impl SceneAudioEngine {
     /// is written back to the scene component. Returns `false` when the entity or source is
     /// missing.
     pub fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool {
-        let Some(mut voice) = self.read_voice(scene, entity) else {
+        let Some(voice) = self.with_voice(scene, entity, |engine, voice| {
+            engine.set_pitch(voice, pitch)
+        }) else {
             return false;
         };
-        self.backend.set_pitch(&mut voice, pitch);
         let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
@@ -198,7 +226,9 @@ impl SceneAudioEngine {
     /// 30 seconds of output. On the first mix, an active source with `play_on_awake` set starts
     /// playing, matching the built-in engine. Active sources that are not playing or are muted
     /// stay silent; an empty clip stops its source and resets its cursor. The backend receives
-    /// one `update(dt)` call per mix that produces frames.
+    /// one `update(rendered_seconds)` call per mix that produces frames, where
+    /// `rendered_seconds` is the produced frame count divided by the output sample rate
+    /// (capped at 30 seconds and rounded to whole frames).
     pub fn mix(&mut self, scene: &mut Scene, dt: f32) -> usize {
         if !dt.is_finite() || dt <= 0.0 {
             return 0;
@@ -210,7 +240,7 @@ impl SceneAudioEngine {
             return 0;
         }
         if self.render_scene(scene, frames) {
-            self.backend.update(dt);
+            self.backend.update((frames as f64 / sr as f64) as f32);
             frames
         } else {
             0
@@ -312,7 +342,7 @@ impl SceneAudioEngine {
                 entity_ids.push(entity);
             }
         });
-        self.clips.retain(|entity, _| scene.contains(*entity));
+        self.prune_clip_cache(scene);
 
         let mut voice_entities: Vec<Entity> = Vec::new();
         let mut voices: Vec<CoreAudioSource> = Vec::new();
@@ -328,21 +358,16 @@ impl SceneAudioEngine {
                     }
                 }
                 if !src.playing || src.mute {
-                    if src.clip.is_none() {
-                        self.clips.remove(&entity);
-                    }
                     continue;
                 }
                 match src.clip.as_ref() {
                     None => {
                         src.playing = false;
-                        self.clips.remove(&entity);
                         continue;
                     }
                     Some(clip) if clip.is_empty() => {
                         src.playing = false;
                         src.time = 0.0;
-                        self.clips.remove(&entity);
                         continue;
                     }
                     Some(_) => self.voice_from_source(entity, src),
@@ -359,6 +384,11 @@ impl SceneAudioEngine {
             }
         }
         if mixed.len() == expected_len {
+            let format = (self.mixer.sample_rate.max(1), channels as u16);
+            if self.buffer_format != format {
+                self.buffer.clear();
+                self.buffer_format = format;
+            }
             self.buffer.extend_from_slice(&mixed);
             true
         } else {
@@ -366,17 +396,31 @@ impl SceneAudioEngine {
         }
     }
 
+    fn prune_clip_cache(&mut self, scene: &Scene) {
+        self.clips.retain(|entity, _| {
+            scene
+                .get(*entity)
+                .and_then(|obj| obj.get::<AudioSource>())
+                .and_then(|src| src.clip.as_ref())
+                .map(|clip| !clip.is_empty())
+                .unwrap_or(false)
+        });
+    }
+
+    fn with_voice(
+        &mut self,
+        scene: &mut Scene,
+        entity: Entity,
+        command: impl FnOnce(&mut B, &mut CoreAudioSource),
+    ) -> Option<CoreAudioSource> {
+        let mut voice = self.read_voice(scene, entity)?;
+        command(&mut self.backend, &mut voice);
+        Some(voice)
+    }
+
     fn read_voice(&mut self, scene: &Scene, entity: Entity) -> Option<CoreAudioSource> {
         let src = scene.get(entity)?.get::<AudioSource>()?;
         Some(self.voice_from_source(entity, src))
-    }
-
-    fn write_back(&mut self, scene: &mut Scene, entity: Entity, voice: &CoreAudioSource) -> bool {
-        let Some(src) = scene_source_mut(scene, entity) else {
-            return false;
-        };
-        write_voice_state(src, voice);
-        true
     }
 
     fn voice_from_source(&mut self, entity: Entity, src: &AudioSource) -> CoreAudioSource {
@@ -439,6 +483,14 @@ fn scene_source_mut(scene: &mut Scene, entity: Entity) -> Option<&mut AudioSourc
     scene.get_mut(entity)?.get_mut::<AudioSource>()
 }
 
+fn write_back(scene: &mut Scene, entity: Entity, voice: &CoreAudioSource) -> bool {
+    let Some(src) = scene_source_mut(scene, entity) else {
+        return false;
+    };
+    write_voice_state(src, voice);
+    true
+}
+
 fn write_voice_state(src: &mut AudioSource, voice: &CoreAudioSource) {
     src.started = true;
     src.playing = voice.is_playing();
@@ -448,17 +500,27 @@ fn write_voice_state(src: &mut AudioSource, voice: &CoreAudioSource) {
 fn core_clip_matches(core: &CoreAudioClip, scene: &AudioClip) -> bool {
     let channels = scene.channels.max(1) as usize;
     let expected_len = scene.samples.len() - scene.samples.len() % channels;
-    core.sample_rate == scene.sample_rate
-        && core.channels as usize == channels
-        && core.samples.len() == expected_len
-        && core.samples.iter().zip(&scene.samples[..expected_len]).all(
-            |(core_sample, scene_sample)| {
-                let scene_sample = if scene_sample.is_finite() {
-                    scene_sample.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                *core_sample == scene_sample
-            },
-        )
+    if core.sample_rate != scene.sample_rate
+        || core.channels as usize != channels
+        || core.samples.len() != expected_len
+    {
+        return false;
+    }
+    let scene_samples = &scene.samples[..expected_len];
+    if core.samples.as_slice() == scene_samples {
+        return true;
+    }
+    // Scene clips can be mutated through public fields after construction; compare the
+    // sanitized values that conversion would produce.
+    core.samples
+        .iter()
+        .zip(scene_samples)
+        .all(|(core_sample, scene_sample)| {
+            let scene_sample = if scene_sample.is_finite() {
+                scene_sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            *core_sample == scene_sample
+        })
 }

@@ -7,7 +7,7 @@ use runity::audio::{
     AudioClip, AudioEngine, AudioSource, CoreAudioClip, CoreAudioEngine, CoreAudioSource,
     NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
-use runity::core::Scene;
+use runity::core::{Entity, Scene};
 use runity::engine::Engine;
 
 fn approx(a: f32, b: f32) -> bool {
@@ -19,6 +19,22 @@ fn assert_samples(actual: &[f32], expected: &[f32]) {
     for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
         assert!(approx(*a, *e), "sample {index}: got {a}, expected {e}");
     }
+}
+
+fn source(scene: &Scene, entity: Entity) -> &AudioSource {
+    scene
+        .get(entity)
+        .expect("scene object")
+        .get::<AudioSource>()
+        .expect("AudioSource")
+}
+
+fn source_mut(scene: &mut Scene, entity: Entity) -> &mut AudioSource {
+    scene
+        .get_mut(entity)
+        .expect("scene object")
+        .get_mut::<AudioSource>()
+        .expect("AudioSource")
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +93,8 @@ fn clip_conversion_roundtrips_core_clips() {
     assert_eq!(default.sample_rate(), 44_100);
     assert_eq!(default.channels(), 2);
     assert_eq!(default.buffered_frames(), 0);
+    assert_eq!(default.backend().elapsed(), 0.0);
+    assert_eq!(default.backend().updates(), 0);
 }
 
 #[test]
@@ -104,31 +122,23 @@ fn scene_sources_mix_loops_and_finish_through_core_mixer() {
     let first = engine.take_buffer();
     assert_samples(&first, &[0.625, -0.375, 0.125, 0.125]);
     assert!(engine.take_buffer().is_empty());
+    assert_eq!(engine.backend().updates(), 1);
+    assert!(approx(engine.backend().elapsed() as f32, 4.0 / 8_000.0));
 
-    let shot = scene
-        .get(shot_entity)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    let shot = source(&scene, shot_entity);
     assert!(!shot.playing, "non-looping source finished");
     assert_eq!(shot.time, 0.0);
     assert!(shot.started);
-    let looper = scene
-        .get(loop_entity)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    let looper = source(&scene, loop_entity);
     assert!(looper.playing);
     assert!(approx(looper.time, 0.0), "looped cursor wrapped to start");
 
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     let second = engine.take_buffer();
     assert_samples(&second, &[0.125, 0.125]);
-    let looper = scene
-        .get(loop_entity)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    assert_eq!(engine.backend().updates(), 2);
+    assert!(approx(engine.backend().elapsed() as f32, 6.0 / 8_000.0));
+    let looper = source(&scene, loop_entity);
     assert!(looper.playing);
     assert!(approx(looper.time, 2.0 / 8_000.0));
 
@@ -173,6 +183,48 @@ fn scene_mix_converts_channels_and_clips_output() {
 }
 
 #[test]
+fn scene_mix_caps_clock_to_rendered_duration() {
+    let mut scene = Scene::new("clock");
+    let mut engine = SceneAudioEngine::new(800, 1);
+    assert_eq!(engine.mix(&mut scene, 100.0), 24_000);
+    assert_eq!(engine.backend().updates(), 1);
+    assert_eq!(engine.backend_mut().updates(), 1);
+    assert!(approx(engine.backend().elapsed() as f32, 30.0));
+    assert_eq!(engine.buffered_frames(), 24_000);
+    assert_eq!(engine.take_buffer().len(), 24_000);
+}
+
+#[test]
+fn scene_buffer_format_change_clears_old_frames() {
+    let mut scene = Scene::new("format");
+    let entity = scene.create_game_object("Voice");
+    scene.get_mut(entity).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 8])).with_looping(true),
+    );
+    let mut engine = SceneAudioEngine::new(8_000, 2);
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_eq!(engine.take_buffer().len(), 2);
+
+    // One buffered stereo frame; changing to mono keeps the reported frame count until the
+    // next mix clears the old format.
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    engine.mixer_mut().channels = 1;
+    assert_eq!(engine.buffered_frames(), 1);
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    let mono = engine.take_buffer();
+    assert_eq!(mono.len(), 1, "old stereo frames were cleared");
+    assert_samples(&mono, &[0.5]);
+
+    // A sample-rate change also starts a fresh buffer.
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    engine.mixer_mut().sample_rate = 16_000;
+    assert_eq!(engine.mix(&mut scene, 1.0 / 16_000.0), 1);
+    let resampled = engine.take_buffer();
+    assert_eq!(resampled.len(), 1);
+    assert_samples(&resampled, &[0.5]);
+}
+
+#[test]
 fn scene_source_volume_pitch_and_looping() {
     let mut scene = Scene::new("pitch");
     let entity = scene.create_game_object("Voice");
@@ -191,7 +243,7 @@ fn scene_source_volume_pitch_and_looping() {
     let mut engine = SceneAudioEngine::new(8_000, 1);
     assert_eq!(engine.mix(&mut scene, 6.0 / 8_000.0), 6);
     assert_samples(&engine.take_buffer(), &[0.0, 0.25, 0.0, 0.25, 0.0, 0.25]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.playing);
     assert!(approx(src.time, 0.0), "looping cursor wraps back to start");
 }
@@ -214,12 +266,7 @@ fn scene_playback_skips_inactive_muted_and_empty_sources() {
     scene.get_mut(muted).unwrap().add(
         AudioSource::new(AudioClip::from_mono("muted", 8_000, vec![0.5; 16])).with_looping(true),
     );
-    scene
-        .get_mut(muted)
-        .unwrap()
-        .get_mut::<AudioSource>()
-        .unwrap()
-        .mute = true;
+    source_mut(&mut scene, muted).mute = true;
 
     let empty = scene.create_game_object("Empty");
     scene
@@ -235,17 +282,17 @@ fn scene_playback_skips_inactive_muted_and_empty_sources() {
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.0, 0.0, 0.0, 0.0]);
 
-    let inactive_src = scene.get(inactive).unwrap().get::<AudioSource>().unwrap();
+    let inactive_src = source(&scene, inactive);
     assert!(!inactive_src.started);
     assert!(!inactive_src.playing);
     assert_eq!(inactive_src.time, 0.0);
 
-    let muted_src = scene.get(muted).unwrap().get::<AudioSource>().unwrap();
+    let muted_src = source(&scene, muted);
     assert!(muted_src.started);
     assert!(muted_src.playing);
     assert_eq!(muted_src.time, 0.0);
 
-    let empty_src = scene.get(empty).unwrap().get::<AudioSource>().unwrap();
+    let empty_src = source(&scene, empty);
     assert!(!empty_src.playing);
     assert_eq!(empty_src.time, 0.0);
 }
@@ -274,114 +321,69 @@ fn scene_transport_commands_use_audio_engine_trait() {
     // First mix marks the source started without playing because play_on_awake is false.
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.0; 4]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.started);
     assert!(!src.playing);
     assert_eq!(src.time, 0.0);
 
     assert!(engine.play(&mut scene, entity));
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.playing);
     assert_eq!(src.time, 0.0);
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     assert_samples(&engine.take_buffer(), &[0.0, 0.25]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(approx(src.time, 2.0 / 8_000.0));
 
     assert!(engine.pause(&mut scene, entity));
-    let paused_time = scene
-        .get(entity)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap()
-        .time;
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let paused_time = source(&scene, entity).time;
+    let src = source(&scene, entity);
     assert!(!src.playing);
     assert!(approx(paused_time, 2.0 / 8_000.0));
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(!src.playing);
     assert!(approx(src.time, paused_time), "pause keeps the cursor");
 
     assert!(engine.play(&mut scene, entity));
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     assert_samples(&engine.take_buffer(), &[0.5, 0.75]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(approx(src.time, 4.0 / 8_000.0));
 
     assert!(engine.set_volume(&mut scene, entity, 0.5));
-    assert_eq!(
-        scene
-            .get(entity)
-            .unwrap()
-            .get::<AudioSource>()
-            .unwrap()
-            .volume,
-        0.5
-    );
+    assert_eq!(source(&scene, entity).volume, 0.5);
     assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
     assert_samples(&engine.take_buffer(), &[0.5]);
 
     assert!(engine.set_pitch(&mut scene, entity, 2.0));
-    assert_eq!(
-        scene
-            .get(entity)
-            .unwrap()
-            .get::<AudioSource>()
-            .unwrap()
-            .pitch,
-        2.0
-    );
+    assert_eq!(source(&scene, entity).pitch, 2.0);
     assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
     assert_samples(&engine.take_buffer(), &[0.375]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(approx(src.time, 7.0 / 8_000.0));
 
     assert!(engine.stop(&mut scene, entity));
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(!src.playing);
     assert_eq!(src.time, 0.0);
     assert!(engine.play(&mut scene, entity));
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.playing);
     assert_eq!(src.time, 0.0);
     assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
     assert_samples(&engine.take_buffer(), &[0.0]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(approx(src.time, 2.0 / 8_000.0));
 
     // Core setters sanitize values that are written back to the scene component.
     assert!(engine.set_volume(&mut scene, entity, 99.0));
-    assert_eq!(
-        scene
-            .get(entity)
-            .unwrap()
-            .get::<AudioSource>()
-            .unwrap()
-            .volume,
-        8.0
-    );
+    assert_eq!(source(&scene, entity).volume, 8.0);
     assert!(engine.set_volume(&mut scene, entity, f32::NAN));
-    assert_eq!(
-        scene
-            .get(entity)
-            .unwrap()
-            .get::<AudioSource>()
-            .unwrap()
-            .volume,
-        0.0
-    );
+    assert_eq!(source(&scene, entity).volume, 0.0);
     assert!(engine.set_pitch(&mut scene, entity, 0.0));
-    assert_eq!(
-        scene
-            .get(entity)
-            .unwrap()
-            .get::<AudioSource>()
-            .unwrap()
-            .pitch,
-        1.0
-    );
+    assert_eq!(source(&scene, entity).pitch, 1.0);
 
     // Missing entities and objects without an AudioSource are rejected without commands.
     assert!(!engine.play(&mut scene, 999));
@@ -426,14 +428,14 @@ fn scene_non_looping_source_finishes_and_restarts() {
     let mut engine = SceneAudioEngine::new(8_000, 1);
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     assert_samples(&engine.take_buffer(), &[0.25, 0.25]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.playing);
     assert!(approx(src.time, 2.0 / 8_000.0));
 
     // Two remaining frames play, then the source stops and resets its cursor.
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.25, 0.25, 0.0, 0.0]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(!src.playing);
     assert_eq!(src.time, 0.0);
 
@@ -458,38 +460,26 @@ fn scene_clip_cache_refreshes_when_clip_changes() {
     assert_samples(&engine.take_buffer(), &[0.25; 4]);
 
     {
-        let src = scene
-            .get_mut(entity)
-            .unwrap()
-            .get_mut::<AudioSource>()
-            .unwrap();
+        let src = source_mut(&mut scene, entity);
         src.clip = Some(AudioClip::from_mono("b", 8_000, vec![0.5; 4]));
     }
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.5; 4]);
 
     {
-        let src = scene
-            .get_mut(entity)
-            .unwrap()
-            .get_mut::<AudioSource>()
-            .unwrap();
+        let src = source_mut(&mut scene, entity);
         src.clip.as_mut().unwrap().samples[0] = 0.75;
     }
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.75, 0.5, 0.5, 0.5]);
 
     {
-        let src = scene
-            .get_mut(entity)
-            .unwrap()
-            .get_mut::<AudioSource>()
-            .unwrap();
+        let src = source_mut(&mut scene, entity);
         src.clip = None;
     }
     assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
     assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(!src.playing, "a source with no clip stops when mixed");
 }
 
@@ -497,11 +487,11 @@ fn scene_clip_cache_refreshes_when_clip_changes() {
 fn scene_offline_render_uses_core_clip_and_wav() {
     let mut scene = Scene::new("offline");
     let entity = scene.create_game_object("Voice");
-    let mut source = AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 8]));
-    source.started = true;
-    source.playing = true;
-    source.time = 3.0 / 8_000.0;
-    scene.get_mut(entity).unwrap().add(source);
+    let mut voice = AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 8]));
+    voice.started = true;
+    voice.playing = true;
+    voice.time = 3.0 / 8_000.0;
+    scene.get_mut(entity).unwrap().add(voice);
 
     let engine = SceneAudioEngine::new(8_000, 1);
     let clip = engine.render_to_buffer(&scene, 4.0 / 8_000.0).unwrap();
@@ -517,7 +507,7 @@ fn scene_offline_render_uses_core_clip_and_wav() {
     );
 
     // Scene runtime state is untouched by offline rendering.
-    let src = scene.get(entity).unwrap().get::<AudioSource>().unwrap();
+    let src = source(&scene, entity);
     assert!(src.started);
     assert!(src.playing);
     assert!(approx(src.time, 3.0 / 8_000.0));
@@ -577,12 +567,7 @@ fn engine_core_backend_plays_scene_sources() {
     engine.update(0.0005);
     assert_eq!(engine.scene_audio.take_buffer(), vec![0.0, 0.5, 0.5, 0.0]);
     assert!(engine.audio.take_buffer().is_empty());
-    let src = engine
-        .scene
-        .get(speaker)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    let src = source(&engine.scene, speaker);
     assert!(!src.playing);
     assert_eq!(src.time, 0.0);
 
@@ -596,23 +581,12 @@ fn engine_core_backend_plays_scene_sources() {
     assert!(engine.scene_audio.play(&mut engine.scene, loop_speaker));
     engine.update(0.00025);
     assert_eq!(engine.scene_audio.take_buffer(), vec![0.25, 0.25]);
-    let time_after_play = engine
-        .scene
-        .get(loop_speaker)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap()
-        .time;
+    let time_after_play = source(&engine.scene, loop_speaker).time;
     assert!(approx(time_after_play, 2.0 / 8_000.0));
     assert!(engine.scene_audio.pause(&mut engine.scene, loop_speaker));
     engine.update(0.00025);
     assert_eq!(engine.scene_audio.take_buffer(), vec![0.0, 0.0]);
-    let src = engine
-        .scene
-        .get(loop_speaker)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    let src = source(&engine.scene, loop_speaker);
     assert!(!src.playing);
     assert!(approx(src.time, time_after_play));
 
@@ -621,12 +595,7 @@ fn engine_core_backend_plays_scene_sources() {
     engine.audio = AudioEngine::new(8_000);
     assert!(engine.scene_audio.play(&mut engine.scene, loop_speaker));
     engine.update(0.00025);
-    let src = engine
-        .scene
-        .get(loop_speaker)
-        .unwrap()
-        .get::<AudioSource>()
-        .unwrap();
+    let src = source(&engine.scene, loop_speaker);
     assert!(src.playing);
     assert!(
         src.time < 1e-5,
