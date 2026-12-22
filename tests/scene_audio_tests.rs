@@ -1,13 +1,14 @@
 //! Scene playback through the standalone `audio` core crate.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use runity::audio::{
-    AudioClip, AudioEngine, AudioSource, CoreAudioClip, CoreAudioEngine, CoreAudioSource,
-    NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
+    AudioClip, AudioCommands, AudioEngine, AudioSource, CoreAudioClip, CoreAudioEngine,
+    CoreAudioSource, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
+use runity::ecs::{EcsEntity, STAGE_FIXED_UPDATE, STAGE_INIT, STAGE_LATE_UPDATE, STAGE_UPDATE};
 use runity::engine::Engine;
 
 fn approx(a: f32, b: f32) -> bool {
@@ -706,4 +707,337 @@ fn engine_core_backend_plays_scene_sources() {
     assert_eq!(engine.audio.buffered_frames(), 2);
     assert_samples(&engine.audio.take_buffer(), &[0.25; 4]);
     assert!(engine.scene_audio.take_buffer().is_empty());
+}
+
+#[test]
+fn ecs_audio_commands_control_scene_source_with_builtin_backend() {
+    let mut engine = Engine::new();
+    engine.audio = AudioEngine::new(8_000).with_channels(1);
+    let speaker = engine.scene.create_game_object("Speaker");
+    engine.scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 32]))
+            .with_looping(true)
+            .with_play_on_awake(false),
+    );
+    let linked = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(linked, speaker));
+
+    let step = Rc::new(Cell::new(0u32));
+    let step_system = Rc::clone(&step);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "control_audio", move |world| {
+            let Some(commands) = world.resource_mut::<AudioCommands>() else {
+                return;
+            };
+            match step_system.get() {
+                0 => {
+                    commands.play(linked);
+                    commands.set_volume(linked, 0.5);
+                    commands.set_pitch(linked, 1.5);
+                    assert_eq!(commands.len(), 3);
+                }
+                1 => {
+                    commands.pause(linked);
+                    assert_eq!(commands.len(), 1);
+                }
+                2 => commands.play(linked),
+                3 => {
+                    commands.set_volume(linked, f32::NAN);
+                    commands.set_pitch(linked, 0.0);
+                }
+                4 => commands.stop(linked),
+                _ => {}
+            }
+        });
+
+    // Play, volume and pitch apply before the mix.
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.25; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(src.playing);
+    assert!(src.started);
+    assert_eq!(src.volume, 0.5);
+    assert_eq!(src.pitch, 1.5);
+    assert!(approx(src.time, 6.0 / 8_000.0));
+    assert!(engine.ecs.resource::<AudioCommands>().unwrap().is_empty());
+
+    // Pause keeps the cursor and silences the next mix.
+    step.set(1);
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.0; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(!src.playing);
+    assert!(approx(src.time, 6.0 / 8_000.0));
+
+    // Play resumes from the paused cursor.
+    step.set(2);
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.25; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(src.playing);
+    assert!(approx(src.time, 12.0 / 8_000.0));
+
+    // Volume and pitch are sanitized like the built-in mixer.
+    step.set(3);
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.0; 4]);
+    let src = source(&engine.scene, speaker);
+    assert_eq!(src.volume, 0.0);
+    assert_eq!(src.pitch, 1.0);
+    assert!(approx(src.time, 16.0 / 8_000.0));
+
+    // Stop rewinds to zero and silences the source.
+    step.set(4);
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.0; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(!src.playing);
+    assert!(src.started);
+    assert_eq!(src.time, 0.0);
+}
+
+#[test]
+fn ecs_audio_commands_route_through_active_backend() {
+    let mut engine = Engine::new();
+    engine.scene_audio = SceneAudioEngine::new(8_000, 1);
+    engine.audio_backend = SceneAudioBackend::Core;
+    engine.audio = AudioEngine::new(8_000).with_channels(1);
+    let speaker = engine.scene.create_game_object("Speaker");
+    engine.scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 32]))
+            .with_looping(true)
+            .with_play_on_awake(false),
+    );
+    let linked = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(linked, speaker));
+
+    let phase = Rc::new(Cell::new(0u32));
+    let phase_system = Rc::clone(&phase);
+    engine
+        .ecs
+        .add_named_system(STAGE_UPDATE, "control_audio", move |world| {
+            let Some(commands) = world.resource_mut::<AudioCommands>() else {
+                return;
+            };
+            match phase_system.get() {
+                0 => {
+                    commands.play(linked);
+                    commands.set_volume(linked, 99.0);
+                    commands.set_pitch(linked, 0.0);
+                    assert_eq!(commands.len(), 3);
+                }
+                1 => commands.pause(linked),
+                2 => commands.set_volume(linked, 0.25),
+                3 => commands.play(linked),
+                4 => commands.stop(linked),
+                _ => {}
+            }
+        });
+
+    // The core bridge sends play, volume and pitch through its backend before the mix.
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.scene_audio.take_buffer(), &[1.0; 4]);
+    assert_eq!(engine.scene_audio.backend().play_calls(), 1);
+    let src = source(&engine.scene, speaker);
+    assert!(src.playing);
+    assert_eq!(src.volume, 8.0);
+    assert_eq!(src.pitch, 1.0);
+    assert!(approx(src.time, 4.0 / 8_000.0));
+
+    // Core pause keeps the scene cursor.
+    phase.set(1);
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.scene_audio.take_buffer(), &[0.0; 4]);
+    assert_eq!(engine.scene_audio.backend().pause_calls(), 1);
+    let src = source(&engine.scene, speaker);
+    assert!(!src.playing);
+    assert!(approx(src.time, 4.0 / 8_000.0));
+
+    // Switching to the built-in backend routes later commands away from the core bridge.
+    engine.audio_backend = SceneAudioBackend::Builtin;
+    phase.set(2);
+    engine.update(4.0 / 8_000.0);
+    assert!(engine.scene_audio.take_buffer().is_empty());
+    assert_samples(&engine.audio.take_buffer(), &[0.0; 4]);
+    assert_eq!(engine.scene_audio.backend().play_calls(), 1);
+    assert_eq!(engine.scene_audio.backend().pause_calls(), 1);
+    assert_eq!(engine.scene_audio.backend().stop_calls(), 0);
+    let src = source(&engine.scene, speaker);
+    assert_eq!(src.volume, 0.25);
+    assert!(!src.playing);
+    assert!(approx(src.time, 4.0 / 8_000.0));
+
+    // Built-in play resumes the paused scene cursor and renders through the built-in engine.
+    phase.set(3);
+    engine.update(4.0 / 8_000.0);
+    assert!(engine.scene_audio.take_buffer().is_empty());
+    assert_samples(&engine.audio.take_buffer(), &[0.125; 4]);
+    assert_eq!(engine.scene_audio.backend().play_calls(), 1);
+    assert_eq!(engine.scene_audio.backend().pause_calls(), 1);
+    assert_eq!(engine.scene_audio.backend().stop_calls(), 0);
+    let src = source(&engine.scene, speaker);
+    assert!(src.playing);
+    assert!(approx(src.time, 8.0 / 8_000.0));
+
+    // Switching back to the core backend routes stop through the core bridge backend.
+    engine.audio_backend = SceneAudioBackend::Core;
+    phase.set(4);
+    engine.update(4.0 / 8_000.0);
+    assert_eq!(engine.scene_audio.backend().stop_calls(), 1);
+    assert_samples(&engine.scene_audio.take_buffer(), &[0.0; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+}
+
+#[test]
+fn ecs_audio_commands_apply_in_each_stage_and_ignore_invalid_targets() {
+    let mut engine = Engine::new();
+    engine.time.fixed_delta_time = 4.0 / 8_000.0;
+    engine.audio = AudioEngine::new(8_000).with_channels(1);
+    let speaker = engine.scene.create_game_object("Speaker");
+    engine.scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 32]))
+            .with_looping(true)
+            .with_play_on_awake(false),
+    );
+    let linked = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(linked, speaker));
+    let plain = engine.ecs.spawn();
+    let plain_scene = engine.scene.create_game_object("Plain");
+    let plain_linked = engine.ecs.spawn();
+    assert!(engine.link_ecs_entity(plain_linked, plain_scene));
+
+    let init_done = Rc::new(Cell::new(false));
+    let init_flag = Rc::clone(&init_done);
+    engine
+        .ecs
+        .add_named_system(STAGE_INIT, "init_audio", move |world| {
+            if init_flag.replace(true) {
+                return;
+            }
+            let Some(commands) = world.resource_mut::<AudioCommands>() else {
+                return;
+            };
+            commands.play(linked);
+            commands.set_volume(linked, 0.5);
+            commands.play(EcsEntity::new(999, 1));
+            commands.set_volume(plain, 0.25);
+            commands.pause(plain_linked);
+        });
+
+    let fixed_done = Rc::new(Cell::new(false));
+    let fixed_flag = Rc::clone(&fixed_done);
+    engine
+        .ecs
+        .add_named_system(STAGE_FIXED_UPDATE, "fixed_audio", move |world| {
+            if fixed_flag.replace(true) {
+                return;
+            }
+            if let Some(commands) = world.resource_mut::<AudioCommands>() {
+                commands.set_pitch(linked, 2.0);
+            }
+        });
+
+    let late_done = Rc::new(Cell::new(false));
+    let late_flag = Rc::clone(&late_done);
+    engine
+        .ecs
+        .add_named_system(STAGE_LATE_UPDATE, "late_audio", move |world| {
+            if late_flag.replace(true) {
+                return;
+            }
+            if let Some(commands) = world.resource_mut::<AudioCommands>() {
+                commands.stop(linked);
+            }
+        });
+
+    // Init and FixedUpdate commands apply before the mix; LateUpdate applies after it.
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.25; 4]);
+    let src = source(&engine.scene, speaker);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+    assert_eq!(src.volume, 0.5);
+    assert_eq!(src.pitch, 2.0);
+    assert!(engine.ecs.resource::<AudioCommands>().unwrap().is_empty());
+    assert!(init_done.get() && fixed_done.get() && late_done.get());
+
+    // The next frame has no new commands and stays silent after the late stop.
+    engine.update(4.0 / 8_000.0);
+    assert_samples(&engine.audio.take_buffer(), &[0.0; 4]);
+
+    // Clearing the ECS removes the resource; the next update restores it.
+    engine.ecs.clear();
+    assert!(engine.ecs.resource::<AudioCommands>().is_none());
+    engine.update(4.0 / 8_000.0);
+    assert!(engine.ecs.resource::<AudioCommands>().is_some());
+}
+
+#[test]
+fn builtin_audio_engine_scene_transport_methods() {
+    let mut scene = Scene::new("builtin-transport");
+    let entity = scene.create_game_object("Voice");
+    scene.get_mut(entity).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 32]))
+            .with_looping(true)
+            .with_play_on_awake(false),
+    );
+    let plain = scene.create_game_object("Plain");
+    let mut engine = AudioEngine::new(8_000).with_channels(1);
+
+    // First mix marks the source started without playing because play_on_awake is false.
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.0; 4]);
+    assert!(!source(&scene, entity).playing);
+
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.5; 4]);
+    let cursor = source(&scene, entity).time;
+    assert!(approx(cursor, 4.0 / 8_000.0));
+
+    assert!(engine.pause(&mut scene, entity));
+    let src = source(&scene, entity);
+    assert!(!src.playing);
+    assert!(approx(src.time, cursor));
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.0; 4]);
+    assert!(approx(source(&scene, entity).time, cursor));
+
+    // Play resumes a paused source from its cursor.
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.5; 4]);
+    assert!(approx(source(&scene, entity).time, 8.0 / 8_000.0));
+
+    // Volume and pitch sanitize like rendering.
+    assert!(engine.set_volume(&mut scene, entity, 99.0));
+    assert_eq!(source(&scene, entity).volume, 8.0);
+    assert!(engine.set_volume(&mut scene, entity, f32::NAN));
+    assert_eq!(source(&scene, entity).volume, 0.0);
+    assert!(engine.set_pitch(&mut scene, entity, 0.0));
+    assert_eq!(source(&scene, entity).pitch, 1.0);
+    assert!(engine.set_pitch(&mut scene, entity, 0.001));
+    assert_eq!(source(&scene, entity).pitch, 0.01);
+    assert!(engine.set_pitch(&mut scene, entity, 99.0));
+    assert_eq!(source(&scene, entity).pitch, 16.0);
+
+    assert!(engine.stop(&mut scene, entity));
+    let src = source(&scene, entity);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+
+    // Missing entities and objects without an AudioSource are rejected.
+    assert!(!engine.play(&mut scene, 999));
+    assert!(!engine.pause(&mut scene, 999));
+    assert!(!engine.stop(&mut scene, 999));
+    assert!(!engine.set_volume(&mut scene, 999, 1.0));
+    assert!(!engine.set_pitch(&mut scene, 999, 1.0));
+    assert!(!engine.play(&mut scene, plain));
+    assert!(!engine.pause(&mut scene, plain));
+    assert!(!engine.stop(&mut scene, plain));
+    assert!(!engine.set_volume(&mut scene, plain, 1.0));
+    assert!(!engine.set_pitch(&mut scene, plain, 1.0));
 }

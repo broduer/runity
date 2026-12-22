@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::core::Scene;
+use crate::core::{Entity, Scene};
 use crate::math::Vec3;
 
 use crate::audio::clip::AudioClip;
@@ -15,7 +15,9 @@ use super::source::{AudioListener, AudioSource, OneShot};
 /// Offline/streaming audio engine. `mix` renders `dt` seconds of audio from the scene's
 /// AudioSources plus queued one-shots into an internal interleaved buffer; call
 /// [`AudioEngine::take_buffer`] to drain it, or use [`AudioEngine::render_to_wav`] for a
-/// complete offline bounce.
+/// complete offline bounce. Scene sources can also be controlled with [`AudioEngine::play`],
+/// [`AudioEngine::pause`], [`AudioEngine::stop`], [`AudioEngine::set_volume`] and
+/// [`AudioEngine::set_pitch`].
 pub struct AudioEngine {
     /// Output sample rate in Hz.
     pub sample_rate: u32,
@@ -161,6 +163,92 @@ impl AudioEngine {
     pub fn buffered_frames(&self) -> usize {
         let ch = self.channels.max(1) as usize;
         self.buffer.len() / ch
+    }
+
+    /// Starts or resumes the scene [`AudioSource`] on `entity`, keeping its cursor.
+    ///
+    /// The source is marked started and playing without rewinding, so a paused source resumes
+    /// from its cursor and a stopped source starts at its reset cursor. Returns `false` when the
+    /// entity or its source is missing.
+    pub fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        let Some(src) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<AudioSource>())
+        else {
+            return false;
+        };
+        src.started = true;
+        src.playing = true;
+        true
+    }
+
+    /// Pauses the scene [`AudioSource`] on `entity`, keeping its cursor.
+    ///
+    /// Returns `false` when the entity or its source is missing.
+    pub fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        let Some(src) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<AudioSource>())
+        else {
+            return false;
+        };
+        src.started = true;
+        src.playing = false;
+        true
+    }
+
+    /// Stops the scene [`AudioSource`] on `entity` and resets its cursor to zero.
+    ///
+    /// Returns `false` when the entity or its source is missing.
+    pub fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        let Some(src) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<AudioSource>())
+        else {
+            return false;
+        };
+        src.started = true;
+        src.playing = false;
+        src.time = 0.0;
+        true
+    }
+
+    /// Sets the linear volume of the scene [`AudioSource`] on `entity`.
+    ///
+    /// Finite volume clamps to `0.0..=8.0` and non-finite volume becomes `0.0`, matching
+    /// rendering. Returns `false` when the entity or its source is missing.
+    pub fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool {
+        let Some(src) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<AudioSource>())
+        else {
+            return false;
+        };
+        src.volume = if volume.is_finite() {
+            volume.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        true
+    }
+
+    /// Sets the pitch multiplier of the scene [`AudioSource`] on `entity`.
+    ///
+    /// Finite positive pitch clamps to `0.01..=16.0`; non-positive or non-finite pitch becomes
+    /// `1.0`, matching rendering. Returns `false` when the entity or its source is missing.
+    pub fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool {
+        let Some(src) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<AudioSource>())
+        else {
+            return false;
+        };
+        src.pitch = if pitch.is_finite() && pitch > 0.0 {
+            pitch.clamp(0.01, 16.0)
+        } else {
+            1.0
+        };
+        true
     }
 
     /// Advances audio by `dt` seconds and renders it into the internal buffer. Returns the

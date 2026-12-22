@@ -6,7 +6,8 @@ use crate::ai;
 use crate::animation::commands::AnimationCommand;
 use crate::animation::{self, AnimationCommands, AnimationEvent, Animator};
 use crate::assets::AssetDatabase;
-use crate::audio::{AudioEngine, SceneAudioBackend, SceneAudioEngine};
+use crate::audio::commands::AudioCommand;
+use crate::audio::{AudioCommands, AudioEngine, SceneAudioBackend, SceneAudioEngine};
 use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, LogBuffer, PlayerPrefs,
     Prefab, Scene, Time, Transform,
@@ -219,7 +220,9 @@ pub struct Engine {
     pub scene: Scene,
     /// The entity component system world. Systems registered in [`ecs::STAGE_INIT`],
     /// [`ecs::STAGE_UPDATE`], [`ecs::STAGE_FIXED_UPDATE`] and [`ecs::STAGE_LATE_UPDATE`] run
-    /// as part of [`Engine::update`] and share the [`EcsTime`] resource.
+    /// as part of [`Engine::update`] and share the [`EcsTime`] resource. Queued
+    /// [`SceneCommands`], [`AnimationCommands`] and [`AudioCommands`] apply right after each
+    /// stage.
     pub ecs: EcsWorld,
     /// Frame clock, time scale and fixed-step accumulator.
     pub time: Time,
@@ -305,6 +308,7 @@ impl Engine {
         let mut ecs = EcsWorld::new();
         ecs.insert_resource(SceneCommands::default());
         ecs.insert_resource(AnimationCommands::default());
+        ecs.insert_resource(AudioCommands::default());
         Self {
             scene,
             ecs,
@@ -947,6 +951,9 @@ impl Engine {
         if self.ecs.resource::<AnimationCommands>().is_none() {
             self.ecs.insert_resource(AnimationCommands::default());
         }
+        if self.ecs.resource::<AudioCommands>().is_none() {
+            self.ecs.insert_resource(AudioCommands::default());
+        }
     }
 
     fn detect_ecs_clear(&mut self) {
@@ -956,6 +963,7 @@ impl Engine {
             self.ecs_initialized = false;
             self.ecs.insert_resource(SceneCommands::default());
             self.ecs.insert_resource(AnimationCommands::default());
+            self.ecs.insert_resource(AudioCommands::default());
         }
     }
 
@@ -1070,6 +1078,67 @@ impl Engine {
         }
     }
 
+    fn apply_audio_commands(&mut self) {
+        let pending = self
+            .ecs
+            .resource_mut::<AudioCommands>()
+            .map(AudioCommands::drain)
+            .unwrap_or_default();
+        for command in pending {
+            let Some(scene_entity) = self.ecs_scene_entity(command.ecs_entity()) else {
+                continue;
+            };
+            self.apply_audio_command(scene_entity, command);
+        }
+    }
+
+    fn apply_audio_command(&mut self, scene_entity: Entity, command: AudioCommand) {
+        match command {
+            AudioCommand::Play { .. } => match self.audio_backend {
+                SceneAudioBackend::Builtin => {
+                    self.audio.play(&mut self.scene, scene_entity);
+                }
+                SceneAudioBackend::Core => {
+                    self.scene_audio.play(&mut self.scene, scene_entity);
+                }
+            },
+            AudioCommand::Pause { .. } => match self.audio_backend {
+                SceneAudioBackend::Builtin => {
+                    self.audio.pause(&mut self.scene, scene_entity);
+                }
+                SceneAudioBackend::Core => {
+                    self.scene_audio.pause(&mut self.scene, scene_entity);
+                }
+            },
+            AudioCommand::Stop { .. } => match self.audio_backend {
+                SceneAudioBackend::Builtin => {
+                    self.audio.stop(&mut self.scene, scene_entity);
+                }
+                SceneAudioBackend::Core => {
+                    self.scene_audio.stop(&mut self.scene, scene_entity);
+                }
+            },
+            AudioCommand::SetVolume { volume, .. } => match self.audio_backend {
+                SceneAudioBackend::Builtin => {
+                    self.audio.set_volume(&mut self.scene, scene_entity, volume);
+                }
+                SceneAudioBackend::Core => {
+                    self.scene_audio
+                        .set_volume(&mut self.scene, scene_entity, volume);
+                }
+            },
+            AudioCommand::SetPitch { pitch, .. } => match self.audio_backend {
+                SceneAudioBackend::Builtin => {
+                    self.audio.set_pitch(&mut self.scene, scene_entity, pitch);
+                }
+                SceneAudioBackend::Core => {
+                    self.scene_audio
+                        .set_pitch(&mut self.scene, scene_entity, pitch);
+                }
+            },
+        }
+    }
+
     /// Applies one linked animator's extracted root motion to its scene object through
     /// `character_move`, then copies the new local pose into the linked ECS transform so the
     /// following ECS-to-scene sync keeps the move.
@@ -1133,7 +1202,11 @@ impl Engine {
     /// network -> coroutines -> scene audio mix (built-in engine or core bridge) -> script
     /// LateUpdate -> ECS LateUpdate -> deferred
     /// destroy -> input end. Scene transforms and linked ECS [`Transform`] components sync
-    /// before and after each ECS stage, and after physics and destruction.
+    /// before and after each ECS stage, and after physics and destruction. Queued
+    /// [`SceneCommands`], [`AnimationCommands`] and [`AudioCommands`] apply right after each
+    /// ECS stage; audio commands go through the active [`SceneAudioBackend`], so Init, Update
+    /// and FixedUpdate commands take effect before that frame's audio mix and LateUpdate commands
+    /// take effect on the next mix.
     pub fn update(&mut self, dt: f32) {
         self.time.begin_frame(dt);
         let scaled_dt = self.time.delta_time;
@@ -1202,6 +1275,7 @@ impl Engine {
             self.ecs.run_stage(ecs::STAGE_INIT);
             self.apply_scene_commands();
             self.apply_animation_commands();
+            self.apply_audio_commands();
             self.sync_ecs_to_scene();
         }
 
@@ -1214,6 +1288,7 @@ impl Engine {
         self.ecs.run_stage(ecs::STAGE_UPDATE);
         self.apply_scene_commands();
         self.apply_animation_commands();
+        self.apply_audio_commands();
         self.sync_ecs_to_scene();
 
         // Fixed timestep loop.
@@ -1232,6 +1307,7 @@ impl Engine {
             self.ecs.run_stage(ecs::STAGE_FIXED_UPDATE);
             self.apply_scene_commands();
             self.apply_animation_commands();
+            self.apply_audio_commands();
             self.sync_ecs_to_scene();
             let events = step_physics(
                 &mut self.scene,
@@ -1323,6 +1399,7 @@ impl Engine {
         self.ecs.run_stage(ecs::STAGE_LATE_UPDATE);
         self.apply_scene_commands();
         self.apply_animation_commands();
+        self.apply_audio_commands();
         self.sync_ecs_to_scene();
 
         // Deferred destruction and input frame transition.

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use runity::animation::*;
+use runity::audio::AudioCommands;
 use runity::core::*;
 use runity::ecs::*;
 use runity::engine::*;
@@ -1531,6 +1532,10 @@ fn ecs_clear_unlinks_scene_objects_and_reruns_init() {
     assert!(
         engine.ecs.resource::<AnimationCommands>().is_some(),
         "engine restores the AnimationCommands resource"
+    );
+    assert!(
+        engine.ecs.resource::<AudioCommands>().is_some(),
+        "engine restores the AudioCommands resource"
     );
     engine.update(0.01);
     assert_eq!(inits.get(), 1, "Init still runs only once after the reset");
