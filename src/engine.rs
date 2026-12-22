@@ -1093,49 +1093,13 @@ impl Engine {
     }
 
     fn apply_audio_command(&mut self, scene_entity: Entity, command: AudioCommand) {
-        match command {
-            AudioCommand::Play { .. } => match self.audio_backend {
-                SceneAudioBackend::Builtin => {
-                    self.audio.play(&mut self.scene, scene_entity);
-                }
-                SceneAudioBackend::Core => {
-                    self.scene_audio.play(&mut self.scene, scene_entity);
-                }
-            },
-            AudioCommand::Pause { .. } => match self.audio_backend {
-                SceneAudioBackend::Builtin => {
-                    self.audio.pause(&mut self.scene, scene_entity);
-                }
-                SceneAudioBackend::Core => {
-                    self.scene_audio.pause(&mut self.scene, scene_entity);
-                }
-            },
-            AudioCommand::Stop { .. } => match self.audio_backend {
-                SceneAudioBackend::Builtin => {
-                    self.audio.stop(&mut self.scene, scene_entity);
-                }
-                SceneAudioBackend::Core => {
-                    self.scene_audio.stop(&mut self.scene, scene_entity);
-                }
-            },
-            AudioCommand::SetVolume { volume, .. } => match self.audio_backend {
-                SceneAudioBackend::Builtin => {
-                    self.audio.set_volume(&mut self.scene, scene_entity, volume);
-                }
-                SceneAudioBackend::Core => {
-                    self.scene_audio
-                        .set_volume(&mut self.scene, scene_entity, volume);
-                }
-            },
-            AudioCommand::SetPitch { pitch, .. } => match self.audio_backend {
-                SceneAudioBackend::Builtin => {
-                    self.audio.set_pitch(&mut self.scene, scene_entity, pitch);
-                }
-                SceneAudioBackend::Core => {
-                    self.scene_audio
-                        .set_pitch(&mut self.scene, scene_entity, pitch);
-                }
-            },
+        match self.audio_backend {
+            SceneAudioBackend::Builtin => {
+                command.apply(&mut self.audio, &mut self.scene, scene_entity);
+            }
+            SceneAudioBackend::Core => {
+                command.apply(&mut self.scene_audio, &mut self.scene, scene_entity);
+            }
         }
     }
 

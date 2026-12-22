@@ -5,6 +5,8 @@
 //! the ECS stage that queued them, targeting the scene object linked to each ECS entity through
 //! the active [`SceneAudioBackend`](crate::audio::SceneAudioBackend).
 
+use crate::audio::{AudioEngine, CoreAudioEngine, SceneAudioEngine};
+use crate::core::{Entity, Scene};
 use crate::ecs::EcsEntity;
 
 pub(crate) enum AudioCommand {
@@ -20,8 +22,8 @@ pub(crate) enum AudioCommand {
 /// The engine inserts this resource into every `Engine` ECS world. Commands target linked
 /// scene objects that have an [`AudioSource`](crate::audio::AudioSource) component and are
 /// applied through the active [`SceneAudioBackend`](crate::audio::SceneAudioBackend):
-/// [`AudioEngine`](crate::audio::AudioEngine) for the built-in backend or
-/// [`SceneAudioEngine`](crate::audio::SceneAudioEngine) for the core backend. Commands for
+/// [`AudioEngine`] for the built-in backend or [`SceneAudioEngine`] for the core backend.
+/// Commands for
 /// unlinked entities, dead ECS entities, or scene objects without an audio source are ignored.
 ///
 /// Finite volume clamps to `0.0..=8.0` and non-finite volume becomes `0.0`. Finite positive
@@ -36,8 +38,7 @@ pub struct AudioCommands {
 impl AudioCommands {
     /// Queues playback start or resume on the linked scene audio source.
     ///
-    /// A paused source resumes from its cursor. A stopped source starts at its current cursor
-    /// (zero after stop).
+    /// A paused source resumes from its cursor; a stopped source starts at zero.
     pub fn play(&mut self, ecs_entity: EcsEntity) {
         self.commands.push(AudioCommand::Play { ecs_entity });
     }
@@ -88,5 +89,82 @@ impl AudioCommand {
             | AudioCommand::SetVolume { ecs_entity, .. }
             | AudioCommand::SetPitch { ecs_entity, .. } => *ecs_entity,
         }
+    }
+
+    pub(crate) fn apply(
+        self,
+        backend: &mut impl SceneAudioCommandTarget,
+        scene: &mut Scene,
+        entity: Entity,
+    ) {
+        match self {
+            AudioCommand::Play { .. } => {
+                backend.play(scene, entity);
+            }
+            AudioCommand::Pause { .. } => {
+                backend.pause(scene, entity);
+            }
+            AudioCommand::Stop { .. } => {
+                backend.stop(scene, entity);
+            }
+            AudioCommand::SetVolume { volume, .. } => {
+                backend.set_volume(scene, entity, volume);
+            }
+            AudioCommand::SetPitch { pitch, .. } => {
+                backend.set_pitch(scene, entity, pitch);
+            }
+        }
+    }
+}
+
+pub(crate) trait SceneAudioCommandTarget {
+    fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool;
+    fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool;
+    fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool;
+    fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool;
+    fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool;
+}
+
+impl SceneAudioCommandTarget for AudioEngine {
+    fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        AudioEngine::play(self, scene, entity)
+    }
+
+    fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        AudioEngine::pause(self, scene, entity)
+    }
+
+    fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        AudioEngine::stop(self, scene, entity)
+    }
+
+    fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool {
+        AudioEngine::set_volume(self, scene, entity, volume)
+    }
+
+    fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool {
+        AudioEngine::set_pitch(self, scene, entity, pitch)
+    }
+}
+
+impl<B: CoreAudioEngine> SceneAudioCommandTarget for SceneAudioEngine<B> {
+    fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        SceneAudioEngine::play(self, scene, entity)
+    }
+
+    fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        SceneAudioEngine::pause(self, scene, entity)
+    }
+
+    fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        SceneAudioEngine::stop(self, scene, entity)
+    }
+
+    fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool {
+        SceneAudioEngine::set_volume(self, scene, entity, volume)
+    }
+
+    fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool {
+        SceneAudioEngine::set_pitch(self, scene, entity, pitch)
     }
 }

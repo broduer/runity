@@ -12,6 +12,34 @@ use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
 use super::playback::{render_clip_into, ListenerInfo, PlaybackParams};
 use super::source::{AudioListener, AudioSource, OneShot};
 
+fn scene_source_mut(scene: &mut Scene, entity: Entity) -> Option<&mut AudioSource> {
+    scene.get_mut(entity)?.get_mut::<AudioSource>()
+}
+
+fn normalize_scene_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 8.0)
+    } else {
+        0.0
+    }
+}
+
+fn normalize_scene_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() && pitch > 0.0 {
+        pitch.clamp(0.01, 16.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_scene_cursor(time: f32) -> f32 {
+    if time.is_finite() && time > 0.0 {
+        time
+    } else {
+        0.0
+    }
+}
+
 /// Offline/streaming audio engine. `mix` renders `dt` seconds of audio from the scene's
 /// AudioSources plus queued one-shots into an internal interleaved buffer; call
 /// [`AudioEngine::take_buffer`] to drain it, or use [`AudioEngine::render_to_wav`] for a
@@ -165,35 +193,32 @@ impl AudioEngine {
         self.buffer.len() / ch
     }
 
-    /// Starts or resumes the scene [`AudioSource`] on `entity`, keeping its cursor.
+    /// Starts or resumes the scene [`AudioSource`] on `entity`.
     ///
-    /// The source is marked started and playing without rewinding, so a paused source resumes
-    /// from its cursor and a stopped source starts at its reset cursor. Returns `false` when the
-    /// entity or its source is missing.
+    /// Sets `started` and `playing` without rewinding, so a paused source resumes from its
+    /// cursor and a stopped source starts at zero. Negative or non-finite cursors become zero.
+    /// Returns `false` when the entity or its source is missing.
     pub fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(src) = scene
-            .get_mut(entity)
-            .and_then(|object| object.get_mut::<AudioSource>())
-        else {
+        let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
         src.started = true;
         src.playing = true;
+        src.time = sanitize_scene_cursor(src.time);
         true
     }
 
     /// Pauses the scene [`AudioSource`] on `entity`, keeping its cursor.
     ///
-    /// Returns `false` when the entity or its source is missing.
+    /// Negative or non-finite cursors become zero. Returns `false` when the entity or its
+    /// source is missing.
     pub fn pause(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(src) = scene
-            .get_mut(entity)
-            .and_then(|object| object.get_mut::<AudioSource>())
-        else {
+        let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
         src.started = true;
         src.playing = false;
+        src.time = sanitize_scene_cursor(src.time);
         true
     }
 
@@ -201,10 +226,7 @@ impl AudioEngine {
     ///
     /// Returns `false` when the entity or its source is missing.
     pub fn stop(&mut self, scene: &mut Scene, entity: Entity) -> bool {
-        let Some(src) = scene
-            .get_mut(entity)
-            .and_then(|object| object.get_mut::<AudioSource>())
-        else {
+        let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
         src.started = true;
@@ -218,17 +240,10 @@ impl AudioEngine {
     /// Finite volume clamps to `0.0..=8.0` and non-finite volume becomes `0.0`, matching
     /// rendering. Returns `false` when the entity or its source is missing.
     pub fn set_volume(&mut self, scene: &mut Scene, entity: Entity, volume: f32) -> bool {
-        let Some(src) = scene
-            .get_mut(entity)
-            .and_then(|object| object.get_mut::<AudioSource>())
-        else {
+        let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
-        src.volume = if volume.is_finite() {
-            volume.clamp(0.0, 8.0)
-        } else {
-            0.0
-        };
+        src.volume = normalize_scene_volume(volume);
         true
     }
 
@@ -237,17 +252,10 @@ impl AudioEngine {
     /// Finite positive pitch clamps to `0.01..=16.0`; non-positive or non-finite pitch becomes
     /// `1.0`, matching rendering. Returns `false` when the entity or its source is missing.
     pub fn set_pitch(&mut self, scene: &mut Scene, entity: Entity, pitch: f32) -> bool {
-        let Some(src) = scene
-            .get_mut(entity)
-            .and_then(|object| object.get_mut::<AudioSource>())
-        else {
+        let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
-        src.pitch = if pitch.is_finite() && pitch > 0.0 {
-            pitch.clamp(0.01, 16.0)
-        } else {
-            1.0
-        };
+        src.pitch = normalize_scene_pitch(pitch);
         true
     }
 
