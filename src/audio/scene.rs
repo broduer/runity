@@ -19,6 +19,30 @@ use crate::audio::{
 };
 use crate::core::{Entity, Scene};
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct ClipIdentity {
+    ptr: usize,
+    len: usize,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl ClipIdentity {
+    fn new(clip: &AudioClip) -> Self {
+        Self {
+            ptr: clip.samples.as_ptr() as usize,
+            len: clip.samples.len(),
+            sample_rate: clip.sample_rate,
+            channels: clip.channels,
+        }
+    }
+}
+
+struct CachedClip {
+    identity: ClipIdentity,
+    handle: ClipHandle,
+}
+
 /// Selects which engine renders active scene [`AudioSource`] components during
 /// [`Engine::update`](crate::engine::Engine::update).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +64,10 @@ pub enum SceneAudioBackend {
 /// becomes a core [`CoreAudioSource`] voice while it plays. Scene components keep volume,
 /// pitch, looping, clip, play state and cursor, and the bridge writes advanced cursors and
 /// finished state back after every mix. Clips convert once and cache per entity, and every
-/// voice references its clip through a shared [`ClipHandle`].
+/// voice references its clip through a shared [`ClipHandle`]. The cache checks a cheap clip
+/// identity (sample-buffer pointer, sample count, sample rate and channel count), so replacing
+/// a clip or its sample buffer refreshes it automatically. After editing samples in place,
+/// call [`Self::refresh_clip`] or [`Self::refresh_clips`].
 ///
 /// [`Self::play`], [`Self::pause`], [`Self::stop`], [`Self::set_volume`] and [`Self::set_pitch`]
 /// apply commands through the configured core [`CoreAudioEngine`] backend (a
@@ -56,7 +83,7 @@ pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     backend: B,
     buffer: Vec<f32>,
     buffer_format: (u32, u16),
-    clips: BTreeMap<Entity, ClipHandle>,
+    clips: BTreeMap<Entity, CachedClip>,
 }
 
 impl Default for SceneAudioEngine {
@@ -148,6 +175,23 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         } else {
             self.buffer.len() / self.buffer_format.1.max(1) as usize
         }
+    }
+
+    /// Drops every cached core clip so the next mix or transport command converts scene clips
+    /// again. Call this after editing clip samples in place through the scene component's
+    /// public fields. Replacing a clip or its sample buffer is detected automatically.
+    pub fn refresh_clips(&mut self) {
+        self.clips.clear();
+    }
+
+    /// Drops the cached core clip for `entity` so the next mix or transport command converts
+    /// its scene clip again. Returns `true` when a cached clip existed.
+    ///
+    /// Replacing a clip or changing its sample buffer, sample count, sample rate or channel
+    /// count is detected automatically. Call this method after editing the clip's samples in
+    /// place, or call [`Self::refresh_clips`] for every entity.
+    pub fn refresh_clip(&mut self, entity: Entity) -> bool {
+        self.clips.remove(&entity).is_some()
     }
 
     /// Starts or resumes the scene source on `entity` through the core [`CoreAudioEngine`]
@@ -468,13 +512,20 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     }
 
     fn clip_handle(&mut self, entity: Entity, clip: &AudioClip) -> ClipHandle {
-        if let Some(handle) = self.clips.get(&entity) {
-            if core_clip_matches(handle.clip(), clip) {
-                return handle.clone();
+        let identity = ClipIdentity::new(clip);
+        if let Some(cached) = self.clips.get(&entity) {
+            if cached.identity == identity {
+                return cached.handle.clone();
             }
         }
         let handle = ClipHandle::new(clip.to_core());
-        self.clips.insert(entity, handle.clone());
+        self.clips.insert(
+            entity,
+            CachedClip {
+                identity,
+                handle: handle.clone(),
+            },
+        );
         handle
     }
 }
@@ -495,32 +546,4 @@ fn write_voice_state(src: &mut AudioSource, voice: &CoreAudioSource) {
     src.started = true;
     src.playing = voice.is_playing();
     src.time = voice.cursor_seconds() as f32;
-}
-
-fn core_clip_matches(core: &CoreAudioClip, scene: &AudioClip) -> bool {
-    let channels = scene.channels.max(1) as usize;
-    let expected_len = scene.samples.len() - scene.samples.len() % channels;
-    if core.sample_rate != scene.sample_rate
-        || core.channels as usize != channels
-        || core.samples.len() != expected_len
-    {
-        return false;
-    }
-    let scene_samples = &scene.samples[..expected_len];
-    if core.samples.as_slice() == scene_samples {
-        return true;
-    }
-    // Scene clips can be mutated through public fields after construction; compare the
-    // sanitized values that conversion would produce.
-    core.samples
-        .iter()
-        .zip(scene_samples)
-        .all(|(core_sample, scene_sample)| {
-            let scene_sample = if scene_sample.is_finite() {
-                scene_sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            *core_sample == scene_sample
-        })
 }

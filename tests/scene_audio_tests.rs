@@ -459,6 +459,7 @@ fn scene_clip_cache_refreshes_when_clip_changes() {
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.25; 4]);
 
+    // Replacing the clip gives a new sample buffer, so the cache refreshes automatically.
     {
         let src = source_mut(&mut scene, entity);
         src.clip = Some(AudioClip::from_mono("b", 8_000, vec![0.5; 4]));
@@ -466,12 +467,29 @@ fn scene_clip_cache_refreshes_when_clip_changes() {
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.5; 4]);
 
+    // An in-place sample edit keeps the same buffer identity, so the cached clip stays in use
+    // until a refresh is requested.
     {
         let src = source_mut(&mut scene, entity);
         src.clip.as_mut().unwrap().samples[0] = 0.75;
     }
     assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.5; 4]);
+    assert!(engine.refresh_clip(entity));
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
     assert_samples(&engine.take_buffer(), &[0.75, 0.5, 0.5, 0.5]);
+
+    // A second in-place edit uses the global refresh path.
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().samples[1] = 0.25;
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.75, 0.5, 0.5, 0.5]);
+    engine.refresh_clips();
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.75, 0.25, 0.5, 0.5]);
+    assert!(!engine.refresh_clip(999));
 
     {
         let src = source_mut(&mut scene, entity);
@@ -481,6 +499,70 @@ fn scene_clip_cache_refreshes_when_clip_changes() {
     assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
     let src = source(&scene, entity);
     assert!(!src.playing, "a source with no clip stops when mixed");
+    assert!(
+        !engine.refresh_clip(entity),
+        "pruning drops the cached clip"
+    );
+}
+
+#[test]
+fn scene_clip_cache_tracks_buffer_and_format_changes() {
+    let mut scene = Scene::new("cache-key");
+    let entity = scene.create_game_object("Voice");
+    scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(AudioClip::from_mono("a", 8_000, vec![0.25; 4])).with_looping(true));
+
+    let mut engine = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.25; 4]);
+
+    // A new sample buffer of the same length changes the buffer identity.
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().samples = vec![0.5; 4];
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.5; 4]);
+
+    // Growing the buffer changes the sample count.
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip
+            .as_mut()
+            .unwrap()
+            .samples
+            .extend_from_slice(&[0.75, 0.75]);
+    }
+    assert_eq!(engine.mix(&mut scene, 6.0 / 8_000.0), 6);
+    assert_samples(&engine.take_buffer(), &[0.5, 0.5, 0.5, 0.5, 0.75, 0.75]);
+
+    // Replacing the samples updates the cache; sample-rate and channel edits refresh it too.
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().samples = vec![0.1, 0.2, 0.3, 0.4];
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.1, 0.2, 0.3, 0.4]);
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().sample_rate = 16_000;
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.1, 0.3, 0.1, 0.3]);
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().sample_rate = 8_000;
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.1, 0.2, 0.3, 0.4]);
+    {
+        let src = source_mut(&mut scene, entity);
+        src.clip.as_mut().unwrap().channels = 2;
+    }
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.15, 0.35, 0.15, 0.35]);
 }
 
 #[test]
