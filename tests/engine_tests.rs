@@ -3048,3 +3048,280 @@ fn engine_render_to_texture_targets_keep_main_image_and_target_resolution() {
     assert!(engine.render_texture("Missing").is_none());
     assert!(engine.render_texture_mut("Lazy").is_some());
 }
+
+#[test]
+fn engine_translucent_camera_ui_blends_over_preserved_camera_color() {
+    let mut engine = Engine::new();
+    let cam_a = engine.create_camera();
+    let cam_b = engine.scene.create_game_object("Half UI Camera");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    configure_clear_camera(
+        &mut engine,
+        cam_a,
+        CameraClearFlags::SolidColor,
+        Color::GREEN,
+        0,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_b,
+        CameraClearFlags::DepthOnly,
+        Color::BLACK,
+        1,
+    );
+    {
+        let camera_a = engine
+            .scene
+            .get_mut(cam_a)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera_a.far_clip_plane = 5.0;
+    }
+    {
+        let camera_b = engine
+            .scene
+            .get_mut(cam_b)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera_b.far_clip_plane = 12.0;
+    }
+    let canvas = engine.scene.create_game_object("Half Canvas");
+    engine.scene.get_mut(canvas).unwrap().add(
+        Canvas::with_render_mode(CanvasRenderMode::ScreenSpaceCamera).with_plane_distance(10.0),
+    );
+    let fill = engine.scene.create_child(canvas, "Half Red").unwrap();
+    {
+        let obj = engine.scene.get_mut(fill).unwrap();
+        obj.add(RectTransform::center(Vec2::new(60.0, 40.0)));
+        obj.add(Image::colored(Color::new(1.0, 0.0, 0.0, 0.5)));
+    }
+
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        (center.r - 0.5).abs() < 0.12 && center.g > 0.3 && center.g < 0.7 && center.b < 0.1,
+        "half-alpha UI over preserved green must not double-multiply red: {center:?}"
+    );
+    let corner = image.pixel(2, 2);
+    assert!(
+        corner.g > 0.65 && corner.r < 0.25 && corner.b < 0.25,
+        "outside the UI canvas the lower camera background stays: {corner:?}"
+    );
+}
+
+#[test]
+fn engine_shared_render_target_composites_cameras_and_skips_overlay_ui() {
+    let mut engine = Engine::new();
+    let cam_main = engine.create_camera();
+    let cam_a = engine.scene.create_game_object("Target A");
+    engine.scene.get_mut(cam_a).unwrap().add(Camera::default());
+    let cam_b = engine.scene.create_game_object("Target B");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+    let is_green = |c: Color| c.g > 0.65 && c.r < 0.25 && c.b < 0.25;
+    let is_blue = |c: Color| c.b > 0.65 && c.r < 0.25 && c.g < 0.25;
+
+    add_layered_cube(&mut engine, "Blue", Color::BLUE, 2, Vec3::ZERO, 1.0);
+    configure_clear_camera(
+        &mut engine,
+        cam_main,
+        CameraClearFlags::SolidColor,
+        Color::from_rgb8(20, 20, 20),
+        0,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_a,
+        CameraClearFlags::SolidColor,
+        Color::RED,
+        1,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_b,
+        CameraClearFlags::DepthOnly,
+        Color::BLACK,
+        2,
+    );
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_main)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 0;
+    }
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_a)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 0;
+        camera.target_texture = Some("Shared".to_string());
+    }
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_b)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 1 << 2;
+        camera.target_texture = Some("Shared".to_string());
+    }
+    engine.create_render_texture("Shared", 32, 24);
+    engine.ui_screen_size = Vec2::new(120.0, 80.0);
+    let overlay = engine.scene.create_game_object("Overlay");
+    engine.scene.get_mut(overlay).unwrap().add(Canvas::new());
+    let fill = engine.scene.create_child(overlay, "Fill").unwrap();
+    {
+        let obj = engine.scene.get_mut(fill).unwrap();
+        obj.add(RectTransform::center(Vec2::new(240.0, 160.0)));
+        obj.add(Image::colored(Color::GREEN));
+    }
+
+    let main = engine.render(120, 80).unwrap();
+    assert!(
+        is_green(main.pixel(60, 40)),
+        "overlay canvas must draw on the main image: {:?}",
+        main.pixel(60, 40)
+    );
+    let shared = engine.render_texture("Shared").unwrap();
+    assert_eq!((shared.width(), shared.height()), (32, 24));
+    assert!(
+        is_blue(shared.pixel(16, 12)),
+        "higher-depth camera draws its blue cube over red in the shared target: {:?}",
+        shared.pixel(16, 12)
+    );
+    let corner = shared.pixel(16, 1);
+    assert!(
+        is_red(corner),
+        "lower-depth target camera red survives and overlay UI stays off the target: {corner:?}"
+    );
+    assert!(!is_green(corner));
+}
+
+#[test]
+fn engine_render_target_repairs_malformed_buffers_without_panicking() {
+    let mut engine = Engine::new();
+    let camera = engine.create_camera();
+    configure_clear_camera(
+        &mut engine,
+        camera,
+        CameraClearFlags::SolidColor,
+        Color::BLUE,
+        0,
+    );
+    engine
+        .scene
+        .get_mut(camera)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .target_texture = Some("Broken".to_string());
+    engine.create_render_texture("Broken", 8, 8);
+    {
+        let target = engine.render_texture_mut("Broken").unwrap();
+        target.image.width = 6;
+        target.image.pixels.truncate(3);
+        target.depth.truncate(1);
+    }
+    let _ = engine.render(40, 30).unwrap();
+    let target = engine.render_texture("Broken").unwrap();
+    assert_eq!((target.width(), target.height()), (6, 8));
+    assert_eq!(target.image.pixels.len(), 48);
+    assert_eq!(target.depth.len(), 48);
+    let center = target.pixel(3, 4);
+    assert!(
+        center.b > 0.65 && center.r < 0.25 && center.g < 0.25,
+        "normalized target must render its clear color: {center:?}"
+    );
+    {
+        let target = engine.render_texture_mut("Broken").unwrap();
+        target.image.width = 0;
+        target.image.height = 0;
+        target.image.pixels.clear();
+        target.depth.clear();
+    }
+    let _ = engine.render(40, 30).unwrap();
+    let target = engine.render_texture("Broken").unwrap();
+    assert_eq!((target.width(), target.height()), (1, 1));
+    assert_eq!(target.depth.len(), 1);
+    let pixel = target.pixel(0, 0);
+    assert!(pixel.b > 0.65 && pixel.r < 0.25 && pixel.g < 0.25);
+}
+
+#[test]
+fn preferred_nothing_camera_keeps_shared_depth_for_ui_picking() {
+    let mut engine = Engine::new();
+    let cam_a = engine.create_camera();
+    let cam_b = engine.scene.create_game_object("Nothing Camera");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    configure_clear_camera(
+        &mut engine,
+        cam_a,
+        CameraClearFlags::SolidColor,
+        Color::GREEN,
+        0,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_b,
+        CameraClearFlags::Nothing,
+        Color::BLACK,
+        1,
+    );
+    let blocker = engine.create_primitive(Primitive::Cube, "Blocker");
+    engine.scene.set_scale(blocker, Vec3::splat(0.6));
+    engine.scene.get_mut(blocker).unwrap().layer = 1;
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_a)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 1 << 1;
+    }
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_b)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 0;
+    }
+    engine.primary_camera = Some(cam_b);
+    engine.ui_screen_size = Vec2::new(400.0, 300.0);
+    let (_button, clicks) = add_world_click_button(&mut engine, Color::RED, 0);
+    let canvas = engine.scene.parent(_button).unwrap();
+    engine.scene.set_position(canvas, Vec3::new(0.0, 0.0, 1.0));
+
+    // Camera A's cube remains visible through camera B's Nothing clear; world UI behind the
+    // cube must stay hidden and must not take clicks under the preferred Nothing camera.
+    let image = engine.render(400, 300).unwrap();
+    let center = image.pixel(200, 150);
+    assert!(
+        !(center.r > 0.6 && center.g < 0.3 && center.b < 0.3),
+        "hidden world UI must not draw over an earlier camera's cube: {center:?}"
+    );
+    click_engine_at(&mut engine, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        clicks.get(),
+        0,
+        "preferred Nothing camera must keep visible shared depth for picking"
+    );
+    engine.render(400, 300).unwrap();
+    click_engine_at(&mut engine, Vec2::new(226.0, 150.0));
+    assert_eq!(
+        clicks.get(),
+        1,
+        "world UI outside the blocker stays clickable under Nothing"
+    );
+}

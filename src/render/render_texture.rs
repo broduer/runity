@@ -58,9 +58,23 @@ impl RenderTexture {
         self.image.to_texture(self.name.clone())
     }
 
-    /// Resizes the depth buffer when it does not match the image dimensions.
-    pub(crate) fn sync_depth(&mut self) {
+    /// Makes the image pixel and depth buffers match the image dimensions.
+    ///
+    /// Zero dimensions are clamped to 1. Short pixel or depth buffers are extended with
+    /// transparent black pixels and empty depth values; extra entries are removed.
+    pub(crate) fn normalize(&mut self) {
+        if self.image.width == 0 {
+            self.image.width = 1;
+        }
+        if self.image.height == 0 {
+            self.image.height = 1;
+        }
         let len = self.image.width.saturating_mul(self.image.height);
+        if self.image.pixels.len() < len {
+            self.image.pixels.resize(len, Color::CLEAR);
+        } else if self.image.pixels.len() > len {
+            self.image.pixels.truncate(len);
+        }
         if self.depth.len() != len {
             self.depth.resize(len, f32::INFINITY);
         }

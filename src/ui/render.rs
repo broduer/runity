@@ -1367,16 +1367,7 @@ fn raster_offscreen_triangle(
                     }
                 }
             }
-            let alpha = src.a.clamp(0.0, 1.0);
-            let dst = target.pixels[idx];
-            let inv = 1.0 - alpha;
-            // Offscreen buffers start transparent, so their RGB is already premultiplied by alpha.
-            target.pixels[idx] = Color::new(
-                src.r + dst.r * inv,
-                src.g + dst.g * inv,
-                src.b + dst.b * inv,
-                (alpha + dst.a * inv).clamp(0.0, 1.0),
-            );
+            target.blend_pixel(px, py, src);
             if let Some(ui_depth) = world_ui_depth.as_deref_mut() {
                 if let Some(stored) = ui_depth.get_mut(idx) {
                     if z < *stored {

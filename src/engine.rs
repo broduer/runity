@@ -1207,10 +1207,15 @@ impl Engine {
             None => ui::compute(&self.scene, self.ui_screen_size),
         };
         // Use the last rendered world depth for the same camera and size so hidden canvases do
-        // not take pointer events. A camera switch or layout size change ignores the stale cache.
-        let depth_camera = camera_context
-            .as_ref()
-            .map(|(entity, _, world)| (*entity, *world));
+        // not take pointer events. A camera switch, layout size change or camera render target
+        // ignores the stale cache.
+        let depth_camera = camera_context.as_ref().and_then(|(entity, camera, world)| {
+            if camera.target_texture.is_none() {
+                Some((*entity, *world))
+            } else {
+                None
+            }
+        });
         let ui_events = match self
             .ui_occlusion
             .depth_for(self.ui_screen_size, depth_camera)
@@ -1537,8 +1542,8 @@ impl Engine {
     /// their viewport in ascending depth order with per-camera clear flags, so higher depth
     /// cameras draw over lower depth cameras where their clear flags keep or clear pixels.
     /// `DepthOnly` keeps color and clears depth; `Nothing` keeps color and depth and depth-tests
-    /// geometry against earlier or target content. `Skybox` and `SolidColor` clear both color and
-    /// depth. `ScreenSpaceOverlay` canvases draw once on the main image after all cameras;
+    /// geometry and camera-bound UI against earlier or target content. `Skybox` and `SolidColor`
+    /// clear both color and depth. `ScreenSpaceOverlay` canvases draw once on the main image after all cameras;
     /// camera-bound UI draws into each camera's destination. [`Camera::depth`] ties keep scene
     /// walk order. The preferred camera's depth buffer feeds depth-aware UI picking when that
     /// camera renders to the main image.
@@ -1581,14 +1586,16 @@ impl Engine {
             let clear_flags = camera.clear_flags();
             let target_name = camera.target_texture.clone();
             if let Some(name) = target_name.as_deref() {
-                self.render_textures
+                let target = self
+                    .render_textures
                     .entry(name.to_string())
                     .or_insert_with(|| RenderTexture::new(name.to_string(), w, h));
+                target.normalize();
             }
             let (render_w, render_h) = target_name
                 .as_deref()
                 .and_then(|name| self.render_textures.get(name))
-                .map(|target| (target.width().max(1), target.height().max(1)))
+                .map(|target| (target.width(), target.height()))
                 .unwrap_or((w, h));
             let render_size = Vec2::new(render_w as f32, render_h as f32);
             let frame = render_scene_frame_with_billboards(
@@ -1603,6 +1610,13 @@ impl Engine {
             let mut depth = frame.depth;
             let mut cam_stats = frame.stats;
 
+            // Composite this camera only inside its viewport; higher depths draw later.
+            let (vx, vy, vw, vh) = camera.viewport_pixels(render_w, render_h);
+            let x0 = (vx.floor() as i64).clamp(0, render_w as i64) as usize;
+            let x1 = ((vx + vw).ceil() as i64).clamp(0, render_w as i64) as usize;
+            let y0 = (vy.floor() as i64).clamp(0, render_h as i64) as usize;
+            let y1 = ((vy + vh).ceil() as i64).clamp(0, render_h as i64) as usize;
+
             // Tilemaps are drawn over the world with their own depth pass. Merge tile depths into
             // the world-surface depth buffer so tilemaps occlude UI rendering and picking.
             tilemap::render_tilemaps_with_occlusion(
@@ -1614,8 +1628,36 @@ impl Engine {
                 &mut depth,
             );
 
+            // With Nothing, camera-bound UI must depth-test against the destination depth that
+            // earlier cameras or previous target renders left behind.
+            let mut merged_ui_depth: Option<Vec<f32>> = None;
+            if clear_flags == CameraClearFlags::Nothing {
+                let prior = match target_name.as_deref() {
+                    Some(name) => self
+                        .render_textures
+                        .get(name)
+                        .map(|target| target.depth.as_slice()),
+                    None => Some(screen_depth.as_slice()),
+                };
+                if let Some(prior) = prior {
+                    let mut merged = depth.clone();
+                    for py in y0..y1 {
+                        let row = py * render_w;
+                        for px in x0..x1 {
+                            let idx = row + px;
+                            if let Some(&existing) = prior.get(idx) {
+                                if existing < merged[idx] {
+                                    merged[idx] = existing;
+                                }
+                            }
+                        }
+                    }
+                    merged_ui_depth = Some(merged);
+                }
+            }
+
             // World-space and camera-space canvases are depth-tested against rendered world
-            // surfaces.
+            // surfaces, plus preserved destination depth for Nothing.
             let layout = ui::compute_with_camera(
                 &self.scene,
                 render_size,
@@ -1626,18 +1668,12 @@ impl Engine {
                 &layout,
                 &mut cam_image,
                 &mut cam_stats,
-                Some(&depth),
+                Some(merged_ui_depth.as_deref().unwrap_or(&depth)),
             );
 
-            // Composite this camera only inside its viewport; higher depths draw later.
-            let (vx, vy, vw, vh) = camera.viewport_pixels(render_w, render_h);
-            let x0 = (vx.floor() as i64).clamp(0, render_w as i64) as usize;
-            let x1 = ((vx + vw).ceil() as i64).clamp(0, render_w as i64) as usize;
-            let y0 = (vy.floor() as i64).clamp(0, render_h as i64) as usize;
-            let y1 = ((vy + vh).ceil() as i64).clamp(0, render_h as i64) as usize;
             if let Some(name) = target_name.as_deref() {
                 if let Some(target) = self.render_textures.get_mut(name) {
-                    target.sync_depth();
+                    target.normalize();
                     composite_camera_frame(
                         &mut target.image,
                         &mut target.depth,
@@ -1662,8 +1698,12 @@ impl Engine {
                 if target_name.is_some() {
                     self.ui_occlusion.clear();
                 } else {
-                    self.ui_occlusion
-                        .store(depth, (w, h), camera_entity, camera_world);
+                    self.ui_occlusion.store(
+                        screen_depth.clone(),
+                        (w, h),
+                        camera_entity,
+                        camera_world,
+                    );
                 }
             }
         }
@@ -1703,6 +1743,9 @@ fn composite_camera_frame(
         return;
     }
     let len = w.saturating_mul(h);
+    if destination.pixels.len() < len || source.pixels.len() < len {
+        return;
+    }
     if dest_depth.len() != len {
         dest_depth.resize(len, f32::INFINITY);
     }
@@ -1726,43 +1769,25 @@ fn composite_camera_frame(
                     // Fresh camera depth overwrites old depth inside the viewport.
                     dest_depth[idx] = src_z;
                     if src_color.a.is_finite() {
-                        composite_over_pixel(&mut destination.pixels[idx], src_color);
+                        destination.blend_pixel(px as i32, py as i32, src_color);
                     }
                 }
                 CameraClearFlags::Nothing => {
                     if src_z.is_finite() {
                         if src_z <= dest_depth[idx] + 1e-6 {
                             if src_color.a.is_finite() {
-                                composite_over_pixel(&mut destination.pixels[idx], src_color);
+                                destination.blend_pixel(px as i32, py as i32, src_color);
                             }
                             dest_depth[idx] = src_z;
                         }
                     } else if src_color.a.is_finite() {
                         // Pixels with only camera-bound UI have no world depth; keep old depth.
-                        composite_over_pixel(&mut destination.pixels[idx], src_color);
+                        destination.blend_pixel(px as i32, py as i32, src_color);
                     }
                 }
             }
         }
     }
-}
-
-fn composite_over_pixel(dst: &mut Color, src: Color) {
-    let a = src.a.clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return;
-    }
-    if a >= 1.0 {
-        *dst = src;
-        return;
-    }
-    let inv = 1.0 - a;
-    *dst = Color::new(
-        src.r * a + dst.r * inv,
-        src.g * a + dst.g * inv,
-        src.b * a + dst.b * inv,
-        (a + dst.a * inv).clamp(0.0, 1.0),
-    );
 }
 
 fn merge_render_stats(total: &mut RenderStats, add: &RenderStats) {

@@ -867,3 +867,22 @@ fn render_texture_clamps_size_and_exposes_pixels() {
     assert_eq!(texture.name, "Tiny");
     assert_eq!((texture.width, texture.height), (1, 1));
 }
+
+#[test]
+fn image_buffer_blends_straight_alpha_over_transparent_pixels() {
+    let mut image = ImageBuffer::new(1, 1, Color::CLEAR);
+    image.blend_pixel(0, 0, Color::new(1.0, 0.0, 0.0, 0.5));
+    let first = image.pixel(0, 0);
+    assert!(
+        (first.r - 1.0).abs() < 1e-5 && first.g < 1e-5 && (first.a - 0.5).abs() < 1e-5,
+        "straight-alpha blend over transparent keeps source RGB: {first:?}"
+    );
+    image.blend_pixel(0, 0, Color::new(0.0, 0.0, 1.0, 0.5));
+    let second = image.pixel(0, 0);
+    assert!(
+        (second.r - 1.0 / 3.0).abs() < 1e-4
+            && (second.b - 2.0 / 3.0).abs() < 1e-4
+            && (second.a - 0.75).abs() < 1e-4,
+        "straight-alpha source-over weights destination alpha: {second:?}"
+    );
+}

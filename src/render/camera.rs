@@ -17,7 +17,8 @@ pub enum CameraClearFlags {
     SolidColor,
     /// Clears depth but keeps existing color; uncovered pixels keep earlier or target content.
     DepthOnly,
-    /// Clears neither color nor depth; geometry depth-tests against earlier or target content.
+    /// Clears neither color nor depth; geometry and camera-bound UI depth-test against earlier
+    /// or target content.
     Nothing,
 }
 

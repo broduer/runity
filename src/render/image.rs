@@ -95,11 +95,13 @@ impl ImageBuffer {
         }
     }
 
-    /// Alpha-blends `color` over the pixel at `(x, y)` using source-over composition.
+    /// Alpha-blends `color` over the pixel at `(x, y)` using straight-alpha source-over
+    /// composition.
     ///
-    /// The source alpha is clamped to `0..=1`; out-of-bounds coordinates and fully
-    /// transparent colors are ignored. The destination alpha becomes
-    /// `a + dst_alpha * (1 - a)`.
+    /// The source alpha is clamped to `0..=1`; out-of-bounds coordinates and fully transparent
+    /// colors are ignored. Over a transparent destination the stored color is `color.rgb` and
+    /// the alpha is `a`. In general the destination alpha becomes `a + dst_alpha * (1 - a)` and
+    /// the stored RGB is weighted by the destination alpha.
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
         if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
             return;
@@ -113,11 +115,23 @@ impl ImageBuffer {
             return;
         }
         let dst = self.pixels[idx];
+        let dst_a = if dst.a.is_finite() {
+            dst.a.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if dst_a <= 0.0 {
+            self.pixels[idx] = Color::new(color.r, color.g, color.b, a);
+            return;
+        }
+        let out_a = a + dst_a * (1.0 - a);
+        let inv = 1.0 / out_a;
+        let dst_w = dst_a * (1.0 - a);
         self.pixels[idx] = Color::new(
-            color.r * a + dst.r * (1.0 - a),
-            color.g * a + dst.g * (1.0 - a),
-            color.b * a + dst.b * (1.0 - a),
-            (a + dst.a * (1.0 - a)).clamp(0.0, 1.0),
+            (color.r * a + dst.r * dst_w) * inv,
+            (color.g * a + dst.g * dst_w) * inv,
+            (color.b * a + dst.b * dst_w) * inv,
+            out_a.clamp(0.0, 1.0),
         );
     }
 
