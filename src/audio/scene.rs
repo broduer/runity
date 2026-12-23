@@ -6,18 +6,23 @@
 //! components stay the source of truth for clip, volume, pitch, looping, play state and cursor,
 //! so the bridge can be enabled or disabled between frames without losing position.
 //!
-//! The core mixer is two-dimensional: it applies volume, pitch resampling, looping and channel
-//! conversion. It does not apply spatial attenuation or panning, mixer buses or bus effects.
-//! Use the built-in [`crate::audio::AudioEngine`] when those features are needed.
+//! The core mixer applies volume, pitch resampling, looping, channel conversion, spatial
+//! attenuation and stereo panning. During each mix, the first active object with an
+//! [`AudioListener`] supplies the listener position and right direction, and every active scene
+//! [`AudioSource`] contributes its world position plus `spatial_blend`, `min_distance` and
+//! `max_distance` to the core [`SpatialListener`] and core source. The bridge does not apply
+//! mixer buses, bus effects or one-shot voices; use the built-in [`crate::audio::AudioEngine`]
+//! when those features are needed.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::audio::{
-    AudioClip, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine, CoreAudioMixer,
-    CoreAudioSource, NullAudioEngine,
+    AudioClip, AudioListener, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine,
+    CoreAudioMixer, CoreAudioSource, NullAudioEngine, SpatialListener,
 };
 use crate::core::{Entity, Scene};
+use crate::math::Vec3;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct ClipIdentity {
@@ -114,8 +119,9 @@ pub enum SceneAudioBackend {
     /// The standalone `audio` core crate, driven by [`SceneAudioEngine`].
     ///
     /// In this mode [`Engine::update`](crate::engine::Engine::update) mixes active scene
-    /// [`AudioSource`] components into [`SceneAudioEngine`]'s buffer. Spatial fields, mixer
-    /// buses and one-shot voices belong to the built-in backend and are not applied here.
+    /// [`AudioSource`] components into [`SceneAudioEngine`]'s buffer. Spatial fields and the
+    /// active [`AudioListener`] are applied through the core mixer; mixer buses, bus effects
+    /// and one-shot voices belong to the built-in backend and are not applied here.
     Core,
 }
 
@@ -138,8 +144,11 @@ pub enum SceneAudioBackend {
 /// [`NullAudioEngine`]; use [`Self::with_backend`] to install another engine, then inspect it
 /// with [`Self::backend`] or [`Self::backend_mut`].
 ///
-/// The core mixer handles volume, pitch resampling, looping and mono/stereo conversion, but
-/// not spatial attenuation or panning, mixer buses or bus effects.
+/// The core mixer handles volume, pitch resampling, looping, mono/stereo conversion, spatial
+/// attenuation and stereo panning. Each mix reads the first active [`AudioListener`] for
+/// listener position and right direction, and each active source's world position,
+/// `spatial_blend`, `min_distance` and `max_distance` for attenuation and panning. Mixer buses
+/// and bus effects are not applied.
 pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     mixer: CoreAudioMixer,
     backend: B,
@@ -330,8 +339,11 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// Non-positive or non-finite values do nothing and return `0`. One call renders at most
     /// 30 seconds of output. On the first mix, an active source with `play_on_awake` set starts
     /// playing, matching the built-in engine. Active sources that are not playing or are muted
-    /// stay silent; an empty clip stops its source and resets its cursor. The backend receives
-    /// one `update(rendered_seconds)` call per mix that produces frames, where
+    /// stay silent; an empty clip stops its source and resets its cursor. The first active
+    /// [`AudioListener`] supplies spatial listener position and right direction; sources with a
+    /// position and non-zero `spatial_blend` are attenuated between `min_distance` and
+    /// `max_distance` and panned on stereo output. The backend receives one
+    /// `update(rendered_seconds)` call per mix that produces frames, where
     /// `rendered_seconds` is the produced frame count divided by the output sample rate
     /// (capped at 30 seconds and rounded to whole frames).
     pub fn mix(&mut self, scene: &mut Scene, dt: f32) -> usize {
@@ -356,8 +368,10 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// changing the scene or this engine.
     ///
     /// The render uses fresh source runtime state and a temporary engine with this engine's
-    /// output sample rate and channels, so `play_on_awake` sources start at frame zero. Durations
-    /// that are non-positive or non-finite, or shorter than one output frame, return an error.
+    /// output sample rate and channels, so `play_on_awake` sources start at frame zero. Spatial
+    /// fields and the first active [`AudioListener`] in the scene apply to the offline render.
+    /// Durations that are non-positive or non-finite, or shorter than one output frame, return
+    /// an error.
     pub fn render_to_buffer(&self, scene: &Scene, duration: f32) -> Result<CoreAudioClip, String> {
         if !duration.is_finite() || duration <= 0.0 {
             return Err(format!("invalid render duration: {duration}"));
@@ -441,9 +455,21 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             return false;
         };
 
+        let mut listener: Option<SpatialListener> = None;
         let mut entity_ids: Vec<Entity> = Vec::new();
         scene.walk(|entity, obj| {
-            if scene.is_active(entity) && obj.has::<AudioSource>() {
+            if !scene.is_active(entity) {
+                return;
+            }
+            if listener.is_none() && obj.has::<AudioListener>() {
+                let pos = scene.position(entity);
+                let right = scene.right(entity);
+                listener = Some(SpatialListener::new(
+                    [pos.x, pos.y, pos.z],
+                    [right.x, right.y, right.z],
+                ));
+            }
+            if obj.has::<AudioSource>() {
                 entity_ids.push(entity);
             }
         });
@@ -452,6 +478,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         let mut voice_entities: Vec<Entity> = Vec::new();
         let mut voices: Vec<CoreAudioSource> = Vec::new();
         for entity in entity_ids {
+            let position = scene.position(entity);
             let voice = {
                 let Some(src) = scene_source_mut(scene, entity) else {
                     continue;
@@ -475,14 +502,14 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                         src.time = 0.0;
                         continue;
                     }
-                    Some(_) => self.voice_from_source(entity, src),
+                    Some(_) => self.voice_from_source(entity, src, position),
                 }
             };
             voice_entities.push(entity);
             voices.push(voice);
         }
 
-        let mixed = self.mixer.mix(&mut voices, frames);
+        let mixed = self.mixer.mix_with_listener(&mut voices, frames, listener);
         for (entity, voice) in voice_entities.iter().zip(voices.iter()) {
             if let Some(src) = scene_source_mut(scene, *entity) {
                 write_voice_state(src, voice);
@@ -513,17 +540,23 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     }
 
     fn read_voice(&mut self, scene: &Scene, entity: Entity) -> Option<CoreAudioSource> {
+        let position = scene.position(entity);
         let src = scene.get(entity)?.get::<AudioSource>()?;
-        Some(self.voice_from_source(entity, src))
+        Some(self.voice_from_source(entity, src, position))
     }
 
-    fn voice_from_source(&mut self, entity: Entity, src: &AudioSource) -> CoreAudioSource {
+    fn voice_from_source(
+        &mut self,
+        entity: Entity,
+        src: &AudioSource,
+        position: Vec3,
+    ) -> CoreAudioSource {
         let seconds = if src.time.is_finite() && src.time > 0.0 {
             src.time as f64
         } else {
             0.0
         };
-        match src.clip.as_ref().filter(|clip| !clip.is_empty()) {
+        let mut voice = match src.clip.as_ref().filter(|clip| !clip.is_empty()) {
             Some(clip) => {
                 let handle = self.clips.handle(entity, clip);
                 let mut voice = CoreAudioSource::new(handle);
@@ -558,7 +591,10 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 }
                 voice
             }
-        }
+        };
+        voice.set_position([position.x, position.y, position.z]);
+        voice.set_spatial(src.spatial_blend, src.min_distance, src.max_distance);
+        voice
     }
 }
 

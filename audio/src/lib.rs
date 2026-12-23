@@ -2,7 +2,8 @@
 //!
 //! The crate provides an in-memory PCM clip buffer with WAV loading, an [`AudioSource`]
 //! component, an [`AudioEngine`] trait with a device-free [`NullAudioEngine`], and an offline
-//! [`AudioMixer`] that sums playing sources into one clipped output buffer.
+//! [`AudioMixer`] that sums playing sources into one clipped output buffer, including spatial
+//! attenuation and stereo panning against an optional [`SpatialListener`].
 //!
 //! ```
 //! use audio::{AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine};
@@ -24,10 +25,12 @@ mod clip;
 mod engine;
 mod mixer;
 mod source;
+mod spatial;
 mod wav;
 
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
+pub use spatial::SpatialListener;
 pub use wav::{decode_wav, encode_wav, load_wav, write_wav, WavError};

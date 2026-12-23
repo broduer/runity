@@ -18,7 +18,9 @@ pub enum PlayState {
 ///
 /// The source holds a shared clip handle, linear volume, pitch multiplier, loop flag, and
 /// [`PlayState`]. The mixer advances its cursor while it is [`PlayState::Playing`]; pausing keeps
-/// the cursor, and stopping resets it to frame zero.
+/// the cursor, and stopping resets it to frame zero. A source can also carry a world-space
+/// position, spatial blend and distance range for spatial mixing against a
+/// [`SpatialListener`](crate::SpatialListener).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSource {
     /// Clip played by this source, or `None` for silence.
@@ -30,6 +32,17 @@ pub struct AudioSource {
     pub pitch: f32,
     /// When `true`, playback wraps to frame zero after the clip end.
     pub looping: bool,
+    /// World-space position for spatial mixing, or `None` for a non-spatial voice.
+    pub position: Option<[f32; 3]>,
+    /// Spatial mix amount (`0.0` = 2D, `1.0` = fully spatial). Rendering clamps it to
+    /// `0.0..=1.0`; non-finite values become `0.0`.
+    pub spatial_blend: f32,
+    /// Distance within which spatial attenuation is at full volume, in world units.
+    /// Rendering clamps it to non-negative values; non-finite values become `1.0`.
+    pub min_distance: f32,
+    /// Distance at which spatial attenuation reaches zero, in world units. Rendering raises it
+    /// to at least `min_distance + 1e-4`; non-finite values become `500.0`.
+    pub max_distance: f32,
     /// Current playback state.
     pub play_state: PlayState,
     cursor_frames: f64,
@@ -42,6 +55,10 @@ impl Default for AudioSource {
             volume: 1.0,
             pitch: 1.0,
             looping: false,
+            position: None,
+            spatial_blend: 0.0,
+            min_distance: 1.0,
+            max_distance: 500.0,
             play_state: PlayState::Stopped,
             cursor_frames: 0.0,
         }
@@ -95,6 +112,22 @@ impl AudioSource {
         self
     }
 
+    /// Sets the world-space position used for spatial mixing and returns the source for
+    /// chaining.
+    pub fn with_position(mut self, position: [f32; 3]) -> Self {
+        self.set_position(position);
+        self
+    }
+
+    /// Sets the spatial mix amount, full-volume distance and silent distance, and returns the
+    /// source for chaining.
+    ///
+    /// See [`AudioSource::set_spatial`] for the clamping rules.
+    pub fn with_spatial(mut self, blend: f32, min_distance: f32, max_distance: f32) -> Self {
+        self.set_spatial(blend, min_distance, max_distance);
+        self
+    }
+
     /// Sets the linear volume, clamping finite values to `0.0..=8.0` and mapping non-finite
     /// values to `0.0`.
     pub fn set_volume(&mut self, volume: f32) {
@@ -110,6 +143,30 @@ impl AudioSource {
     /// Sets whether playback loops.
     pub fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
+    }
+
+    /// Sets the world-space position used for spatial mixing.
+    pub fn set_position(&mut self, position: [f32; 3]) {
+        self.position = Some(position);
+    }
+
+    /// Clears the world-space position so the source mixes as a non-spatial voice.
+    pub fn clear_position(&mut self) {
+        self.position = None;
+    }
+
+    /// Sets the spatial mix amount, full-volume distance and silent distance.
+    ///
+    /// Finite `blend` clamps to `0.0..=1.0` and non-finite `blend` becomes `0.0`. Finite
+    /// `min_distance` clamps to non-negative values and non-finite `min_distance` becomes
+    /// `1.0`. Finite `max_distance` is raised to at least `min_distance + 1e-4`, and
+    /// non-finite `max_distance` becomes `500.0` before the same span rule applies.
+    pub fn set_spatial(&mut self, blend: f32, min_distance: f32, max_distance: f32) {
+        let (blend, min_distance, max_distance) =
+            normalize_spatial(blend, min_distance, max_distance);
+        self.spatial_blend = blend;
+        self.min_distance = min_distance;
+        self.max_distance = max_distance;
     }
 
     /// Starts playback.
@@ -211,6 +268,29 @@ fn normalize_pitch(pitch: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+pub(crate) fn normalize_spatial(
+    blend: f32,
+    min_distance: f32,
+    max_distance: f32,
+) -> (f32, f32, f32) {
+    let blend = if blend.is_finite() {
+        blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let min_distance = if min_distance.is_finite() {
+        min_distance.max(0.0)
+    } else {
+        1.0
+    };
+    let max_distance = if max_distance.is_finite() {
+        max_distance
+    } else {
+        500.0
+    };
+    (blend, min_distance, max_distance.max(min_distance + 1e-4))
 }
 
 fn sanitize_cursor(cursor: f64) -> f64 {

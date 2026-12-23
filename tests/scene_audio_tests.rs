@@ -4,14 +4,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use runity::audio::{
-    AudioClip, AudioCommands, AudioEngine, AudioSource, CoreAudioClip, CoreAudioEngine,
-    CoreAudioSource, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
+    AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource, CoreAudioClip,
+    CoreAudioEngine, CoreAudioSource, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
 use runity::ecs::{
     EcsEntity, SceneCommands, STAGE_FIXED_UPDATE, STAGE_INIT, STAGE_LATE_UPDATE, STAGE_UPDATE,
 };
 use runity::engine::Engine;
+use runity::math::{Quat, Vec3};
 
 fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-4
@@ -1113,4 +1114,103 @@ fn builtin_audio_engine_scene_transport_methods() {
     assert!(!engine.stop(&mut scene, plain));
     assert!(!engine.set_volume(&mut scene, plain, 1.0));
     assert!(!engine.set_pitch(&mut scene, plain, 1.0));
+}
+
+#[test]
+fn scene_core_mix_applies_spatial_fields_and_listener() {
+    let mut scene = Scene::new("core-spatial");
+    let listener = scene.create_game_object("Listener");
+    scene.get_mut(listener).unwrap().add(AudioListener::new());
+    let speaker = scene.create_game_object("Speaker");
+    scene.set_position(speaker, Vec3::new(6.0, 0.0, 0.0));
+    scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 16]))
+            .with_spatial(1.0, 1.0, 11.0)
+            .with_looping(true),
+    );
+
+    let mut engine = SceneAudioEngine::new(8_000, 2);
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    // Halfway attenuation (0.5) with full right pan: left 0.125, right 0.375.
+    assert_samples(&engine.take_buffer(), &[0.125, 0.375, 0.125, 0.375]);
+    let src = source(&scene, speaker);
+    assert!(src.playing);
+    assert!(approx(src.time, 2.0 / 8_000.0));
+    assert_eq!(
+        src.spatial_blend, 1.0,
+        "the bridge keeps scene spatial fields"
+    );
+
+    // Rotating the listener 180 degrees around Y swaps left and right.
+    scene.set_rotation(listener, Quat::from_euler(Vec3::new(0.0, 180.0, 0.0)));
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.375, 0.125]);
+
+    // Moving the listener onto the source gives full volume and center pan.
+    scene.set_position(listener, Vec3::new(6.0, 0.0, 0.0));
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.5, 0.5]);
+
+    // A zero blend stays full volume and centered far from the listener.
+    scene.set_position(listener, Vec3::new(0.0, 0.0, 0.0));
+    scene.set_position(speaker, Vec3::new(50.0, 0.0, 0.0));
+    source_mut(&mut scene, speaker).spatial_blend = 0.0;
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.5, 0.5]);
+
+    // Beyond max_distance the source is silent but its cursor still advances.
+    let src = source_mut(&mut scene, speaker);
+    src.spatial_blend = 1.0;
+    src.min_distance = 1.0;
+    src.max_distance = 20.0;
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
+    assert!(approx(source(&scene, speaker).time, 6.0 / 8_000.0));
+}
+
+#[test]
+fn scene_core_spatial_listener_selection_mono_and_offline() {
+    let mut scene = Scene::new("core-spatial-selection");
+    let speaker = scene.create_game_object("Speaker");
+    scene.set_position(speaker, Vec3::new(6.0, 0.0, 0.0));
+    scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 16]))
+            .with_spatial(1.0, 1.0, 11.0)
+            .with_looping(true),
+    );
+    let mut stereo = SceneAudioEngine::new(8_000, 2);
+
+    // Without a listener the spatial source keeps full volume and center pan.
+    assert_eq!(stereo.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&stereo.take_buffer(), &[0.5, 0.5]);
+
+    // Mono output attenuates by distance without panning.
+    let listener = scene.create_game_object("Listener");
+    scene.get_mut(listener).unwrap().add(AudioListener::new());
+    let mut mono = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(mono.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&mono.take_buffer(), &[0.25]);
+
+    // Inactive listeners are skipped; the first active listener in walk order wins.
+    scene.set_active(listener, false);
+    let listener_b = scene.create_game_object("ListenerB");
+    scene.set_position(listener_b, Vec3::new(6.0, 0.0, 0.0));
+    scene.get_mut(listener_b).unwrap().add(AudioListener::new());
+    let listener_c = scene.create_game_object("ListenerC");
+    scene.get_mut(listener_c).unwrap().add(AudioListener::new());
+    assert_eq!(stereo.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&stereo.take_buffer(), &[0.5, 0.5]);
+
+    // Disabling the first active listener lets the next active listener apply at the origin.
+    scene.set_active(listener_b, false);
+    assert_eq!(stereo.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&stereo.take_buffer(), &[0.125, 0.375]);
+
+    // Offline rendering applies listener and spatial fields without touching scene playback state.
+    let before = source(&scene, speaker).time;
+    let clip = stereo.render_to_buffer(&scene, 1.0 / 8_000.0).unwrap();
+    assert_eq!(clip.channels, 2);
+    assert_samples(&clip.samples, &[0.125, 0.375]);
+    assert!(approx(source(&scene, speaker).time, before));
+    assert!(approx(before, 4.0 / 8_000.0));
 }

@@ -1,7 +1,9 @@
-//! Offline mixer that sums playing sources into one clipped buffer.
+//! Offline mixer that sums playing sources into one clipped buffer, with optional spatial
+//! attenuation and stereo panning.
 
 use crate::clip::AudioClip;
 use crate::source::{AudioSource, PlayState};
+use crate::spatial::{spatial_gains, SpatialListener};
 
 /// Offline mixer for a fixed output sample rate and channel count.
 ///
@@ -13,6 +15,13 @@ use crate::source::{AudioSource, PlayState};
 ///
 /// Output has mono or stereo channels. Mono clips are copied to both stereo channels, and
 /// stereo clips are averaged when mixed to mono.
+///
+/// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
+/// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
+/// at `min_distance` to silence at `max_distance`, and stereo panning moves gain toward the
+/// side of the listener's right axis where the source lies. Mono output applies attenuation
+/// without panning. [`AudioMixer::mix`] mixes without a listener, so every source keeps full
+/// volume and center pan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioMixer {
     /// Output sample rate in frames per second (Hz).
@@ -40,7 +49,24 @@ impl AudioMixer {
 
     /// Renders `frames` output frames and returns an interleaved buffer of
     /// `frames * channels` samples.
+    ///
+    /// Mixes without a listener, so spatial attenuation and panning do not apply.
     pub fn mix(&mut self, sources: &mut [AudioSource], frames: usize) -> Vec<f32> {
+        self.mix_with_listener(sources, frames, None)
+    }
+
+    /// Renders `frames` output frames with an optional spatial listener and returns an
+    /// interleaved buffer of `frames * channels` samples.
+    ///
+    /// With `Some(listener)`, sources that have a position and a non-zero `spatial_blend` are
+    /// attenuated by distance and panned against the listener's right direction. `None` is
+    /// equivalent to [`AudioMixer::mix`].
+    pub fn mix_with_listener(
+        &mut self,
+        sources: &mut [AudioSource],
+        frames: usize,
+        listener: Option<SpatialListener>,
+    ) -> Vec<f32> {
         let channels = self.channels as usize;
         let Some(total) = frames.checked_mul(channels) else {
             return Vec::new();
@@ -50,7 +76,7 @@ impl AudioMixer {
             return Vec::new();
         }
         output.resize(total, 0.0);
-        self.mix_into(sources, &mut output);
+        self.mix_into_with_listener(sources, &mut output, listener);
         output
     }
 
@@ -59,6 +85,20 @@ impl AudioMixer {
     /// The frame count is rounded from `seconds * sample_rate`; non-positive or non-finite
     /// durations, and durations whose frame count overflows, produce an empty buffer.
     pub fn mix_for(&mut self, sources: &mut [AudioSource], seconds: f32) -> Vec<f32> {
+        self.mix_for_with_listener(sources, seconds, None)
+    }
+
+    /// Renders `seconds` of audio with an optional spatial listener into a new interleaved
+    /// buffer.
+    ///
+    /// The frame count is rounded from `seconds * sample_rate`; non-positive or non-finite
+    /// durations, and durations whose frame count overflows, produce an empty buffer.
+    pub fn mix_for_with_listener(
+        &mut self,
+        sources: &mut [AudioSource],
+        seconds: f32,
+        listener: Option<SpatialListener>,
+    ) -> Vec<f32> {
         if !seconds.is_finite() || seconds <= 0.0 {
             return Vec::new();
         }
@@ -67,7 +107,7 @@ impl AudioMixer {
             return Vec::new();
         }
         let frames = frames_f.round() as usize;
-        self.mix(sources, frames)
+        self.mix_with_listener(sources, frames, listener)
     }
 
     /// Renders into an existing interleaved buffer.
@@ -75,6 +115,19 @@ impl AudioMixer {
     /// The buffer length is rounded down to complete frames; any trailing partial-frame samples
     /// are set to zero. Existing contents are overwritten.
     pub fn mix_into(&mut self, sources: &mut [AudioSource], output: &mut [f32]) {
+        self.mix_into_with_listener(sources, output, None);
+    }
+
+    /// Renders into an existing interleaved buffer with an optional spatial listener.
+    ///
+    /// The buffer length is rounded down to complete frames; any trailing partial-frame samples
+    /// are set to zero. Existing contents are overwritten.
+    pub fn mix_into_with_listener(
+        &mut self,
+        sources: &mut [AudioSource],
+        output: &mut [f32],
+        listener: Option<SpatialListener>,
+    ) {
         let channels = self.channels as usize;
         let frames = output.len() / channels;
         output.fill(0.0);
@@ -86,7 +139,15 @@ impl AudioMixer {
                 continue;
             };
             let clip = handle.clip();
-            mix_source(source, clip, output, frames, channels, self.sample_rate);
+            mix_source(
+                source,
+                clip,
+                output,
+                frames,
+                channels,
+                self.sample_rate,
+                listener,
+            );
         }
         for sample in output.iter_mut() {
             *sample = if sample.is_finite() {
@@ -115,13 +176,14 @@ fn mix_source(
     output_frames: usize,
     output_channels: usize,
     output_rate: u32,
+    listener: Option<SpatialListener>,
 ) {
     let clip_frames = clip.frames();
     if clip_frames == 0 || clip.sample_rate == 0 {
         source.stop();
         return;
     }
-    let volume = source.effective_volume();
+    let (left_gain, right_gain, center_gain) = spatial_gains(source, listener, output_channels);
     let pitch = source.effective_pitch();
     let step = pitch as f64 * clip.sample_rate as f64 / output_rate.max(1) as f64;
     let clip_frames_f = clip_frames as f64;
@@ -167,7 +229,16 @@ fn mix_source(
                 )
             };
             let sample = if sample.is_finite() { sample } else { 0.0 };
-            output[output_frame * output_channels + channel] += sample * volume;
+            let gain = if output_channels >= 2 {
+                match channel {
+                    0 => left_gain,
+                    1 => right_gain,
+                    _ => center_gain,
+                }
+            } else {
+                center_gain
+            };
+            output[output_frame * output_channels + channel] += sample * gain;
         }
         cursor += step;
         if source.looping {

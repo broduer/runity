@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use audio::{
     decode_wav, encode_wav, load_wav, mix_sources, write_wav, AudioClip, AudioEngine, AudioMixer,
-    AudioSource, ClipHandle, NullAudioEngine, PlayState,
+    AudioSource, ClipHandle, NullAudioEngine, PlayState, SpatialListener,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -617,4 +617,207 @@ fn null_engine_commands_drive_mixer_output() {
     assert_eq!(source.cursor_frames(), 0.0);
     let output = mixer.mix(std::slice::from_mut(&mut source), 1);
     assert_samples(&output, &[0.0]);
+}
+
+#[test]
+fn mixer_applies_spatial_attenuation_and_stereo_panning() {
+    let clip = AudioClip::mono(vec![0.5; 4], 8_000);
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut mixer = AudioMixer::new(8_000, 2);
+
+    // Halfway between min (1) and max (11): attenuation 0.5 and full right pan.
+    let mut right = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    right.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut right), 2, Some(listener));
+    assert_samples(&output, &[0.125, 0.375, 0.125, 0.375]);
+    assert!(right.is_playing());
+
+    // A source on the listener's left pans left.
+    let mut left = AudioSource::new(clip.clone())
+        .with_position([-6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    left.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut left), 1, Some(listener));
+    assert_samples(&output, &[0.375, 0.125]);
+
+    // A source straight ahead is centered, and a source inside min_distance is full gain.
+    let mut ahead = AudioSource::new(clip.clone())
+        .with_position([0.0, 0.0, 6.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    ahead.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut ahead), 1, Some(listener));
+    assert_samples(&output, &[0.25, 0.25]);
+
+    let mut near = AudioSource::new(clip.clone())
+        .with_position([0.5, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    near.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut near), 1, Some(listener));
+    assert_samples(&output, &[0.25, 0.75]);
+
+    // Blend mixes spatial gain and pan with the 2D result: gain 0.75, pan 0.5.
+    let mut blended = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(0.5, 1.0, 11.0);
+    blended.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut blended), 1, Some(listener));
+    assert_samples(&output, &[0.28125, 0.46875]);
+
+    // At max_distance the source is silent but its cursor still advances.
+    let mut far = AudioSource::new(clip.clone())
+        .with_position([11.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    far.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut far), 1, Some(listener));
+    assert_samples(&output, &[0.0, 0.0]);
+    assert!(far.is_playing());
+    assert!(approx(far.cursor_frames() as f32, 1.0));
+
+    // Moving the listener onto the source gives full volume and center pan.
+    let moved = SpatialListener::new([6.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut at_listener = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    at_listener.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut at_listener), 1, Some(moved));
+    assert_samples(&output, &[0.5, 0.5]);
+
+    // A rotated listener flips the pan side; non-unit right vectors are normalized.
+    let rotated = SpatialListener::new([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+    let mut flipped = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    flipped.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut flipped), 1, Some(rotated));
+    assert_samples(&output, &[0.375, 0.125]);
+
+    let scaled = SpatialListener::new([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let mut scaled_source = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    scaled_source.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut scaled_source), 1, Some(scaled));
+    assert_samples(&output, &[0.125, 0.375]);
+
+    // Timed and in-place spatial wrappers produce the same mix.
+    let mut timed = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    timed.play();
+    let output = mixer.mix_for_with_listener(
+        std::slice::from_mut(&mut timed),
+        1.0 / 8_000.0,
+        Some(listener),
+    );
+    assert_samples(&output, &[0.125, 0.375]);
+
+    let mut buffer = vec![0.0; 2];
+    let mut into = AudioSource::new(clip)
+        .with_position([-6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    into.play();
+    mixer.mix_into_with_listener(std::slice::from_mut(&mut into), &mut buffer, Some(listener));
+    assert_samples(&buffer, &[0.375, 0.125]);
+}
+
+#[test]
+fn mixer_spatial_handles_missing_invalid_and_mono_inputs() {
+    let clip = AudioClip::mono(vec![0.5; 4], 8_000);
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut stereo = AudioMixer::new(8_000, 2);
+    let mut mono = AudioMixer::new(8_000, 1);
+
+    let default_listener = SpatialListener::default();
+    assert_eq!(default_listener.position, [0.0, 0.0, 0.0]);
+    assert_eq!(default_listener.right, [1.0, 0.0, 0.0]);
+
+    // No listener, no position, or no blend keeps the source centered at full volume.
+    let mut plain = AudioSource::new(clip.clone());
+    plain.play();
+    let output = stereo.mix(std::slice::from_mut(&mut plain), 1);
+    assert_samples(&output, &[0.5, 0.5]);
+
+    let mut no_position = AudioSource::new(clip.clone()).with_spatial(1.0, 1.0, 11.0);
+    no_position.play();
+    let output =
+        stereo.mix_with_listener(std::slice::from_mut(&mut no_position), 1, Some(listener));
+    assert_samples(&output, &[0.5, 0.5]);
+
+    let mut no_listener = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    no_listener.play();
+    let output = stereo.mix_with_listener(std::slice::from_mut(&mut no_listener), 1, None);
+    assert_samples(&output, &[0.5, 0.5]);
+
+    // Distance attenuation still applies with a zero right vector, but panning stays centered.
+    let mut zero_right = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    zero_right.play();
+    let silent_right = SpatialListener::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let output =
+        stereo.mix_with_listener(std::slice::from_mut(&mut zero_right), 1, Some(silent_right));
+    assert_samples(&output, &[0.25, 0.25]);
+
+    // Mono output attenuates by distance without stereo panning.
+    let mut mono_source = AudioSource::new(clip.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    mono_source.play();
+    let output = mono.mix_with_listener(std::slice::from_mut(&mut mono_source), 1, Some(listener));
+    assert_samples(&output, &[0.25]);
+
+    // Non-finite spatial fields sanitize like the scene mixer.
+    let mut invalid = AudioSource::new(clip.clone());
+    invalid.position = Some([f32::NAN, 0.0, 0.0]);
+    invalid.spatial_blend = f32::NAN;
+    invalid.min_distance = f32::NAN;
+    invalid.max_distance = f32::NAN;
+    invalid.play();
+    let output = stereo.mix_with_listener(std::slice::from_mut(&mut invalid), 1, Some(listener));
+    assert_samples(&output, &[0.5, 0.5]);
+
+    let mut infinite_blend = AudioSource::new(clip.clone()).with_position([6.0, 0.0, 0.0]);
+    infinite_blend.spatial_blend = f32::INFINITY;
+    infinite_blend.play();
+    let output =
+        stereo.mix_with_listener(std::slice::from_mut(&mut infinite_blend), 1, Some(listener));
+    assert_samples(&output, &[0.5, 0.5]);
+
+    let mut clamped = AudioSource::new(clip.clone()).with_position([6.0, 0.0, 0.0]);
+    clamped.spatial_blend = 1.0;
+    clamped.min_distance = -4.0;
+    clamped.max_distance = 2.0;
+    clamped.play();
+    let output = stereo.mix_with_listener(std::slice::from_mut(&mut clamped), 1, Some(listener));
+    assert_samples(&output, &[0.0, 0.0]);
+
+    // Non-finite distance bounds fall back to 1.0 and 500.0.
+    let mut fallback = AudioSource::new(clip.clone()).with_position([6.0, 0.0, 0.0]);
+    fallback.spatial_blend = 1.0;
+    fallback.min_distance = f32::INFINITY;
+    fallback.max_distance = f32::NEG_INFINITY;
+    fallback.play();
+    let output = stereo.mix_with_listener(std::slice::from_mut(&mut fallback), 1, Some(listener));
+    let atten = 494.0_f32 / 499.0;
+    assert!((output[0] - 0.5 * atten * 0.5).abs() < 1e-4);
+    assert!((output[1] - 0.5 * atten * 1.5).abs() < 1e-4);
+
+    // Setter helpers clamp at set time, and clear_position makes the source 2D again.
+    let mut set = AudioSource::new(clip);
+    set.set_spatial(f32::NAN, -2.0, 0.5);
+    assert_eq!(set.spatial_blend, 0.0);
+    assert_eq!(set.min_distance, 0.0);
+    assert_eq!(set.max_distance, 0.5);
+    set.set_spatial(2.0, 5.0, 1.0);
+    assert_eq!(set.spatial_blend, 1.0);
+    assert_eq!(set.min_distance, 5.0);
+    assert!((set.max_distance - 5.0001).abs() < 1e-5);
+    set.set_position([1.0, 2.0, 3.0]);
+    assert_eq!(set.position, Some([1.0, 2.0, 3.0]));
+    set.clear_position();
+    assert_eq!(set.position, None);
 }

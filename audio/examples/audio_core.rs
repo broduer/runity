@@ -1,6 +1,8 @@
 //! Runnable tour of the deterministic audio core crate.
 
-use audio::{AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine, PlayState};
+use audio::{
+    AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine, PlayState, SpatialListener,
+};
 
 fn main() {
     let sample_rate = 8_000u32;
@@ -77,4 +79,15 @@ fn main() {
     );
     assert_eq!(source.play_state, PlayState::Stopped);
     assert_eq!(source.cursor_frames(), 0.0);
+
+    let mut spatial = AudioSource::new(AudioClip::mono(vec![0.5; 4], sample_rate))
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    spatial.play();
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut stereo = AudioMixer::new(sample_rate, 2);
+    let panned = stereo.mix_with_listener(std::slice::from_mut(&mut spatial), 1, Some(listener));
+    println!("spatial: left={:.3}, right={:.3}", panned[0], panned[1]);
+    assert!((panned[0] - 0.125).abs() < 1e-4);
+    assert!((panned[1] - 0.375).abs() < 1e-4);
 }
