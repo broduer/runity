@@ -1214,3 +1214,109 @@ fn scene_core_spatial_listener_selection_mono_and_offline() {
     assert!(approx(source(&scene, speaker).time, before));
     assert!(approx(before, 4.0 / 8_000.0));
 }
+
+fn parity_scene() -> (Scene, Entity, Entity) {
+    let mut scene = Scene::new("parity");
+    let inactive = scene.create_game_object("InactiveListener");
+    scene.set_position(inactive, Vec3::new(-30.0, 0.0, 0.0));
+    scene.get_mut(inactive).unwrap().add(AudioListener::new());
+    scene.set_active(inactive, false);
+    let listener = scene.create_game_object("Listener");
+    scene.set_position(listener, Vec3::new(2.0, 1.0, 0.0));
+    scene.set_rotation(listener, Quat::from_euler(Vec3::new(0.0, 90.0, 0.0)));
+    scene.get_mut(listener).unwrap().add(AudioListener::new());
+
+    let mono = scene.create_game_object("Mono");
+    scene.set_position(mono, Vec3::new(5.0, 1.0, 3.0));
+    scene.get_mut(mono).unwrap().add(
+        AudioSource::new(AudioClip::from_mono(
+            "mono",
+            8_000,
+            vec![0.4, -0.2, 0.3, 0.1],
+        ))
+        .with_spatial(0.6, 1.0, 9.0)
+        .with_looping(true),
+    );
+
+    let stereo = scene.create_game_object("Stereo");
+    scene.set_position(stereo, Vec3::new(-4.0, 1.0, 1.0));
+    scene.get_mut(stereo).unwrap().add(
+        AudioSource::new(AudioClip::new(
+            "stereo",
+            8_000,
+            2,
+            vec![0.25, -0.35, 0.15, 0.45, 0.1, -0.2, 0.3, 0.05],
+        ))
+        .with_volume(0.8)
+        .with_spatial(1.0, 0.5, 12.0)
+        .with_looping(true),
+    );
+    (scene, mono, stereo)
+}
+
+#[test]
+fn scene_core_spatial_mix_matches_builtin_backend() {
+    let frames = 6.0 / 8_000.0;
+    for channels in [1u16, 2u16] {
+        let (mut builtin_scene, builtin_mono, builtin_stereo) = parity_scene();
+        let (mut core_scene, core_mono, core_stereo) = parity_scene();
+        let mut builtin = AudioEngine::new(8_000).with_channels(channels);
+        let mut core = SceneAudioEngine::new(8_000, channels);
+
+        assert_eq!(builtin.mix(&mut builtin_scene, frames), 6);
+        assert_eq!(core.mix(&mut core_scene, frames), 6);
+        let expected = builtin.take_buffer();
+        let actual = core.take_buffer();
+        assert_eq!(expected.len(), 6 * channels as usize);
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            expected.iter().any(|sample| sample.abs() > 1e-3),
+            "parity scene produces audible output"
+        );
+        assert_samples(&actual, &expected);
+
+        for (builtin_entity, core_entity) in
+            [(builtin_mono, core_mono), (builtin_stereo, core_stereo)]
+        {
+            let builtin_src = source(&builtin_scene, builtin_entity);
+            let core_src = source(&core_scene, core_entity);
+            assert_eq!(builtin_src.playing, core_src.playing);
+            assert!(
+                approx(builtin_src.time, core_src.time),
+                "time mismatch: builtin {} core {}",
+                builtin_src.time,
+                core_src.time
+            );
+            assert!(
+                approx(core_src.time, 2.0 / 8_000.0),
+                "looped cursor wraps: {} / {}",
+                core_src.time,
+                builtin_src.time
+            );
+        }
+    }
+}
+
+#[test]
+fn engine_core_backend_applies_scene_spatial_mix() {
+    let mut engine = Engine::new();
+    engine.scene_audio = SceneAudioEngine::new(8_000, 2);
+    engine.audio_backend = SceneAudioBackend::Core;
+    let listener = engine.scene.create_game_object("Listener");
+    engine
+        .scene
+        .get_mut(listener)
+        .unwrap()
+        .add(AudioListener::new());
+    let speaker = engine.scene.create_game_object("Speaker");
+    engine.scene.set_position(speaker, Vec3::new(6.0, 0.0, 0.0));
+    engine.scene.get_mut(speaker).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("tone", 8_000, vec![0.5; 16]))
+            .with_spatial(1.0, 1.0, 11.0)
+            .with_looping(true),
+    );
+
+    engine.update(1.0 / 8_000.0);
+    assert_samples(&engine.scene_audio.take_buffer(), &[0.125, 0.375]);
+    assert!(engine.audio.take_buffer().is_empty());
+}

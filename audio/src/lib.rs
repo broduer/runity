@@ -32,5 +32,5 @@ pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
-pub use spatial::SpatialListener;
+pub use spatial::{spatial_gains, SpatialListener};
 pub use wav::{decode_wav, encode_wav, load_wav, write_wav, WavError};

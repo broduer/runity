@@ -8,4 +8,5 @@ mod source;
 mod tests;
 
 pub use engine::AudioEngine;
+pub(crate) use playback::listener_from_scene;
 pub use source::{AudioListener, AudioSource, OneShot};

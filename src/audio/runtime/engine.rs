@@ -9,8 +9,8 @@ use crate::math::Vec3;
 use crate::audio::clip::AudioClip;
 use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
 
-use super::playback::{render_clip_into, ListenerInfo, PlaybackParams};
-use super::source::{AudioListener, AudioSource, OneShot};
+use super::playback::{listener_from_scene, render_clip_into, ListenerInfo, PlaybackParams};
+use super::source::{AudioSource, OneShot};
 
 fn scene_source_mut(scene: &mut Scene, entity: Entity) -> Option<&mut AudioSource> {
     scene.get_mut(entity)?.get_mut::<AudioSource>()
@@ -272,17 +272,11 @@ impl AudioEngine {
             return 0;
         }
 
-        let mut listener: Option<ListenerInfo> = None;
+        let listener: Option<ListenerInfo> = listener_from_scene(scene);
         let mut source_entities: Vec<u64> = Vec::new();
         scene.walk(|entity, obj| {
             if !scene.is_active(entity) {
                 return;
-            }
-            if listener.is_none() && obj.has::<AudioListener>() {
-                listener = Some(ListenerInfo {
-                    pos: scene.position(entity),
-                    right: scene.right(entity),
-                });
             }
             if obj.has::<AudioSource>() {
                 source_entities.push(entity);

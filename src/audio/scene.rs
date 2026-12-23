@@ -8,7 +8,7 @@
 //!
 //! The core mixer applies volume, pitch resampling, looping, channel conversion, spatial
 //! attenuation and stereo panning. During each mix, the first active object with an
-//! [`AudioListener`] supplies the listener position and right direction, and every active scene
+//! [`AudioListener`](crate::audio::AudioListener) supplies the listener position and right direction, and every active scene
 //! [`AudioSource`] contributes its world position plus `spatial_blend`, `min_distance` and
 //! `max_distance` to the core [`SpatialListener`] and core source. The bridge does not apply
 //! mixer buses, bus effects or one-shot voices; use the built-in [`crate::audio::AudioEngine`]
@@ -17,9 +17,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::audio::runtime::listener_from_scene;
 use crate::audio::{
-    AudioClip, AudioListener, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine,
-    CoreAudioMixer, CoreAudioSource, NullAudioEngine, SpatialListener,
+    AudioClip, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine, CoreAudioMixer,
+    CoreAudioSource, NullAudioEngine, SpatialListener,
 };
 use crate::core::{Entity, Scene};
 use crate::math::Vec3;
@@ -120,7 +121,7 @@ pub enum SceneAudioBackend {
     ///
     /// In this mode [`Engine::update`](crate::engine::Engine::update) mixes active scene
     /// [`AudioSource`] components into [`SceneAudioEngine`]'s buffer. Spatial fields and the
-    /// active [`AudioListener`] are applied through the core mixer; mixer buses, bus effects
+    /// active [`AudioListener`](crate::audio::AudioListener) are applied through the core mixer; mixer buses, bus effects
     /// and one-shot voices belong to the built-in backend and are not applied here.
     Core,
 }
@@ -145,7 +146,8 @@ pub enum SceneAudioBackend {
 /// with [`Self::backend`] or [`Self::backend_mut`].
 ///
 /// The core mixer handles volume, pitch resampling, looping, mono/stereo conversion, spatial
-/// attenuation and stereo panning. Each mix reads the first active [`AudioListener`] for
+/// attenuation and stereo panning. Each mix reads the first active
+/// [`AudioListener`](crate::audio::AudioListener) for
 /// listener position and right direction, and each active source's world position,
 /// `spatial_blend`, `min_distance` and `max_distance` for attenuation and panning. Mixer buses
 /// and bus effects are not applied.
@@ -340,7 +342,8 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// 30 seconds of output. On the first mix, an active source with `play_on_awake` set starts
     /// playing, matching the built-in engine. Active sources that are not playing or are muted
     /// stay silent; an empty clip stops its source and resets its cursor. The first active
-    /// [`AudioListener`] supplies spatial listener position and right direction; sources with a
+    /// [`AudioListener`](crate::audio::AudioListener) supplies spatial listener position and
+    /// right direction; sources with a
     /// position and non-zero `spatial_blend` are attenuated between `min_distance` and
     /// `max_distance` and panned on stereo output. The backend receives one
     /// `update(rendered_seconds)` call per mix that produces frames, where
@@ -369,7 +372,8 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     ///
     /// The render uses fresh source runtime state and a temporary engine with this engine's
     /// output sample rate and channels, so `play_on_awake` sources start at frame zero. Spatial
-    /// fields and the first active [`AudioListener`] in the scene apply to the offline render.
+    /// fields and the first active [`AudioListener`](crate::audio::AudioListener) in the scene
+    /// apply to the offline render.
     /// Durations that are non-positive or non-finite, or shorter than one output frame, return
     /// an error.
     pub fn render_to_buffer(&self, scene: &Scene, duration: f32) -> Result<CoreAudioClip, String> {
@@ -455,21 +459,15 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             return false;
         };
 
-        let mut listener: Option<SpatialListener> = None;
+        let listener = listener_from_scene(scene).map(|listener| {
+            SpatialListener::new(
+                [listener.pos.x, listener.pos.y, listener.pos.z],
+                [listener.right.x, listener.right.y, listener.right.z],
+            )
+        });
         let mut entity_ids: Vec<Entity> = Vec::new();
         scene.walk(|entity, obj| {
-            if !scene.is_active(entity) {
-                return;
-            }
-            if listener.is_none() && obj.has::<AudioListener>() {
-                let pos = scene.position(entity);
-                let right = scene.right(entity);
-                listener = Some(SpatialListener::new(
-                    [pos.x, pos.y, pos.z],
-                    [right.x, right.y, right.z],
-                ));
-            }
-            if obj.has::<AudioSource>() {
+            if scene.is_active(entity) && obj.has::<AudioSource>() {
                 entity_ids.push(entity);
             }
         });

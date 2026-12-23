@@ -147,11 +147,19 @@ impl AudioSource {
 
 crate::impl_component!(AudioSource, "AudioSource");
 
-/// Marks the GameObject as the audio listener (exactly one listener is used for spatial mix).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Marks the GameObject as the audio listener (the first active listener is used for spatial
+/// mix). Its position and right direction drive spatial attenuation and stereo panning.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AudioListener {
-    /// Overall listener volume multiplier.
+    /// Overall listener volume multiplier. Both the built-in engine and the core scene bridge
+    /// currently mix at full listener gain and do not apply this field.
     pub volume: f32,
+}
+
+impl Default for AudioListener {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioListener {

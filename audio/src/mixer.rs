@@ -18,10 +18,10 @@ use crate::spatial::{spatial_gains, SpatialListener};
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
-/// at `min_distance` to silence at `max_distance`, and stereo panning moves gain toward the
-/// side of the listener's right axis where the source lies. Mono output applies attenuation
-/// without panning. [`AudioMixer::mix`] mixes without a listener, so every source keeps full
-/// volume and center pan.
+/// at `min_distance` to silence at `max_distance`, stereo panning moves gain toward the side
+/// of the listener's right axis where the source lies, and `spatial_blend` mixes the 2D and
+/// spatial results. Mono output applies attenuation without panning. [`AudioMixer::mix`]
+/// mixes without a listener, so every source keeps full volume and center pan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioMixer {
     /// Output sample rate in frames per second (Hz).
@@ -183,7 +183,15 @@ fn mix_source(
         source.stop();
         return;
     }
-    let (left_gain, right_gain, center_gain) = spatial_gains(source, listener, output_channels);
+    let (left_gain, right_gain, center_gain) = spatial_gains(
+        source.volume,
+        source.position,
+        source.spatial_blend,
+        source.min_distance,
+        source.max_distance,
+        listener,
+        output_channels,
+    );
     let pitch = source.effective_pitch();
     let step = pitch as f64 * clip.sample_rate as f64 / output_rate.max(1) as f64;
     let clip_frames_f = clip_frames as f64;

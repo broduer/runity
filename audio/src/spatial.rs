@@ -1,10 +1,11 @@
 //! Spatial listener settings and gain math for the offline mixer.
 
-use crate::source::{normalize_spatial, AudioSource};
+use crate::source::normalize_spatial;
 
 /// Listener position and facing used for spatial mixing.
 ///
-/// `position` and `right` are in the same world units as [`AudioSource::position`]. `right`
+/// `position` and `right` are in the same world units as
+/// [`AudioSource::position`](crate::AudioSource::position). `right`
 /// points along the listener's right axis. It does not need to be unit length: the mixer
 /// normalizes finite non-zero vectors before computing stereo panning.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,28 +32,41 @@ impl SpatialListener {
     }
 }
 
-/// Computes the left, right and center linear gains for one source.
+/// Computes `(left, right, center)` linear gains for one voice.
 ///
 /// Stereo output uses `left` for channel 0 and `right` for channel 1. Mono output uses
-/// `center`, which includes attenuation but no panning. Distance attenuation falls linearly
-/// from full volume at `min_distance` to silence at `max_distance`; `spatial_blend` mixes
-/// that result with the 2D gain. Panning projects the direction to the source onto the
-/// listener's right axis and clamps it to `-1.0..=1.0` before applying up to `0.5` gain
-/// reduction on the opposite channel.
-pub(crate) fn spatial_gains(
-    source: &AudioSource,
+/// `center`, which includes attenuation but no panning. Finite `volume` clamps to
+/// `0.0..=8.0` and non-finite volume becomes `0.0`. Finite `spatial_blend` clamps to
+/// `0.0..=1.0` and non-finite values become `0.0`. Finite `min_distance` clamps to
+/// non-negative values and non-finite values become `1.0`. Finite `max_distance` is raised to
+/// at least `min_distance + 1e-4`, and non-finite values become `500.0` before the same span
+/// rule applies.
+///
+/// Distance attenuation falls linearly from full volume at `min_distance` to silence at
+/// `max_distance`; `spatial_blend` mixes that result with the 2D gain. Panning projects the
+/// direction to `position` onto the listener's normalized right axis and clamps it to
+/// `-1.0..=1.0` before applying up to `0.5` gain reduction on the opposite channel. A
+/// missing listener or position, a zero blend, or a zero right vector keeps the voice
+/// centered.
+pub fn spatial_gains(
+    volume: f32,
+    position: Option<[f32; 3]>,
+    spatial_blend: f32,
+    min_distance: f32,
+    max_distance: f32,
     listener: Option<SpatialListener>,
     output_channels: usize,
 ) -> (f32, f32, f32) {
-    let volume = source.effective_volume();
-    let (blend, min_distance, max_distance) = normalize_spatial(
-        source.spatial_blend,
-        source.min_distance,
-        source.max_distance,
-    );
+    let volume = if volume.is_finite() {
+        volume.clamp(0.0, 8.0)
+    } else {
+        0.0
+    };
+    let (blend, min_distance, max_distance) =
+        normalize_spatial(spatial_blend, min_distance, max_distance);
     let mut spatial_gain = 1.0_f32;
     let mut pan = 0.0_f32;
-    if let (Some(listener), Some(position)) = (listener, source.position) {
+    if let (Some(listener), Some(position)) = (listener, position) {
         if blend > 0.0 {
             let delta = [
                 position[0] - listener.position[0],

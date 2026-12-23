@@ -821,3 +821,43 @@ fn mixer_spatial_handles_missing_invalid_and_mono_inputs() {
     set.clear_position();
     assert_eq!(set.position, None);
 }
+
+#[test]
+fn mixer_spatial_pans_stereo_clips_and_sums_multiple_sources() {
+    let stereo = AudioClip::stereo(vec![0.5, 0.25, 0.5, 0.25], 8_000);
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut mixer = AudioMixer::new(8_000, 2);
+
+    // At midpoint attenuation 0.5 with right pan: left gain 0.25, right gain 0.75. Stereo clip
+    // channels stay separate: 0.5 * 0.25 = 0.125 and 0.25 * 0.75 = 0.1875.
+    let mut right = AudioSource::new(stereo.clone())
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    right.play();
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut right), 1, Some(listener));
+    assert_samples(&output, &[0.125, 0.1875]);
+
+    // Mono output folds the stereo clip to 0.375 before applying distance attenuation.
+    let mut mono_source = AudioSource::new(stereo)
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    mono_source.play();
+    let mut mono_mixer = AudioMixer::new(8_000, 1);
+    let output =
+        mono_mixer.mix_with_listener(std::slice::from_mut(&mut mono_source), 1, Some(listener));
+    assert_samples(&output, &[0.1875]);
+
+    // Two spatial mono sources sum per channel: left [0.375, 0.125] + right [0.125, 0.375].
+    let clip = AudioClip::mono(vec![0.5; 4], 8_000);
+    let mut left = AudioSource::new(clip.clone())
+        .with_position([-6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    let mut right_source = AudioSource::new(clip)
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    left.play();
+    right_source.play();
+    let mut pair = [left, right_source];
+    let output = mixer.mix_with_listener(&mut pair, 1, Some(listener));
+    assert_samples(&output, &[0.5, 0.5]);
+}

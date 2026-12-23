@@ -245,10 +245,6 @@ impl AudioSource {
         self.cursor_frames = frames;
     }
 
-    pub(crate) fn effective_volume(&self) -> f32 {
-        normalize_volume(self.volume)
-    }
-
     pub(crate) fn effective_pitch(&self) -> f32 {
         normalize_pitch(self.pitch)
     }

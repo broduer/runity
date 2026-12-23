@@ -1,13 +1,16 @@
 //! Clip playback math and spatial mixing helpers.
 
+use crate::core::Scene;
 use crate::math::Vec3;
 
 use crate::audio::clip::AudioClip;
 
+use super::source::AudioListener;
+
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ListenerInfo {
-    pub(super) pos: Vec3,
-    pub(super) right: Vec3,
+pub(crate) struct ListenerInfo {
+    pub(crate) pos: Vec3,
+    pub(crate) right: Vec3,
 }
 
 pub(super) struct PlaybackParams {
@@ -20,12 +23,22 @@ pub(super) struct PlaybackParams {
     pub(super) max_distance: f32,
 }
 
-fn finite_or(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else {
-        fallback
-    }
+fn vec_to_array(value: Vec3) -> [f32; 3] {
+    [value.x, value.y, value.z]
+}
+
+/// Finds the first active scene object with an [`AudioListener`] in scene walk order.
+pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
+    let mut listener = None;
+    scene.walk(|entity, obj| {
+        if listener.is_none() && scene.is_active(entity) && obj.has::<AudioListener>() {
+            listener = Some(ListenerInfo {
+                pos: scene.position(entity),
+                right: scene.right(entity),
+            });
+        }
+    });
+    listener
 }
 
 fn channel_sample(clip: &AudioClip, time_sec: f32, out_channel: usize, out_channels: usize) -> f32 {
@@ -71,42 +84,17 @@ pub(super) fn render_clip_into(
     } else {
         1.0
     };
-    let volume = if params.volume.is_finite() {
-        params.volume.clamp(0.0, 8.0)
-    } else {
-        0.0
-    };
-    let blend = if params.spatial_blend.is_finite() {
-        params.spatial_blend.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let mut spatial_gain = 1.0_f32;
-    let mut pan = 0.0_f32;
-    if let (Some(listener), Some(pos)) = (listener, params.position) {
-        if blend > 0.0 {
-            let delta = pos - listener.pos;
-            let dist = delta.magnitude();
-            let min_d = finite_or(params.min_distance, 1.0).max(0.0);
-            let max_d = finite_or(params.max_distance, 500.0).max(min_d + 1e-4);
-            let atten = if !dist.is_finite() || dist <= min_d {
-                1.0
-            } else if dist >= max_d {
-                0.0
-            } else {
-                1.0 - (dist - min_d) / (max_d - min_d)
-            };
-            spatial_gain = 1.0 + (atten - 1.0) * blend;
-            if out_channels >= 2 && dist > 1e-5 && dist.is_finite() {
-                let dir = delta / dist;
-                pan = (dir.dot(listener.right).clamp(-1.0, 1.0)) * blend;
-            }
-        }
-    }
-    let left_gain = volume * spatial_gain * (1.0 - 0.5 * pan).max(0.0);
-    let right_gain = volume * spatial_gain * (1.0 + 0.5 * pan).max(0.0);
-    let center_gain = volume * spatial_gain;
+    let (left_gain, right_gain, center_gain) = ::audio::spatial_gains(
+        params.volume,
+        params.position.map(vec_to_array),
+        params.spatial_blend,
+        params.min_distance,
+        params.max_distance,
+        listener.map(|listener| {
+            ::audio::SpatialListener::new(vec_to_array(listener.pos), vec_to_array(listener.right))
+        }),
+        out_channels,
+    );
 
     let mut start = if start_time.is_finite() {
         start_time.max(0.0)
