@@ -69,7 +69,8 @@ pub struct AudioClip {
     pub samples: Vec<f32>,
     /// Sample rate in frames per second (Hz).
     pub sample_rate: u32,
-    /// Number of interleaved channels (`1` = mono, `2` = stereo).
+    /// Number of interleaved channels (`1` = mono, `2` = stereo; values above 2 are
+    /// multichannel).
     pub channels: u16,
 }
 
@@ -157,13 +158,15 @@ impl AudioClip {
 
     /// Decodes a WAV byte buffer into a clip.
     ///
-    /// The loader accepts uncompressed PCM mono or stereo files with 8-bit unsigned or 16-bit
-    /// signed samples. Malformed headers and unsupported formats return a [`WavError`].
+    /// The loader accepts uncompressed PCM (8, 16, 24 or 32-bit), 32-bit or 64-bit IEEE float,
+    /// WAVE_FORMAT_EXTENSIBLE PCM/float files, and 1 to 32 channels. Malformed headers and
+    /// unsupported formats return a [`WavError`].
     pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self, WavError> {
         wav::decode_wav(bytes)
     }
 
-    /// Loads and decodes a WAV file from `path`.
+    /// Loads and decodes a WAV file from `path` using the formats accepted by
+    /// [`AudioClip::from_wav_bytes`].
     pub fn load_wav(path: impl AsRef<Path>) -> Result<Self, WavError> {
         wav::load_wav(path)
     }

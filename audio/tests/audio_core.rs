@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use audio::{
     decode_wav, encode_wav, load_wav, mix_sources, write_wav, AudioClip, AudioEngine, AudioMixer,
-    AudioSource, ClipHandle, NullAudioEngine, PlayState, SpatialListener,
+    AudioSource, ClipHandle, NullAudioEngine, PlayState, SpatialListener, WavStream,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -47,6 +47,48 @@ fn riff_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-4
+}
+
+fn extend_i24(data: &mut Vec<u8>, values: &[i32]) {
+    for &value in values {
+        let bytes = value.to_le_bytes();
+        data.extend_from_slice(&bytes[..3]);
+    }
+}
+
+fn float_bytes(values: &[f32]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data
+}
+
+fn extensible_fmt_body(
+    subformat: u32,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    valid_bits: u16,
+    channel_mask: u32,
+) -> Vec<u8> {
+    let block_align = channels * (bits / 8);
+    let byte_rate = rate * block_align as u32;
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&bits.to_le_bytes());
+    body.extend_from_slice(&22u16.to_le_bytes());
+    body.extend_from_slice(&valid_bits.to_le_bytes());
+    body.extend_from_slice(&channel_mask.to_le_bytes());
+    body.extend_from_slice(&subformat.to_le_bytes());
+    body.extend_from_slice(&[
+        0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+    ]);
+    body
 }
 
 fn assert_samples(actual: &[f32], expected: &[f32]) {
@@ -170,10 +212,13 @@ fn wav_loader_rejects_malformed_headers_and_unsupported_formats() {
     huge_riff[4..8].copy_from_slice(&999_999u32.to_le_bytes());
     assert!(decode_wav(&huge_riff).is_err());
 
-    // Wrong PCM format, channel count, bits, sample rate, block align, and byte rate.
+    // Unsupported float bit depth, format, channel count, bits, sample rate, block align and
+    // byte rate are rejected.
     assert!(decode_wav(&wav_bytes(3, 1, 8_000, 16, &[0, 0])).is_err());
-    assert!(decode_wav(&wav_bytes(1, 3, 8_000, 16, &[0; 6])).is_err());
-    assert!(decode_wav(&wav_bytes(1, 1, 8_000, 24, &[0; 3])).is_err());
+    assert!(decode_wav(&wav_bytes(2, 1, 8_000, 16, &[0, 0])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 0, 8_000, 16, &[])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 33, 8_000, 8, &[0; 33])).is_err());
+    assert!(decode_wav(&wav_bytes(1, 1, 8_000, 64, &[0; 8])).is_err());
     assert!(decode_wav(&wav_bytes(1, 1, 0, 16, &[0, 0])).is_err());
     let mut bad_align = valid.clone();
     bad_align[32..34].copy_from_slice(&99u16.to_le_bytes());
@@ -860,4 +905,447 @@ fn mixer_spatial_pans_stereo_clips_and_sums_multiple_sources() {
     let mut pair = [left, right_source];
     let output = mixer.mix_with_listener(&mut pair, 1, Some(listener));
     assert_samples(&output, &[0.5, 0.5]);
+}
+
+#[test]
+fn wav_loader_reads_24_and_32_bit_pcm() {
+    let mut mono24 = Vec::new();
+    extend_i24(&mut mono24, &[-8_388_608, -1, 0, 4_194_304, 8_388_607]);
+    let clip = decode_wav(&wav_bytes(1, 1, 8_000, 24, &mono24)).unwrap();
+    assert_eq!(clip.sample_rate, 8_000);
+    assert_eq!(clip.channels, 1);
+    assert_eq!(clip.frames(), 5);
+    let expected = [
+        -1.0,
+        -1.0 / 8_388_608.0,
+        0.0,
+        0.5,
+        8_388_607.0 / 8_388_608.0,
+    ];
+    for (index, (actual, expected)) in clip.samples.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "sample {index}: got {actual}, expected {expected}"
+        );
+    }
+
+    let mut stereo24 = Vec::new();
+    extend_i24(
+        &mut stereo24,
+        &[-8_388_608, 8_388_607, 2_097_152, -2_097_152],
+    );
+    let clip = decode_wav(&wav_bytes(1, 2, 44_100, 24, &stereo24)).unwrap();
+    assert_eq!(clip.sample_rate, 44_100);
+    assert_eq!(clip.channels, 2);
+    assert_eq!(clip.frames(), 2);
+    assert!((clip.sample(0, 0) + 1.0).abs() < 1e-6);
+    assert!((clip.sample(0, 1) - 8_388_607.0 / 8_388_608.0).abs() < 1e-6);
+    assert!((clip.sample(1, 0) - 0.25).abs() < 1e-6);
+    assert!((clip.sample(1, 1) + 0.25).abs() < 1e-6);
+
+    let mut mono32 = Vec::new();
+    for value in [i32::MIN, -1_073_741_824, 0, 1_073_741_824, i32::MAX] {
+        mono32.extend_from_slice(&value.to_le_bytes());
+    }
+    let clip = decode_wav(&wav_bytes(1, 1, 8_000, 32, &mono32)).unwrap();
+    assert_eq!(clip.channels, 1);
+    assert_eq!(clip.frames(), 5);
+    assert_eq!(clip.sample(0, 0), -1.0);
+    assert!((clip.sample(1, 0) + 0.5).abs() < 1e-6);
+    assert_eq!(clip.sample(2, 0), 0.0);
+    assert!((clip.sample(3, 0) - 0.5).abs() < 1e-6);
+    assert!((clip.sample(4, 0) - i32::MAX as f32 / 2_147_483_648.0).abs() < 1e-6);
+}
+
+#[test]
+fn wav_loader_reads_ieee_float_32_and_64_bit() {
+    let data = float_bytes(&[
+        0.25,
+        -0.5,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -2.0,
+    ]);
+    let clip = decode_wav(&wav_bytes(3, 1, 8_000, 32, &data)).unwrap();
+    assert_eq!(clip.sample_rate, 8_000);
+    assert_eq!(clip.channels, 1);
+    assert_eq!(clip.frames(), 7);
+    assert_samples(&clip.samples, &[0.25, -0.5, 1.0, 0.0, 0.0, 0.0, -1.0]);
+
+    let stereo_data = float_bytes(&[0.5, -0.5, 1.0, 0.0]);
+    let clip = decode_wav(&wav_bytes(3, 2, 16_000, 32, &stereo_data)).unwrap();
+    assert_eq!(clip.channels, 2);
+    assert_eq!(clip.frames(), 2);
+    assert_samples(&clip.samples, &[0.5, -0.5, 1.0, 0.0]);
+
+    let mut data64 = Vec::new();
+    for value in [0.125f64, -0.75, 4.0, f64::NAN] {
+        data64.extend_from_slice(&value.to_le_bytes());
+    }
+    let clip = decode_wav(&wav_bytes(3, 1, 8_000, 64, &data64)).unwrap();
+    assert_eq!(clip.frames(), 4);
+    assert_samples(&clip.samples, &[0.125, -0.75, 1.0, 0.0]);
+}
+
+#[test]
+fn wav_loader_reads_multichannel_and_extensible_wav() {
+    let data = float_bytes(&[0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4]);
+    let clip = decode_wav(&wav_bytes(3, 4, 8_000, 32, &data)).unwrap();
+    assert_eq!(clip.channels, 4);
+    assert_eq!(clip.frames(), 2);
+    assert_samples(&clip.samples, &[0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4]);
+
+    // 24-bit three-channel WAVE_FORMAT_EXTENSIBLE PCM.
+    let fmt = extensible_fmt_body(1, 3, 8_000, 24, 24, 0x7);
+    let mut data = Vec::new();
+    extend_i24(
+        &mut data,
+        &[8_388_607, 0, -8_388_608, 4_194_304, -4_194_304, 0],
+    );
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.channels, 3);
+    assert_eq!(clip.frames(), 2);
+    assert!((clip.sample(0, 0) - 1.0).abs() < 1e-6);
+    assert_eq!(clip.sample(0, 1), 0.0);
+    assert!((clip.sample(0, 2) + 1.0).abs() < 1e-6);
+    assert!((clip.sample(1, 0) - 0.5).abs() < 1e-6);
+    assert!((clip.sample(1, 1) + 0.5).abs() < 1e-6);
+    assert_eq!(clip.sample(1, 2), 0.0);
+
+    // 32-bit IEEE float stereo WAVE_FORMAT_EXTENSIBLE.
+    let fmt = extensible_fmt_body(3, 2, 8_000, 32, 32, 0x3);
+    let data = float_bytes(&[0.25, -0.5, 0.75, 1.5]);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.channels, 2);
+    assert_eq!(clip.frames(), 2);
+    assert_samples(&clip.samples, &[0.25, -0.5, 0.75, 1.0]);
+
+    // 24 valid bits in a 32-bit PCM container (left aligned) decodes at container scale.
+    let fmt = extensible_fmt_body(1, 1, 8_000, 32, 24, 0x4);
+    let data = i32::MIN.to_le_bytes().to_vec();
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.frames(), 1);
+    assert_eq!(clip.sample(0, 0), -1.0);
+
+    // Malformed extensible headers: short body, invalid cbSize, invalid valid bits, bad GUID tail
+    // and an unsupported subformat. Channel count zero and over 32 are also rejected.
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", &fmt[..24]),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+    let mut bad_cb = fmt.clone();
+    bad_cb[16..18].copy_from_slice(&21u16.to_le_bytes());
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", bad_cb.as_slice()),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+    let mut oversized_cb = fmt.clone();
+    oversized_cb[16..18].copy_from_slice(&100u16.to_le_bytes());
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", oversized_cb.as_slice()),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+    let mut bad_valid = fmt.clone();
+    bad_valid[18..20].copy_from_slice(&33u16.to_le_bytes());
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", bad_valid.as_slice()),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+    let mut bad_guid = fmt.clone();
+    bad_guid[39] ^= 0xFF;
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", bad_guid.as_slice()),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+    let adpcm = extensible_fmt_body(2, 1, 8_000, 32, 32, 0x4);
+    assert!(decode_wav(&riff_with_chunks(&[
+        (b"fmt ", adpcm.as_slice()),
+        (b"data", &[0; 4]),
+    ]))
+    .is_err());
+}
+
+#[test]
+fn mixer_downmixes_multichannel_clips_by_even_odd_channels() {
+    let quad = AudioClip::new(vec![0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4], 8_000, 4);
+    let mut stereo_source = AudioSource::new(quad.clone());
+    stereo_source.play();
+    let mut stereo = AudioMixer::new(8_000, 2);
+    let output = stereo.mix(std::slice::from_mut(&mut stereo_source), 2);
+    assert_samples(&output, &[0.2, 0.3, -0.2, -0.3]);
+
+    let mut mono_source = AudioSource::new(quad);
+    mono_source.play();
+    let mut mono = AudioMixer::new(8_000, 1);
+    let output = mono.mix(std::slice::from_mut(&mut mono_source), 2);
+    assert_samples(&output, &[0.25, -0.25]);
+
+    // Three channels: left averages channels 0 and 2, right uses channel 1.
+    let mut triple_source = AudioSource::new(AudioClip::new(vec![0.2, 0.4, 0.8], 8_000, 3));
+    triple_source.play();
+    let output = stereo.mix(std::slice::from_mut(&mut triple_source), 1);
+    assert_samples(&output, &[0.5, 0.4]);
+}
+
+#[test]
+fn wav_stream_decodes_frames_progressively_from_bytes_and_files() {
+    let frames = 1_200usize;
+    let mut data = Vec::with_capacity(frames * 3);
+    for frame in 0..frames {
+        let value = ((frame % 16) as i32 - 8) * 524_288;
+        extend_i24(&mut data, &[value]);
+    }
+    let wav = wav_bytes(1, 1, 8_000, 24, &data);
+    let stream = WavStream::from_wav_bytes(&wav).unwrap();
+    assert_eq!(stream.sample_rate(), 8_000);
+    assert_eq!(stream.channels(), 1);
+    assert_eq!(stream.frames(), frames);
+    assert!(approx(stream.duration(), frames as f32 / 8_000.0));
+    assert_eq!(stream.bits_per_sample(), 24);
+    assert!(!stream.is_float());
+    assert!(!stream.is_empty());
+    assert_eq!(stream.decoded_frames(), 0);
+
+    let expected = |frame: usize| ((frame % 16) as f32 - 8.0) / 16.0;
+    let head = stream.read_frames(0, 3);
+    assert_samples(&head, &[expected(0), expected(1), expected(2)]);
+    assert_eq!(stream.decoded_frames(), 3);
+
+    let middle = stream.read_frames(600, 2);
+    assert_samples(&middle, &[expected(600), expected(601)]);
+    assert_eq!(stream.decoded_frames(), 5, "only requested frames decode");
+
+    assert!(stream.read_frames(frames, 1).is_empty());
+    assert!(stream.read_frames(0, 0).is_empty());
+    assert_eq!(stream.decoded_frames(), 5);
+    let tail = stream.read_frames(frames - 2, 10);
+    assert_samples(&tail, &[expected(frames - 2), expected(frames - 1)]);
+    assert_eq!(stream.decoded_frames(), 7);
+
+    assert!(approx(stream.sample(5, 0), expected(5)));
+    assert_eq!(stream.sample(frames, 0), 0.0);
+    assert_eq!(stream.sample(0, 1), 0.0);
+    assert_eq!(stream.decoded_frames(), 8);
+
+    let clone = stream.clone();
+    assert_eq!(stream, clone);
+    assert_ne!(stream, WavStream::from_wav_bytes(&wav).unwrap());
+    assert_eq!(stream.strong_count(), 2);
+    assert_eq!(clone.decoded_frames(), 8);
+
+    let shared: Arc<[u8]> = Arc::from(wav.clone());
+    let shared_stream = WavStream::from_shared_wav_bytes(shared).unwrap();
+    assert_eq!(shared_stream.frames(), frames);
+    assert_eq!(shared_stream.read_frames(10, 1), vec![expected(10)]);
+    assert_eq!(shared_stream.decoded_frames(), 1);
+
+    let float_wav = wav_bytes(3, 2, 16_000, 32, &float_bytes(&[0.25, -0.5, 0.75, 1.5]));
+    let float_stream = WavStream::from_wav_bytes(&float_wav).unwrap();
+    assert!(float_stream.is_float());
+    assert_eq!(float_stream.bits_per_sample(), 32);
+    assert_eq!(float_stream.channels(), 2);
+    assert_eq!(float_stream.frames(), 2);
+    assert_samples(&float_stream.read_frames(0, 2), &[0.25, -0.5, 0.75, 1.0]);
+
+    let empty = WavStream::from_wav_bytes(&wav_bytes(1, 1, 8_000, 16, &[])).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.frames(), 0);
+    assert_eq!(empty.duration(), 0.0);
+    assert!(empty.read_frames(0, 4).is_empty());
+
+    let path =
+        std::env::temp_dir().join(format!("audio_core_stream_test_{}.wav", std::process::id()));
+    std::fs::write(&path, &wav).unwrap();
+    let from_file = WavStream::from_wav_file(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(from_file.frames(), frames);
+    assert_eq!(from_file.read_frames(10, 1), vec![expected(10)]);
+    assert!(WavStream::from_wav_file("/definitely/missing/audio_core_stream.wav").is_err());
+    assert!(WavStream::from_wav_bytes(b"RIFF").is_err());
+    assert!(WavStream::from_wav_bytes(&wav_bytes(3, 1, 8_000, 16, &[0, 0])).is_err());
+}
+
+#[test]
+fn streaming_source_matches_clip_mixer_with_progressive_decode() {
+    let clip = AudioClip::mono(vec![0.0, 0.25, 0.5, 0.75, 0.0, -0.25, -0.5, -0.75], 8_000);
+    let wav = encode_wav(&clip).unwrap();
+    let decoded = decode_wav(&wav).unwrap();
+    let stream = WavStream::from_wav_bytes(&wav).unwrap();
+
+    let mut stream_source = AudioSource::from_stream(stream.clone());
+    assert!(stream_source.is_streaming());
+    assert_eq!(stream_source.stream(), Some(&stream));
+    assert!(stream_source.clip.is_none());
+    assert!(stream_source.is_stopped());
+
+    let mut switched = AudioSource::silent().with_stream(stream.clone());
+    assert!(switched.is_streaming());
+    switched.set_stream(None);
+    assert!(!switched.is_streaming());
+    assert_eq!(switched.clip, None);
+    switched.set_stream(Some(stream.clone()));
+    switched.set_clip(Some(ClipHandle::new(decoded.clone())));
+    assert!(!switched.is_streaming());
+    assert_eq!(switched.stream(), None);
+    assert_eq!(
+        switched.clip.as_ref().map(|handle| handle.clip()),
+        Some(&decoded)
+    );
+
+    let mut reference = AudioSource::new(ClipHandle::new(decoded.clone()));
+    stream_source.play();
+    reference.play();
+    let mut stream_mixer = AudioMixer::new(8_000, 1);
+    let mut reference_mixer = AudioMixer::new(8_000, 1);
+    let stream_out = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 4);
+    let reference_out = reference_mixer.mix(std::slice::from_mut(&mut reference), 4);
+    assert_samples(&stream_out, &reference_out);
+    assert_samples(&stream_out, &decoded.samples[..4]);
+    assert_eq!(stream_source.play_state, PlayState::Playing);
+    assert_eq!(stream_source.cursor_frames(), 4.0);
+    assert!((stream_source.cursor_seconds() - 4.0 / 8_000.0).abs() < 1e-12);
+    assert_eq!(stream.decoded_frames(), 4, "one decode per requested frame");
+
+    stream_source.pause();
+    let paused = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 2);
+    assert_samples(&paused, &[0.0, 0.0]);
+    assert_eq!(stream.decoded_frames(), 4);
+    assert_eq!(stream_source.cursor_frames(), 4.0);
+    stream_source.play();
+
+    stream_source.seek_frames(6.0);
+    let tail = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 4);
+    assert_samples(
+        &tail,
+        &[decoded.sample(6, 0), decoded.sample(7, 0), 0.0, 0.0],
+    );
+    assert_eq!(stream_source.play_state, PlayState::Stopped);
+    assert_eq!(stream_source.cursor_frames(), 0.0);
+    assert_eq!(stream.decoded_frames(), 6);
+
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let mut stream_loop = AudioSource::from_stream(stream.clone())
+        .with_looping(true)
+        .with_pitch(1.5)
+        .with_volume(0.8)
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    let mut clip_loop = AudioSource::new(ClipHandle::new(decoded.clone()))
+        .with_looping(true)
+        .with_pitch(1.5)
+        .with_volume(0.8)
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    stream_loop.play();
+    clip_loop.play();
+    let before = stream.decoded_frames();
+    let mut stereo_stream = AudioMixer::new(8_000, 2);
+    let stream_loop_out =
+        stereo_stream.mix_with_listener(std::slice::from_mut(&mut stream_loop), 12, Some(listener));
+    let mut stereo_reference = AudioMixer::new(8_000, 2);
+    let clip_loop_out = stereo_reference.mix_with_listener(
+        std::slice::from_mut(&mut clip_loop),
+        12,
+        Some(listener),
+    );
+    assert_samples(&stream_loop_out, &clip_loop_out);
+    assert_eq!(stream_loop.play_state, PlayState::Playing);
+    assert_eq!(clip_loop.play_state, PlayState::Playing);
+    assert!((stream_loop.cursor_frames() - clip_loop.cursor_frames()).abs() < 1e-9);
+    let loop_decodes = stream.decoded_frames() - before;
+    assert!(
+        (12..=24).contains(&loop_decodes),
+        "streaming decode work follows output frames, got {loop_decodes}"
+    );
+
+    // Streaming and in-memory sources mix together through the same mixer call.
+    let mut clip_voice = AudioSource::new(ClipHandle::new(decoded.clone())).with_volume(0.5);
+    let mut stream_voice = AudioSource::from_stream(stream.clone()).with_volume(0.5);
+    clip_voice.play();
+    stream_voice.play();
+    let mut combined_mixer = AudioMixer::new(8_000, 1);
+    let combined = combined_mixer.mix(&mut [clip_voice, stream_voice], 2);
+    assert_samples(&combined, &[decoded.sample(0, 0), decoded.sample(1, 0)]);
+
+    // Empty streams stop immediately without decoding or panicking.
+    let empty_stream = WavStream::from_wav_bytes(&wav_bytes(1, 1, 8_000, 16, &[])).unwrap();
+    let mut empty_source = AudioSource::from_stream(empty_stream.clone());
+    empty_source.play();
+    let silence = combined_mixer.mix(std::slice::from_mut(&mut empty_source), 2);
+    assert_samples(&silence, &[0.0, 0.0]);
+    assert_eq!(empty_source.play_state, PlayState::Stopped);
+    assert_eq!(empty_stream.decoded_frames(), 0);
+}
+
+#[test]
+fn streaming_source_decodes_long_clips_and_multichannel_wav_with_bounded_work() {
+    let frames = 50_000usize;
+    let mut data = Vec::with_capacity(frames * 3);
+    for frame in 0..frames {
+        let value = ((frame % 64) as i32 - 32) * 131_072;
+        extend_i24(&mut data, &[value]);
+    }
+    let wav = wav_bytes(1, 1, 8_000, 24, &data);
+    let stream = WavStream::from_wav_bytes(&wav).unwrap();
+    let expected = |frame: usize| ((frame % 64) as f32 - 32.0) / 64.0;
+    let mut source = AudioSource::from_stream(stream.clone());
+    source.play();
+    let mut mixer = AudioMixer::new(8_000, 1);
+    let output = mixer.mix(std::slice::from_mut(&mut source), 8);
+    let expected_head: Vec<f32> = (0..8).map(expected).collect();
+    assert_samples(&output, &expected_head);
+    assert_eq!(source.cursor_frames(), 8.0);
+    assert_eq!(stream.decoded_frames(), 8);
+
+    source.seek_frames((frames - 5) as f64);
+    let tail = mixer.mix(std::slice::from_mut(&mut source), 8);
+    let mut expected_tail: Vec<f32> = (frames - 5..frames).map(expected).collect();
+    expected_tail.extend_from_slice(&[0.0; 3]);
+    assert_samples(&tail, &expected_tail);
+    assert_eq!(source.play_state, PlayState::Stopped);
+    assert_eq!(source.cursor_frames(), 0.0);
+    assert_eq!(
+        stream.decoded_frames(),
+        13,
+        "seek decodes only the requested tail, not the full long clip"
+    );
+
+    // Loop across the end of the long stream without decoding earlier frames.
+    let mut looping = AudioSource::from_stream(stream.clone()).with_looping(true);
+    looping.play();
+    looping.seek_frames((frames - 2) as f64);
+    let before = stream.decoded_frames();
+    let wrapped = mixer.mix(std::slice::from_mut(&mut looping), 4);
+    assert_samples(
+        &wrapped,
+        &[
+            expected(frames - 2),
+            expected(frames - 1),
+            expected(0),
+            expected(1),
+        ],
+    );
+    assert_eq!(stream.decoded_frames() - before, 4);
+    assert_eq!(looping.play_state, PlayState::Playing);
+
+    // Streaming multichannel WAV uses the same even/odd downmix as in-memory clips.
+    let quad_wav = wav_bytes(3, 4, 8_000, 32, &float_bytes(&[0.1, 0.2, 0.3, 0.4]));
+    let quad_stream = WavStream::from_wav_bytes(&quad_wav).unwrap();
+    let mut quad_source = AudioSource::from_stream(quad_stream.clone());
+    quad_source.play();
+    let mut stereo = AudioMixer::new(8_000, 2);
+    let output = stereo.mix(std::slice::from_mut(&mut quad_source), 1);
+    assert_samples(&output, &[0.2, 0.3]);
+    assert_eq!(quad_stream.decoded_frames(), 1);
+    assert_eq!(quad_source.play_state, PlayState::Stopped);
 }

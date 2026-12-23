@@ -1,6 +1,7 @@
 //! Audio source component and play state.
 
 use crate::clip::ClipHandle;
+use crate::stream::WavStream;
 
 /// Playback state of an [`AudioSource`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -16,14 +17,18 @@ pub enum PlayState {
 
 /// A component that describes a voice and its playback state.
 ///
-/// The source holds a shared clip handle, linear volume, pitch multiplier, loop flag, and
-/// [`PlayState`]. The mixer advances its cursor while it is [`PlayState::Playing`]; pausing keeps
-/// the cursor, and stopping resets it to frame zero. A source can also carry a world-space
-/// position, spatial blend and distance range for spatial mixing against a
-/// [`SpatialListener`](crate::SpatialListener).
+/// The source holds a shared clip handle or a [`WavStream`] that decodes frames on demand, plus
+/// linear volume, pitch multiplier, loop flag, and [`PlayState`]. The mixer advances its cursor
+/// while it is [`PlayState::Playing`]; pausing keeps the cursor, and stopping resets it to frame
+/// zero. A source can also carry a world-space position, spatial blend and distance range for
+/// spatial mixing against a [`SpatialListener`](crate::SpatialListener).
+///
+/// Use [`AudioSource::set_clip`] or [`AudioSource::set_stream`] to replace the media and switch
+/// between in-memory clips and streaming WAV data. If `clip` and the stream are both set directly,
+/// `clip` takes precedence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSource {
-    /// Clip played by this source, or `None` for silence.
+    /// Clip played by this source, or `None` for silence or a streaming source.
     pub clip: Option<ClipHandle>,
     /// Linear volume. Rendering clamps it to `0.0..=8.0`; non-finite values become `0.0`.
     pub volume: f32,
@@ -45,6 +50,7 @@ pub struct AudioSource {
     pub max_distance: f32,
     /// Current playback state.
     pub play_state: PlayState,
+    stream: Option<WavStream>,
     cursor_frames: f64,
 }
 
@@ -60,6 +66,7 @@ impl Default for AudioSource {
             min_distance: 1.0,
             max_distance: 500.0,
             play_state: PlayState::Stopped,
+            stream: None,
             cursor_frames: 0.0,
         }
     }
@@ -76,21 +83,56 @@ impl AudioSource {
         }
     }
 
-    /// Creates a stopped source with no clip.
+    /// Creates a stopped source that streams `stream` on demand.
+    pub fn from_stream(stream: WavStream) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a stopped source with no clip or stream.
     pub fn silent() -> Self {
         Self::default()
     }
 
-    /// Replaces the clip and resets playback to the stopped state at frame zero.
+    /// Replaces the clip, clears any streaming source, and resets playback to the stopped state
+    /// at frame zero.
     pub fn set_clip(&mut self, clip: Option<ClipHandle>) {
         self.clip = clip;
+        self.stream = None;
         self.cursor_frames = 0.0;
         self.play_state = PlayState::Stopped;
+    }
+
+    /// Replaces the streaming source, clears any in-memory clip, and resets playback to the
+    /// stopped state at frame zero.
+    pub fn set_stream(&mut self, stream: Option<WavStream>) {
+        self.clip = None;
+        self.stream = stream;
+        self.cursor_frames = 0.0;
+        self.play_state = PlayState::Stopped;
+    }
+
+    /// Returns the streaming source handle, if one is set.
+    pub fn stream(&self) -> Option<&WavStream> {
+        self.stream.as_ref()
+    }
+
+    /// Returns `true` when the source has a streaming source and no in-memory clip.
+    pub fn is_streaming(&self) -> bool {
+        self.clip.is_none() && self.stream.is_some()
     }
 
     /// Sets the clip and returns the source for chaining.
     pub fn with_clip(mut self, clip: impl Into<ClipHandle>) -> Self {
         self.set_clip(Some(clip.into()));
+        self
+    }
+
+    /// Sets the streaming source and returns the source for chaining.
+    pub fn with_stream(mut self, stream: WavStream) -> Self {
+        self.set_stream(Some(stream));
         self
     }
 
@@ -222,13 +264,20 @@ impl AudioSource {
         self.cursor_frames
     }
 
-    /// Returns the playback cursor in seconds at the clip's sample rate.
+    /// Returns the playback cursor in seconds at the clip or stream sample rate.
     ///
-    /// Returns `0.0` when no clip is set or the clip sample rate is zero.
+    /// Returns `0.0` when no clip or stream is set or the sample rate is zero.
     pub fn cursor_seconds(&self) -> f64 {
-        match self.clip.as_ref() {
-            Some(handle) if handle.clip().sample_rate > 0 => {
-                self.cursor_frames / handle.clip().sample_rate as f64
+        if let Some(handle) = self.clip.as_ref() {
+            let sample_rate = handle.clip().sample_rate;
+            if sample_rate > 0 {
+                return self.cursor_frames / sample_rate as f64;
+            }
+            return 0.0;
+        }
+        match self.stream.as_ref() {
+            Some(stream) if stream.sample_rate() > 0 => {
+                self.cursor_frames / stream.sample_rate() as f64
             }
             _ => 0.0,
         }
@@ -243,6 +292,10 @@ impl AudioSource {
 
     pub(crate) fn set_cursor_frames(&mut self, frames: f64) {
         self.cursor_frames = frames;
+    }
+
+    pub(crate) fn cloned_stream(&self) -> Option<WavStream> {
+        self.stream.clone()
     }
 
     pub(crate) fn effective_pitch(&self) -> f32 {

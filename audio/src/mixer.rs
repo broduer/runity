@@ -4,6 +4,7 @@
 use crate::clip::AudioClip;
 use crate::source::{AudioSource, PlayState};
 use crate::spatial::{spatial_gains, SpatialListener};
+use crate::stream::WavStream;
 
 /// Offline mixer for a fixed output sample rate and channel count.
 ///
@@ -13,8 +14,11 @@ use crate::spatial::{spatial_gains, SpatialListener};
 /// non-looping sources stop when they reach the end. The final output is clamped to
 /// `-1.0..=1.0` and non-finite values become `0.0`.
 ///
-/// Output has mono or stereo channels. Mono clips are copied to both stereo channels, and
-/// stereo clips are averaged when mixed to mono.
+/// Output has mono or stereo channels. Mono clips are copied to both stereo channels, stereo
+/// clips are averaged when mixed to mono, and clips with more than two channels downmix by
+/// averaging all channels for mono output or averaging even channels to the left output and odd
+/// channels to the right output. Sources can hold either an in-memory clip or a
+/// [`WavStream`]; streaming sources decode only the frames the mixer requests.
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
@@ -135,19 +139,28 @@ impl AudioMixer {
             if source.play_state != PlayState::Playing {
                 continue;
             }
-            let Some(handle) = source.clip.clone() else {
-                continue;
-            };
-            let clip = handle.clip();
-            mix_source(
-                source,
-                clip,
-                output,
-                frames,
-                channels,
-                self.sample_rate,
-                listener,
-            );
+            if let Some(handle) = source.clip.clone() {
+                let clip = handle.clip();
+                mix_source(
+                    source,
+                    SourceMedia::Clip(clip),
+                    output,
+                    frames,
+                    channels,
+                    self.sample_rate,
+                    listener,
+                );
+            } else if let Some(stream) = source.cloned_stream() {
+                mix_source(
+                    source,
+                    SourceMedia::Stream(&stream),
+                    output,
+                    frames,
+                    channels,
+                    self.sample_rate,
+                    listener,
+                );
+            }
         }
         for sample in output.iter_mut() {
             *sample = if sample.is_finite() {
@@ -169,17 +182,62 @@ pub fn mix_sources(
     AudioMixer::new(sample_rate, channels).mix(sources, frames)
 }
 
+enum SourceMedia<'a> {
+    Clip(&'a AudioClip),
+    Stream(&'a WavStream),
+}
+
+impl SourceMedia<'_> {
+    fn frames(&self) -> usize {
+        match self {
+            Self::Clip(clip) => clip.frames(),
+            Self::Stream(stream) => stream.frames(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Clip(clip) => clip.sample_rate,
+            Self::Stream(stream) => stream.sample_rate(),
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Clip(clip) => clip.channels.max(1) as usize,
+            Self::Stream(stream) => stream.channels().max(1) as usize,
+        }
+    }
+
+    fn load_frame(&self, frame: usize, out: &mut Vec<f32>) {
+        let channels = self.channels();
+        out.clear();
+        out.resize(channels, 0.0);
+        match self {
+            Self::Clip(clip) => {
+                for (channel, sample) in out.iter_mut().enumerate() {
+                    *sample = clip.sample(frame, channel);
+                }
+            }
+            Self::Stream(stream) => {
+                stream.decode_frame_into(frame, out);
+            }
+        }
+    }
+}
+
 fn mix_source(
     source: &mut AudioSource,
-    clip: &AudioClip,
+    media: SourceMedia<'_>,
     output: &mut [f32],
     output_frames: usize,
     output_channels: usize,
     output_rate: u32,
     listener: Option<SpatialListener>,
 ) {
-    let clip_frames = clip.frames();
-    if clip_frames == 0 || clip.sample_rate == 0 {
+    let media_frames = media.frames();
+    let media_rate = media.sample_rate();
+    if media_frames == 0 || media_rate == 0 {
         source.stop();
         return;
     }
@@ -193,48 +251,45 @@ fn mix_source(
         output_channels,
     );
     let pitch = source.effective_pitch();
-    let step = pitch as f64 * clip.sample_rate as f64 / output_rate.max(1) as f64;
-    let clip_frames_f = clip_frames as f64;
-    let clip_channels = clip.channels.max(1) as usize;
+    let step = pitch as f64 * media_rate as f64 / output_rate.max(1) as f64;
+    let media_frames_f = media_frames as f64;
     let mut cursor = source.cursor_frames();
     if !cursor.is_finite() || cursor < 0.0 {
         cursor = 0.0;
     }
     if source.looping {
-        cursor = cursor.rem_euclid(clip_frames_f);
+        cursor = cursor.rem_euclid(media_frames_f);
     }
+    let mut frame_a = Vec::new();
+    let mut frame_b = Vec::new();
 
     for output_frame in 0..output_frames {
         if source.looping {
-            cursor = cursor.rem_euclid(clip_frames_f);
-        } else if cursor >= clip_frames_f {
+            cursor = cursor.rem_euclid(media_frames_f);
+        } else if cursor >= media_frames_f {
             source.stop();
             return;
         }
         let base = cursor.floor();
         let frame0 = base as usize;
         let frame1 = if source.looping {
-            (frame0 + 1) % clip_frames
+            (frame0 + 1) % media_frames
         } else {
-            (frame0 + 1).min(clip_frames - 1)
+            (frame0 + 1).min(media_frames - 1)
         };
         let fraction = (cursor - base) as f32;
+        media.load_frame(frame0, &mut frame_a);
+        let needs_next = fraction > 0.0;
+        if needs_next {
+            media.load_frame(frame1, &mut frame_b);
+        }
         for channel in 0..output_channels {
-            let sample = if clip_channels == output_channels {
-                interpolate_sample(clip, frame0, frame1, channel, fraction)
-            } else if clip_channels == 1 {
-                interpolate_sample(clip, frame0, frame1, 0, fraction)
-            } else if output_channels == 1 && clip_channels == 2 {
-                0.5 * (interpolate_sample(clip, frame0, frame1, 0, fraction)
-                    + interpolate_sample(clip, frame0, frame1, 1, fraction))
+            let sample = if needs_next {
+                let a = downmixed_sample(&frame_a, channel, output_channels);
+                let b = downmixed_sample(&frame_b, channel, output_channels);
+                a + (b - a) * fraction
             } else {
-                interpolate_sample(
-                    clip,
-                    frame0,
-                    frame1,
-                    channel.min(clip_channels - 1),
-                    fraction,
-                )
+                downmixed_sample(&frame_a, channel, output_channels)
             };
             let sample = if sample.is_finite() { sample } else { 0.0 };
             let gain = if output_channels >= 2 {
@@ -250,9 +305,9 @@ fn mix_source(
         }
         cursor += step;
         if source.looping {
-            cursor = cursor.rem_euclid(clip_frames_f);
+            cursor = cursor.rem_euclid(media_frames_f);
             source.set_cursor_frames(cursor);
-        } else if cursor >= clip_frames_f {
+        } else if cursor >= media_frames_f {
             source.stop();
             return;
         } else {
@@ -262,14 +317,31 @@ fn mix_source(
     source.set_cursor_frames(cursor);
 }
 
-fn interpolate_sample(
-    clip: &AudioClip,
-    frame0: usize,
-    frame1: usize,
-    channel: usize,
-    fraction: f32,
-) -> f32 {
-    let a = clip.sample(frame0, channel);
-    let b = clip.sample(frame1, channel);
-    a + (b - a) * fraction
+fn downmixed_sample(frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    if output_channels <= 1 {
+        return frame.iter().sum::<f32>() / frame.len() as f32;
+    }
+    match frame.len() {
+        1 => frame[0],
+        2 => frame[output_channel.min(1)],
+        _ => {
+            let side = output_channel.min(1);
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for (index, &sample) in frame.iter().enumerate() {
+                if index % 2 == side {
+                    sum += sample;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                frame.iter().sum::<f32>() / frame.len() as f32
+            } else {
+                sum / count as f32
+            }
+        }
+    }
 }

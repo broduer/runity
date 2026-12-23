@@ -2,6 +2,7 @@
 
 use audio::{
     AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine, PlayState, SpatialListener,
+    WavStream,
 };
 
 fn main() {
@@ -79,6 +80,22 @@ fn main() {
     );
     assert_eq!(source.play_state, PlayState::Stopped);
     assert_eq!(source.cursor_frames(), 0.0);
+
+    let stream = WavStream::from_wav_bytes(&wav).expect("parse WAV stream");
+    let mut streaming = AudioSource::from_stream(stream.clone());
+    streaming.play();
+    let mut stream_mixer = AudioMixer::new(sample_rate, 1);
+    let streamed = stream_mixer.mix(std::slice::from_mut(&mut streaming), 64);
+    println!(
+        "stream: {} Hz, {} frame(s), decoded {}/{} frames on demand, mixed {} samples",
+        stream.sample_rate(),
+        stream.frames(),
+        stream.decoded_frames(),
+        stream.frames(),
+        streamed.len()
+    );
+    assert_eq!(stream.decoded_frames(), 64);
+    assert_eq!(stream.frames(), frames);
 
     let mut spatial = AudioSource::new(AudioClip::mono(vec![0.5; 4], sample_rate))
         .with_position([6.0, 0.0, 0.0])

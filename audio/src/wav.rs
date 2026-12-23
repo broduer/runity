@@ -6,6 +6,9 @@ use std::path::Path;
 
 use crate::clip::AudioClip;
 
+/// Maximum channel count accepted by the WAV decoder.
+const MAX_WAV_CHANNELS: u16 = 32;
+
 /// Error returned when a WAV file is malformed or uses an unsupported format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WavError {
@@ -13,7 +16,7 @@ pub struct WavError {
 }
 
 impl WavError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -33,6 +36,29 @@ impl fmt::Display for WavError {
 
 impl std::error::Error for WavError {}
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WavSampleFormat {
+    Pcm8,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+    Float64,
+}
+
+/// Validated WAV header and the byte range of its `data` chunk.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WavHeader {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) bits: u16,
+    pub(crate) format: WavSampleFormat,
+    pub(crate) frame_bytes: usize,
+    pub(crate) frame_count: usize,
+    pub(crate) data_start: usize,
+    pub(crate) data_end: usize,
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
@@ -43,11 +69,45 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// Standard KSDATAFORMAT subformat GUID tail shared by PCM and IEEE float.
+const EXTENSIBLE_GUID_TAIL: [u8; 12] = [
+    0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 /// Decodes a WAV byte slice into an [`AudioClip`].
 ///
-/// Supported input is RIFF/WAVE with uncompressed PCM (`format = 1`), one or two channels, and
-/// 8-bit unsigned or 16-bit signed samples. Extra chunks such as `LIST` or `JUNK` are skipped.
+/// Supported input is RIFF/WAVE with uncompressed PCM (8, 16, 24 or 32-bit signed/unsigned
+/// samples), 32-bit or 64-bit IEEE float, or WAVE_FORMAT_EXTENSIBLE PCM/float, with 1 to 32
+/// channels. Extra chunks such as `LIST` or `JUNK` are skipped. Malformed headers and
+/// unsupported formats return a [`WavError`].
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
+    let header = parse_wav_header(bytes)?;
+    let channels = header.channels as usize;
+    let sample_bytes = header.bits as usize / 8;
+    let data = bytes
+        .get(header.data_start..header.data_end)
+        .ok_or_else(|| WavError::new("WAV data chunk is truncated"))?;
+    let sample_count = header
+        .frame_count
+        .checked_mul(channels)
+        .ok_or_else(|| WavError::new("WAV sample count overflows"))?;
+    let mut samples = Vec::new();
+    if samples.try_reserve_exact(sample_count).is_err() {
+        return Err(WavError::new("WAV sample buffer is too large"));
+    }
+    for frame in data.chunks_exact(header.frame_bytes) {
+        for channel in 0..channels {
+            let offset = channel * sample_bytes;
+            samples.push(decode_sample(
+                &frame[offset..offset + sample_bytes],
+                header.format,
+            ));
+        }
+    }
+    Ok(AudioClip::new(samples, header.sample_rate, header.channels))
+}
+
+pub(crate) fn parse_wav_header(bytes: &[u8]) -> Result<WavHeader, WavError> {
     if bytes.len() < 12 {
         return Err(WavError::new(
             "WAV data is shorter than the 12-byte RIFF header",
@@ -69,7 +129,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
     }
 
     let mut format: Option<WavFormat> = None;
-    let mut data: Option<&[u8]> = None;
+    let mut data_range: Option<(usize, usize)> = None;
     let mut offset = 12usize;
     while offset + 8 <= riff_end {
         let id = &bytes[offset..offset + 4];
@@ -85,15 +145,15 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
             if format.is_some() {
                 return Err(WavError::new("duplicate fmt chunk"));
             }
-            if data.is_some() {
+            if data_range.is_some() {
                 return Err(WavError::new("fmt chunk appears after data chunk"));
             }
             format = Some(parse_format(body)?);
         } else if id == b"data" {
-            if data.is_some() {
+            if data_range.is_some() {
                 return Err(WavError::new("duplicate data chunk"));
             }
-            data = Some(body);
+            data_range = Some((body_start, body_end));
         }
         // Chunks are word-aligned; an odd-sized chunk has one padding byte.
         let next = body_end + (size & 1);
@@ -107,27 +167,23 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
     }
 
     let format = format.ok_or_else(|| WavError::new("missing fmt chunk"))?;
-    let data = data.ok_or_else(|| WavError::new("missing data chunk"))?;
-    let frame_bytes = format.channels as usize * (format.bits as usize / 8);
-    if frame_bytes == 0 || data.len() % frame_bytes != 0 {
+    let (data_start, data_end) = data_range.ok_or_else(|| WavError::new("missing data chunk"))?;
+    let sample_bytes = format.bits as usize / 8;
+    let frame_bytes = format.channels as usize * sample_bytes;
+    let data_len = data_end - data_start;
+    if frame_bytes == 0 || data_len % frame_bytes != 0 {
         return Err(WavError::new("data chunk is not a whole number of frames"));
     }
-    let frame_count = data.len() / frame_bytes;
-    let mut samples = Vec::with_capacity(frame_count * format.channels as usize);
-    if format.bits == 8 {
-        for &byte in data {
-            samples.push((byte as f32 - 128.0) / 128.0);
-        }
-    } else {
-        for chunk in data.chunks_exact(2) {
-            let value = i16::from_le_bytes([chunk[0], chunk[1]]);
-            samples.push(value as f32 / 32768.0);
-        }
-    }
-    Ok(AudioClip {
-        samples,
+    let frame_count = data_len / frame_bytes;
+    Ok(WavHeader {
         sample_rate: format.sample_rate,
         channels: format.channels,
+        bits: format.bits,
+        format: format.format,
+        frame_bytes,
+        frame_count,
+        data_start,
+        data_end,
     })
 }
 
@@ -135,38 +191,96 @@ struct WavFormat {
     channels: u16,
     sample_rate: u32,
     bits: u16,
+    format: WavSampleFormat,
 }
 
 fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
     if body.len() < 16 {
         return Err(WavError::new("fmt chunk is shorter than 16 bytes"));
     }
-    let audio_format = read_u16(body, 0).expect("fmt body length checked");
+    let mut audio_format = read_u16(body, 0).expect("fmt body length checked");
     let channels = read_u16(body, 2).expect("fmt body length checked");
     let sample_rate = read_u32(body, 4).expect("fmt body length checked");
     let byte_rate = read_u32(body, 8).expect("fmt body length checked");
     let block_align = read_u16(body, 12).expect("fmt body length checked");
     let bits = read_u16(body, 14).expect("fmt body length checked");
-    if audio_format != 1 {
-        return Err(WavError::new(format!(
-            "unsupported WAV format {audio_format}; expected PCM (1)"
-        )));
+    if audio_format == 0xFFFE {
+        if body.len() < 40 {
+            return Err(WavError::new(
+                "fmt chunk is shorter than 40 bytes for WAVE_FORMAT_EXTENSIBLE",
+            ));
+        }
+        let cb_size = read_u16(body, 16).expect("fmt body length checked");
+        if cb_size < 22 {
+            return Err(WavError::new(
+                "invalid WAVE_FORMAT_EXTENSIBLE cbSize; expected at least 22",
+            ));
+        }
+        let required = 18usize + cb_size as usize;
+        if body.len() < required {
+            return Err(WavError::new(
+                "fmt chunk is shorter than its WAVE_FORMAT_EXTENSIBLE cbSize",
+            ));
+        }
+        let valid_bits = read_u16(body, 18).expect("fmt body length checked");
+        if valid_bits > bits {
+            return Err(WavError::new(format!(
+                "invalid valid bits {valid_bits} for a {bits}-bit container"
+            )));
+        }
+        let subformat = read_u32(body, 24).expect("fmt body length checked");
+        if body.get(28..40) != Some(EXTENSIBLE_GUID_TAIL.as_slice()) {
+            return Err(WavError::new(
+                "invalid WAVE_FORMAT_EXTENSIBLE subformat GUID",
+            ));
+        }
+        audio_format = match subformat {
+            1 => 1,
+            3 => 3,
+            other => {
+                return Err(WavError::new(format!(
+                    "unsupported WAVE_FORMAT_EXTENSIBLE subformat {other}; expected PCM (1) or IEEE float (3)"
+                )))
+            }
+        };
     }
-    if channels != 1 && channels != 2 {
+    if channels == 0 || channels > MAX_WAV_CHANNELS {
         return Err(WavError::new(format!(
-            "unsupported channel count {channels}; expected mono or stereo"
+            "unsupported channel count {channels}; expected 1..={MAX_WAV_CHANNELS}"
         )));
     }
     if sample_rate == 0 {
         return Err(WavError::new("sample rate must be greater than zero"));
     }
-    if bits != 8 && bits != 16 {
-        return Err(WavError::new(format!(
-            "unsupported bits per sample {bits}; expected 8 or 16"
-        )));
-    }
-    let expected_align = channels * (bits / 8);
-    if block_align != expected_align {
+    let format = match audio_format {
+        1 => match bits {
+            8 => WavSampleFormat::Pcm8,
+            16 => WavSampleFormat::Pcm16,
+            24 => WavSampleFormat::Pcm24,
+            32 => WavSampleFormat::Pcm32,
+            _ => {
+                return Err(WavError::new(format!(
+                    "unsupported bits per sample {bits}; expected 8, 16, 24 or 32 for PCM"
+                )))
+            }
+        },
+        3 => match bits {
+            32 => WavSampleFormat::Float32,
+            64 => WavSampleFormat::Float64,
+            _ => {
+                return Err(WavError::new(format!(
+                    "unsupported bits per sample {bits}; expected 32 or 64 for IEEE float"
+                )))
+            }
+        },
+        _ => {
+            return Err(WavError::new(format!(
+                "unsupported WAV format {audio_format}; expected PCM (1), IEEE float (3) or WAVE_FORMAT_EXTENSIBLE (65534)"
+            )))
+        }
+    };
+    let expected_align = channels as usize * (bits as usize / 8);
+    if block_align as usize != expected_align {
         return Err(WavError::new(format!(
             "invalid block align {block_align}; expected {expected_align}"
         )));
@@ -183,7 +297,45 @@ fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
         channels,
         sample_rate,
         bits,
+        format,
     })
+}
+
+pub(crate) fn decode_sample(bytes: &[u8], format: WavSampleFormat) -> f32 {
+    match format {
+        WavSampleFormat::Pcm8 => (bytes[0] as f32 - 128.0) / 128.0,
+        WavSampleFormat::Pcm16 => i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0,
+        WavSampleFormat::Pcm24 => {
+            let value = (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16);
+            let value = if value & 0x80_0000 != 0 {
+                value - 0x100_0000
+            } else {
+                value
+            };
+            value as f32 / 8_388_608.0
+        }
+        WavSampleFormat::Pcm32 => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0
+        }
+        WavSampleFormat::Float32 => {
+            let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if value.is_finite() {
+                value.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        WavSampleFormat::Float64 => {
+            let value = f64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            if value.is_finite() {
+                value.clamp(-1.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        }
+    }
 }
 
 /// Encodes an [`AudioClip`] as a 16-bit PCM WAV byte buffer.
