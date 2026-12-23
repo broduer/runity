@@ -69,6 +69,10 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn fmt_read<T>(value: Option<T>) -> Result<T, WavError> {
+    value.ok_or_else(|| WavError::new("fmt chunk is truncated"))
+}
+
 /// Standard KSDATAFORMAT subformat GUID tail shared by PCM and IEEE float.
 const EXTENSIBLE_GUID_TAIL: [u8; 12] = [
     0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
@@ -107,26 +111,31 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
     Ok(AudioClip::new(samples, header.sample_rate, header.channels))
 }
 
-pub(crate) fn parse_wav_header(bytes: &[u8]) -> Result<WavHeader, WavError> {
-    if bytes.len() < 12 {
+pub(crate) fn parse_riff_header(prefix: &[u8], total_len: usize) -> Result<usize, WavError> {
+    if total_len < 12 || prefix.len() < 12 {
         return Err(WavError::new(
             "WAV data is shorter than the 12-byte RIFF header",
         ));
     }
-    if &bytes[0..4] != b"RIFF" {
+    if &prefix[0..4] != b"RIFF" {
         return Err(WavError::new("missing RIFF header"));
     }
-    let riff_size = read_u32(bytes, 4).ok_or_else(|| WavError::new("missing RIFF size"))? as usize;
+    let riff_size = read_u32(prefix, 4).ok_or_else(|| WavError::new("missing RIFF size"))? as usize;
     if riff_size < 4 {
         return Err(WavError::new("RIFF size is too small to contain WAVE"));
     }
     let riff_end = 8usize
         .checked_add(riff_size)
-        .filter(|end| *end <= bytes.len())
+        .filter(|end| *end <= total_len)
         .ok_or_else(|| WavError::new("RIFF chunk is truncated"))?;
-    if &bytes[8..12] != b"WAVE" {
+    if &prefix[8..12] != b"WAVE" {
         return Err(WavError::new("missing WAVE signature"));
     }
+    Ok(riff_end)
+}
+
+pub(crate) fn parse_wav_header(bytes: &[u8]) -> Result<WavHeader, WavError> {
+    let riff_end = parse_riff_header(bytes, bytes.len())?;
 
     let mut format: Option<WavFormat> = None;
     let mut data_range: Option<(usize, usize)> = None;
@@ -168,49 +177,61 @@ pub(crate) fn parse_wav_header(bytes: &[u8]) -> Result<WavHeader, WavError> {
 
     let format = format.ok_or_else(|| WavError::new("missing fmt chunk"))?;
     let (data_start, data_end) = data_range.ok_or_else(|| WavError::new("missing data chunk"))?;
-    let sample_bytes = format.bits as usize / 8;
-    let frame_bytes = format.channels as usize * sample_bytes;
-    let data_len = data_end - data_start;
-    if frame_bytes == 0 || data_len % frame_bytes != 0 {
-        return Err(WavError::new("data chunk is not a whole number of frames"));
+    format.into_header(data_start, data_end)
+}
+
+pub(crate) struct WavFormat {
+    pub(crate) channels: u16,
+    pub(crate) sample_rate: u32,
+    pub(crate) bits: u16,
+    pub(crate) format: WavSampleFormat,
+}
+
+impl WavFormat {
+    pub(crate) fn into_header(
+        self,
+        data_start: usize,
+        data_end: usize,
+    ) -> Result<WavHeader, WavError> {
+        let sample_bytes = self.bits as usize / 8;
+        let frame_bytes = self.channels as usize * sample_bytes;
+        let data_len = data_end
+            .checked_sub(data_start)
+            .ok_or_else(|| WavError::new("data chunk range is invalid"))?;
+        if frame_bytes == 0 || data_len % frame_bytes != 0 {
+            return Err(WavError::new("data chunk is not a whole number of frames"));
+        }
+        let frame_count = data_len / frame_bytes;
+        Ok(WavHeader {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            bits: self.bits,
+            format: self.format,
+            frame_bytes,
+            frame_count,
+            data_start,
+            data_end,
+        })
     }
-    let frame_count = data_len / frame_bytes;
-    Ok(WavHeader {
-        sample_rate: format.sample_rate,
-        channels: format.channels,
-        bits: format.bits,
-        format: format.format,
-        frame_bytes,
-        frame_count,
-        data_start,
-        data_end,
-    })
 }
 
-struct WavFormat {
-    channels: u16,
-    sample_rate: u32,
-    bits: u16,
-    format: WavSampleFormat,
-}
-
-fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
+pub(crate) fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
     if body.len() < 16 {
         return Err(WavError::new("fmt chunk is shorter than 16 bytes"));
     }
-    let mut audio_format = read_u16(body, 0).expect("fmt body length checked");
-    let channels = read_u16(body, 2).expect("fmt body length checked");
-    let sample_rate = read_u32(body, 4).expect("fmt body length checked");
-    let byte_rate = read_u32(body, 8).expect("fmt body length checked");
-    let block_align = read_u16(body, 12).expect("fmt body length checked");
-    let bits = read_u16(body, 14).expect("fmt body length checked");
+    let mut audio_format = fmt_read(read_u16(body, 0))?;
+    let channels = fmt_read(read_u16(body, 2))?;
+    let sample_rate = fmt_read(read_u32(body, 4))?;
+    let byte_rate = fmt_read(read_u32(body, 8))?;
+    let block_align = fmt_read(read_u16(body, 12))?;
+    let bits = fmt_read(read_u16(body, 14))?;
     if audio_format == 0xFFFE {
         if body.len() < 40 {
             return Err(WavError::new(
                 "fmt chunk is shorter than 40 bytes for WAVE_FORMAT_EXTENSIBLE",
             ));
         }
-        let cb_size = read_u16(body, 16).expect("fmt body length checked");
+        let cb_size = fmt_read(read_u16(body, 16))?;
         if cb_size < 22 {
             return Err(WavError::new(
                 "invalid WAVE_FORMAT_EXTENSIBLE cbSize; expected at least 22",
@@ -222,13 +243,13 @@ fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
                 "fmt chunk is shorter than its WAVE_FORMAT_EXTENSIBLE cbSize",
             ));
         }
-        let valid_bits = read_u16(body, 18).expect("fmt body length checked");
+        let valid_bits = fmt_read(read_u16(body, 18))?;
         if valid_bits > bits {
             return Err(WavError::new(format!(
                 "invalid valid bits {valid_bits} for a {bits}-bit container"
             )));
         }
-        let subformat = read_u32(body, 24).expect("fmt body length checked");
+        let subformat = fmt_read(read_u32(body, 24))?;
         if body.get(28..40) != Some(EXTENSIBLE_GUID_TAIL.as_slice()) {
             return Err(WavError::new(
                 "invalid WAVE_FORMAT_EXTENSIBLE subformat GUID",

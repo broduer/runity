@@ -1115,6 +1115,7 @@ fn wav_stream_decodes_frames_progressively_from_bytes_and_files() {
     assert!(!stream.is_float());
     assert!(!stream.is_empty());
     assert_eq!(stream.decoded_frames(), 0);
+    assert_eq!(stream.buffered_bytes(), wav.len());
 
     let expected = |frame: usize| ((frame % 16) as f32 - 8.0) / 16.0;
     let head = stream.read_frames(0, 3);
@@ -1136,6 +1137,12 @@ fn wav_stream_decodes_frames_progressively_from_bytes_and_files() {
     assert_eq!(stream.sample(frames, 0), 0.0);
     assert_eq!(stream.sample(0, 1), 0.0);
     assert_eq!(stream.decoded_frames(), 8);
+    assert!(approx(stream.sample(5, 0), expected(5)));
+    assert_eq!(
+        stream.decoded_frames(),
+        8,
+        "cached frame does not decode again"
+    );
 
     let clone = stream.clone();
     assert_eq!(stream, clone);
@@ -1167,9 +1174,23 @@ fn wav_stream_decodes_frames_progressively_from_bytes_and_files() {
         std::env::temp_dir().join(format!("audio_core_stream_test_{}.wav", std::process::id()));
     std::fs::write(&path, &wav).unwrap();
     let from_file = WavStream::from_wav_file(&path).unwrap();
-    let _ = std::fs::remove_file(&path);
     assert_eq!(from_file.frames(), frames);
+    assert_eq!(from_file.decoded_frames(), 0);
+    assert_eq!(
+        from_file.buffered_bytes(),
+        0,
+        "header parse caches no audio data"
+    );
     assert_eq!(from_file.read_frames(10, 1), vec![expected(10)]);
+    assert!(from_file.buffered_bytes() > 0);
+    assert!(from_file.buffered_bytes() <= 64 * 1024);
+    drop(from_file);
+    let _ = std::fs::remove_file(&path);
+    let bad_path =
+        std::env::temp_dir().join(format!("audio_core_stream_bad_{}.wav", std::process::id()));
+    std::fs::write(&bad_path, [0u8; 12]).unwrap();
+    assert!(WavStream::from_wav_file(&bad_path).is_err());
+    let _ = std::fs::remove_file(&bad_path);
     assert!(WavStream::from_wav_file("/definitely/missing/audio_core_stream.wav").is_err());
     assert!(WavStream::from_wav_bytes(b"RIFF").is_err());
     assert!(WavStream::from_wav_bytes(&wav_bytes(3, 1, 8_000, 16, &[0, 0])).is_err());
@@ -1348,4 +1369,83 @@ fn streaming_source_decodes_long_clips_and_multichannel_wav_with_bounded_work() 
     assert_samples(&output, &[0.2, 0.3]);
     assert_eq!(quad_stream.decoded_frames(), 1);
     assert_eq!(quad_source.play_state, PlayState::Stopped);
+}
+
+#[test]
+fn wav_file_stream_uses_bounded_read_ahead_for_long_clips() {
+    const READ_AHEAD: usize = 64 * 1024;
+    let frames = 200_000usize;
+    let mut data = Vec::with_capacity(frames * 3);
+    for frame in 0..frames {
+        let value = ((frame % 64) as i32 - 32) * 131_072;
+        let bytes = value.to_le_bytes();
+        data.extend_from_slice(&bytes[..3]);
+    }
+    let wav = wav_bytes(1, 1, 8_000, 24, &data);
+    let wav_len = wav.len();
+    let path = std::env::temp_dir().join(format!(
+        "audio_core_file_stream_test_{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&path, &wav).unwrap();
+    drop(wav);
+    let expected = |frame: usize| ((frame % 64) as f32 - 32.0) / 64.0;
+
+    let stream = WavStream::from_wav_file(&path).unwrap();
+    assert_eq!(stream.frames(), frames);
+    assert_eq!(stream.decoded_frames(), 0);
+    assert_eq!(
+        stream.buffered_bytes(),
+        0,
+        "header parsing does not cache audio data"
+    );
+
+    let mut source = AudioSource::from_stream(stream.clone());
+    source.play();
+    let mut mixer = AudioMixer::new(8_000, 1);
+    let head = mixer.mix(std::slice::from_mut(&mut source), 8);
+    let expected_head: Vec<f32> = (0..8).map(expected).collect();
+    assert_samples(&head, &expected_head);
+    assert_eq!(stream.decoded_frames(), 8);
+    assert!(stream.buffered_bytes() > 0);
+    assert!(stream.buffered_bytes() <= READ_AHEAD);
+    assert!(
+        stream.buffered_bytes() < wav_len,
+        "long file does not load fully"
+    );
+    assert_eq!(source.cursor_frames(), 8.0);
+
+    source.seek_frames((frames - 4) as f64);
+    let tail = mixer.mix(std::slice::from_mut(&mut source), 8);
+    let mut expected_tail: Vec<f32> = (frames - 4..frames).map(expected).collect();
+    expected_tail.extend_from_slice(&[0.0; 4]);
+    assert_samples(&tail, &expected_tail);
+    assert_eq!(source.play_state, PlayState::Stopped);
+    assert_eq!(source.cursor_frames(), 0.0);
+    assert_eq!(stream.decoded_frames(), 12);
+    assert!(stream.buffered_bytes() <= READ_AHEAD);
+    assert!(stream.buffered_bytes() < wav_len);
+
+    let mut looping = AudioSource::from_stream(stream.clone()).with_looping(true);
+    looping.play();
+    looping.seek_frames((frames - 2) as f64);
+    let wrapped = mixer.mix(std::slice::from_mut(&mut looping), 4);
+    assert_samples(
+        &wrapped,
+        &[
+            expected(frames - 2),
+            expected(frames - 1),
+            expected(0),
+            expected(1),
+        ],
+    );
+    assert_eq!(looping.play_state, PlayState::Playing);
+    assert_eq!(stream.decoded_frames(), 16);
+    assert!(stream.buffered_bytes() <= READ_AHEAD);
+    assert!(stream.buffered_bytes() < wav_len);
+
+    drop(looping);
+    drop(source);
+    drop(stream);
+    let _ = std::fs::remove_file(&path);
 }
