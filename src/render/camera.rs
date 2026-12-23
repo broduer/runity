@@ -4,20 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{Color, Mat4, Quat, Ray, Rect, Vec2, Vec3, Vec4};
 
-/// How the camera fills pixels that are not covered by scene geometry.
+/// How a camera clears and combines with its render target before drawing.
+///
+/// The legacy name [`BackgroundMode`] is an alias, and [`Camera::background_mode`] stores these
+/// flags for compatibility with existing scenes and code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BackgroundMode {
-    /// Draws a procedural gradient sky using the sky colors and sun glow from
-    /// [`RenderSettings`](crate::render::RenderSettings).
+pub enum CameraClearFlags {
+    /// Clears color to a procedural gradient sky using the sky colors and sun glow from
+    /// [`RenderSettings`](crate::render::RenderSettings), and clears depth.
     Skybox,
-    /// Clears the target to [`Camera::clear_color`].
+    /// Clears color to [`Camera::clear_color`], and clears depth.
     SolidColor,
+    /// Clears depth but keeps existing color; uncovered pixels keep earlier or target content.
+    DepthOnly,
+    /// Clears neither color nor depth; geometry depth-tests against earlier or target content.
+    Nothing,
 }
+
+/// Legacy alias for [`CameraClearFlags`], kept for existing scenes, code and serialized data.
+pub type BackgroundMode = CameraClearFlags;
 
 /// Camera component that defines the view and projection used to render a scene or viewport.
 ///
 /// The camera looks along its local +Z axis. Attach it to a GameObject; the engine renders
-/// through every active, enabled camera in ascending [`Camera::depth`] order.
+/// through every active, enabled camera in ascending [`Camera::depth`] order. Set
+/// [`Camera::target_texture`] to render into an offscreen
+/// [`RenderTexture`](crate::render::RenderTexture) instead of the main image.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Camera {
     /// Vertical field of view in degrees for perspective projection (default 60.0).
@@ -30,10 +42,18 @@ pub struct Camera {
     pub orthographic: bool,
     /// Half-height of the orthographic view in world units (default 5.0).
     pub orthographic_size: f32,
-    /// Color used to clear the target in [`BackgroundMode::SolidColor`] mode.
+    /// Color used to clear the target with [`CameraClearFlags::SolidColor`].
     pub clear_color: Color,
-    /// Selects the procedural sky gradient or a solid clear color for uncovered pixels.
-    pub background_mode: BackgroundMode,
+    /// Clear flags for color and depth. This field keeps the legacy name `background_mode`;
+    /// [`Camera::clear_flags`] and [`Camera::set_clear_flags`] are equivalent accessors.
+    pub background_mode: CameraClearFlags,
+    /// Optional offscreen render texture name. When set,
+    /// [`Engine::render`](crate::engine::Engine::render) draws this camera into the named
+    /// [`RenderTexture`](crate::render::RenderTexture) at the target's resolution instead of the
+    /// main image. Unknown target names are created lazily at the main render size; `None`
+    /// renders to the main image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_texture: Option<String>,
     /// Normalized viewport inside the render target: x, y from top-left, width, height in 0..=1.
     pub viewport: Rect,
     /// Multi-camera sorting key: [`Engine::render`](crate::engine::Engine::render) draws active
@@ -57,7 +77,8 @@ impl Default for Camera {
             orthographic: false,
             orthographic_size: 5.0,
             clear_color: Color::from_rgb8(20, 28, 44),
-            background_mode: BackgroundMode::Skybox,
+            background_mode: CameraClearFlags::Skybox,
+            target_texture: None,
             viewport: Rect::new(0.0, 0.0, 1.0, 1.0),
             depth: 0,
             culling_mask: u32::MAX,
@@ -81,9 +102,31 @@ impl Camera {
         Self {
             orthographic: true,
             orthographic_size: 5.0,
-            background_mode: BackgroundMode::SolidColor,
+            background_mode: CameraClearFlags::SolidColor,
             ..Self::default()
         }
+    }
+
+    /// Returns the camera's clear flags.
+    pub fn clear_flags(&self) -> CameraClearFlags {
+        self.background_mode
+    }
+
+    /// Sets the camera's clear flags.
+    pub fn set_clear_flags(&mut self, flags: CameraClearFlags) {
+        self.background_mode = flags;
+    }
+
+    /// Sets the camera's clear flags and returns it for chaining.
+    pub fn with_clear_flags(mut self, flags: CameraClearFlags) -> Self {
+        self.background_mode = flags;
+        self
+    }
+
+    /// Sets the camera's offscreen render target name and returns it for chaining.
+    pub fn with_target_texture(mut self, name: impl Into<String>) -> Self {
+        self.target_texture = Some(name.into());
+        self
     }
 
     /// View matrix from camera world matrix (camera looks along local +Z).

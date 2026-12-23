@@ -70,6 +70,8 @@ pub(super) struct Frame {
     pub(super) height: usize,
     pub(super) color: Vec<Rgb>,
     pub(super) depth: Vec<f32>,
+    /// Per-pixel linear coverage: 0 untouched, 1 opaque, partial for transparent layers.
+    pub(super) coverage: Vec<f32>,
     /// Optional depth buffer that records every drawn fragment, including transparent ones.
     /// Empty for internal passes such as the shadow map.
     pub(super) occlusion: Vec<f32>,
@@ -82,6 +84,7 @@ impl Frame {
             height,
             color: vec![[0.0; 3]; width * height],
             depth: vec![f32::INFINITY; width * height],
+            coverage: vec![0.0; width * height],
             occlusion: Vec::new(),
         }
     }
@@ -317,12 +320,15 @@ fn draw_raster_triangle(
                     src[1] * alpha + dst[1] * inv,
                     src[2] * alpha + dst[2] * inv,
                 ];
+                let cov = frame.coverage[idx].clamp(0.0, 1.0);
+                frame.coverage[idx] = (alpha + cov * inv).clamp(0.0, 1.0);
                 if depth_write {
                     frame.depth[idx] = z;
                 }
                 frame.record_occlusion(idx, z);
             } else {
                 frame.color[idx] = [src[0], src[1], src[2]];
+                frame.coverage[idx] = 1.0;
                 if depth_write {
                     frame.depth[idx] = z;
                 }

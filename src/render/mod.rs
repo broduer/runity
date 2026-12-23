@@ -8,10 +8,11 @@ mod material;
 mod mesh;
 mod png;
 mod raster;
+mod render_texture;
 mod texture;
 mod trail;
 
-pub use camera::{BackgroundMode, Camera};
+pub use camera::{BackgroundMode, Camera, CameraClearFlags};
 pub use components::{
     LineRenderer, MeshFilter, MeshRenderer, RenderSettings, RenderStats, Sprite, SpriteRenderer,
     TonemapMode, TrailPoint, TrailRenderer,
@@ -25,5 +26,6 @@ pub use raster::{
     render_scene, render_scene_frame_with_billboards, render_scene_with_billboards_with_stats,
     render_scene_with_stats, Billboard, RenderFrame,
 };
+pub use render_texture::RenderTexture;
 pub use texture::Texture2D;
 pub use trail::{step_trails, MAX_TRAIL_POINTS};

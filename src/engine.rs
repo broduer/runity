@@ -1,6 +1,6 @@
 //! The engine runtime: script host, lifecycle, fixed-step loop, and system orchestration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ai;
 use crate::animation::commands::AnimationCommand;
@@ -22,8 +22,8 @@ use crate::physics::{
     PhysicsSettings,
 };
 use crate::render::{
-    render_scene_frame_with_billboards, Billboard, Camera, ImageBuffer, Light, Material, Mesh,
-    MeshRenderer, RenderSettings, RenderStats,
+    render_scene_frame_with_billboards, Billboard, Camera, CameraClearFlags, ImageBuffer, Light,
+    Material, Mesh, MeshRenderer, RenderSettings, RenderStats, RenderTexture,
 };
 use crate::services::ServiceHub;
 use crate::terrain::{self, Terrain, TerrainCollider, TerrainData};
@@ -47,6 +47,13 @@ impl UiDepthCache {
         self.size = size;
         self.camera = Some(camera);
         self.camera_world = Some(world);
+    }
+
+    fn clear(&mut self) {
+        self.depth.clear();
+        self.size = (0, 0);
+        self.camera = None;
+        self.camera_world = None;
     }
 
     fn depth_for(&self, screen_size: Vec2, camera: Option<(Entity, Mat4)>) -> Option<&[f32]> {
@@ -251,6 +258,10 @@ pub struct Engine {
     pub audio_backend: SceneAudioBackend,
     /// Lighting, sky, fog, shadow and post-processing settings used by [`Engine::render`].
     pub render_settings: RenderSettings,
+    /// Offscreen camera render targets keyed by name. Cameras whose [`Camera::target_texture`]
+    /// names a key render into that target instead of the main image; missing keys are created
+    /// lazily at the main render size during [`Engine::render`].
+    pub render_textures: BTreeMap<String, RenderTexture>,
     /// Settings for fixed-step 3D physics (gravity, solver iterations and sleeping).
     pub physics_settings: PhysicsSettings,
     /// Settings for fixed-step 2D physics.
@@ -322,6 +333,7 @@ impl Engine {
             scene_audio: SceneAudioEngine::default(),
             audio_backend: SceneAudioBackend::Builtin,
             render_settings: RenderSettings::default(),
+            render_textures: BTreeMap::new(),
             physics_settings: PhysicsSettings::default(),
             physics2d_settings: Physics2DSettings::default(),
             ui: UiState::default(),
@@ -1495,15 +1507,41 @@ impl Engine {
         cameras.into_iter().map(|(entity, _)| entity).collect()
     }
 
+    /// Creates or replaces the offscreen render texture named `name` at `width` × `height`
+    /// pixels (clamped to at least 1). Cameras whose [`Camera::target_texture`] matches `name`
+    /// render into it on the next [`Engine::render`].
+    pub fn create_render_texture(&mut self, name: impl Into<String>, width: usize, height: usize) {
+        let texture = RenderTexture::new(name, width, height);
+        self.render_textures.insert(texture.name.clone(), texture);
+    }
+
+    /// Returns the offscreen render texture named `name`, if it exists.
+    pub fn render_texture(&self, name: &str) -> Option<&RenderTexture> {
+        self.render_textures.get(name)
+    }
+
+    /// Returns the mutable offscreen render texture named `name`, if it exists.
+    pub fn render_texture_mut(&mut self, name: &str) -> Option<&mut RenderTexture> {
+        self.render_textures.get_mut(name)
+    }
+
     /// Renders the scene through every active, enabled camera in ascending [`Camera::depth`]
-    /// order and returns the composited image. Returns an error when the scene has no active
-    /// camera.
+    /// order and returns the main image. Returns an error when the scene has no active camera.
     ///
     /// Each camera renders opaque and transparent world geometry (particle billboards join the
     /// depth-tested transparent pass), tilemaps, and depth-tested `WorldSpace` and
-    /// `ScreenSpaceCamera` canvases. Its result replaces pixels inside its viewport, so higher
-    /// depth cameras draw on top of lower depth cameras. `ScreenSpaceOverlay` canvases are drawn
-    /// once after all cameras. `Camera::depth` ties keep scene walk order.
+    /// `ScreenSpaceCamera` canvases. Cameras without [`Camera::target_texture`] draw into the main
+    /// image at the requested size; cameras with a target render into the matching
+    /// [`RenderTexture`] at that target's resolution and leave the main image untouched. Unknown
+    /// target names are created lazily at the main render size. Camera results composite inside
+    /// their viewport in ascending depth order with per-camera clear flags, so higher depth
+    /// cameras draw over lower depth cameras where their clear flags keep or clear pixels.
+    /// `DepthOnly` keeps color and clears depth; `Nothing` keeps color and depth and depth-tests
+    /// geometry against earlier or target content. `Skybox` and `SolidColor` clear both color and
+    /// depth. `ScreenSpaceOverlay` canvases draw once on the main image after all cameras;
+    /// camera-bound UI draws into each camera's destination. [`Camera::depth`] ties keep scene
+    /// walk order. The preferred camera's depth buffer feeds depth-aware UI picking when that
+    /// camera renders to the main image.
     pub fn render(&mut self, width: usize, height: usize) -> Result<ImageBuffer, String> {
         let cameras = self.render_cameras();
         let first_camera = *cameras
@@ -1520,6 +1558,7 @@ impl Engine {
             })
             .collect();
         let mut image = ImageBuffer::new(w, h, Color::new(0.0, 0.0, 0.0, 0.0));
+        let mut screen_depth = vec![f32::INFINITY; w * h];
         let mut stats = RenderStats {
             width: w,
             height: h,
@@ -1539,11 +1578,24 @@ impl Engine {
                 .cloned()
                 .unwrap_or_default();
             let camera_world = self.scene.world_matrix(camera_entity);
+            let clear_flags = camera.clear_flags();
+            let target_name = camera.target_texture.clone();
+            if let Some(name) = target_name.as_deref() {
+                self.render_textures
+                    .entry(name.to_string())
+                    .or_insert_with(|| RenderTexture::new(name.to_string(), w, h));
+            }
+            let (render_w, render_h) = target_name
+                .as_deref()
+                .and_then(|name| self.render_textures.get(name))
+                .map(|target| (target.width().max(1), target.height().max(1)))
+                .unwrap_or((w, h));
+            let render_size = Vec2::new(render_w as f32, render_h as f32);
             let frame = render_scene_frame_with_billboards(
                 &self.scene,
                 camera_entity,
-                w,
-                h,
+                render_w,
+                render_h,
                 &self.render_settings,
                 &billboards,
             );
@@ -1566,7 +1618,7 @@ impl Engine {
             // surfaces.
             let layout = ui::compute_with_camera(
                 &self.scene,
-                screen_size,
+                render_size,
                 Some((camera_entity, &camera, camera_world)),
             );
             ui::render_ui_camera_layers(
@@ -1578,21 +1630,41 @@ impl Engine {
             );
 
             // Composite this camera only inside its viewport; higher depths draw later.
-            let (vx, vy, vw, vh) = camera.viewport_pixels(w, h);
-            let x0 = (vx.floor() as i64).clamp(0, w as i64) as usize;
-            let x1 = ((vx + vw).ceil() as i64).clamp(0, w as i64) as usize;
-            let y0 = (vy.floor() as i64).clamp(0, h as i64) as usize;
-            let y1 = ((vy + vh).ceil() as i64).clamp(0, h as i64) as usize;
-            for py in y0..y1 {
-                let row = py * w;
-                for px in x0..x1 {
-                    image.pixels[row + px] = cam_image.pixels[row + px];
+            let (vx, vy, vw, vh) = camera.viewport_pixels(render_w, render_h);
+            let x0 = (vx.floor() as i64).clamp(0, render_w as i64) as usize;
+            let x1 = ((vx + vw).ceil() as i64).clamp(0, render_w as i64) as usize;
+            let y0 = (vy.floor() as i64).clamp(0, render_h as i64) as usize;
+            let y1 = ((vy + vh).ceil() as i64).clamp(0, render_h as i64) as usize;
+            if let Some(name) = target_name.as_deref() {
+                if let Some(target) = self.render_textures.get_mut(name) {
+                    target.sync_depth();
+                    composite_camera_frame(
+                        &mut target.image,
+                        &mut target.depth,
+                        &cam_image,
+                        &depth,
+                        clear_flags,
+                        (x0, y0, x1, y1),
+                    );
                 }
+            } else {
+                composite_camera_frame(
+                    &mut image,
+                    &mut screen_depth,
+                    &cam_image,
+                    &depth,
+                    clear_flags,
+                    (x0, y0, x1, y1),
+                );
             }
             merge_render_stats(&mut stats, &cam_stats);
             if camera_entity == preferred_camera {
-                self.ui_occlusion
-                    .store(depth, (w, h), camera_entity, camera_world);
+                if target_name.is_some() {
+                    self.ui_occlusion.clear();
+                } else {
+                    self.ui_occlusion
+                        .store(depth, (w, h), camera_entity, camera_world);
+                }
             }
         }
 
@@ -1615,6 +1687,82 @@ impl Engine {
         self.last_render_stats = stats;
         Ok(image)
     }
+}
+
+fn composite_camera_frame(
+    destination: &mut ImageBuffer,
+    dest_depth: &mut Vec<f32>,
+    source: &ImageBuffer,
+    source_depth: &[f32],
+    clear_flags: CameraClearFlags,
+    bounds: (usize, usize, usize, usize),
+) {
+    let w = destination.width;
+    let h = destination.height;
+    if w == 0 || h == 0 || source.width != w || source.height != h {
+        return;
+    }
+    let len = w.saturating_mul(h);
+    if dest_depth.len() != len {
+        dest_depth.resize(len, f32::INFINITY);
+    }
+    let (x0, y0, x1, y1) = bounds;
+    let x0 = x0.min(w);
+    let x1 = x1.min(w);
+    let y0 = y0.min(h);
+    let y1 = y1.min(h);
+    for py in y0..y1 {
+        let row = py * w;
+        for px in x0..x1 {
+            let idx = row + px;
+            let src_color = source.pixels.get(idx).copied().unwrap_or(Color::CLEAR);
+            let src_z = source_depth.get(idx).copied().unwrap_or(f32::INFINITY);
+            match clear_flags {
+                CameraClearFlags::Skybox | CameraClearFlags::SolidColor => {
+                    destination.pixels[idx] = src_color;
+                    dest_depth[idx] = src_z;
+                }
+                CameraClearFlags::DepthOnly => {
+                    // Fresh camera depth overwrites old depth inside the viewport.
+                    dest_depth[idx] = src_z;
+                    if src_color.a.is_finite() {
+                        composite_over_pixel(&mut destination.pixels[idx], src_color);
+                    }
+                }
+                CameraClearFlags::Nothing => {
+                    if src_z.is_finite() {
+                        if src_z <= dest_depth[idx] + 1e-6 {
+                            if src_color.a.is_finite() {
+                                composite_over_pixel(&mut destination.pixels[idx], src_color);
+                            }
+                            dest_depth[idx] = src_z;
+                        }
+                    } else if src_color.a.is_finite() {
+                        // Pixels with only camera-bound UI have no world depth; keep old depth.
+                        composite_over_pixel(&mut destination.pixels[idx], src_color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn composite_over_pixel(dst: &mut Color, src: Color) {
+    let a = src.a.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    if a >= 1.0 {
+        *dst = src;
+        return;
+    }
+    let inv = 1.0 - a;
+    *dst = Color::new(
+        src.r * a + dst.r * inv,
+        src.g * a + dst.g * inv,
+        src.b * a + dst.b * inv,
+        (a + dst.a * inv).clamp(0.0, 1.0),
+    );
 }
 
 fn merge_render_stats(total: &mut RenderStats, add: &RenderStats) {

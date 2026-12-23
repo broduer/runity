@@ -8,7 +8,9 @@ use runity::ecs::*;
 use runity::engine::*;
 use runity::math::*;
 use runity::physics::*;
-use runity::render::{BackgroundMode, Camera, Material, Mesh, MeshRenderer};
+use runity::render::{
+    BackgroundMode, Camera, CameraClearFlags, Material, Mesh, MeshFilter, MeshRenderer,
+};
 use runity::tilemap::{Tile, Tilemap, TilemapRenderer};
 use runity::ui::*;
 
@@ -2779,4 +2781,270 @@ fn ecs_root_motion_total_matches_across_frame_rates() {
         fast.drained_yaw
     );
     assert!((slow.drained_yaw - fast.drained_yaw).abs() < 0.2);
+}
+
+fn add_layered_cube(
+    engine: &mut Engine,
+    name: &str,
+    color: Color,
+    layer: i32,
+    position: Vec3,
+    scale: f32,
+) -> Entity {
+    let entity = engine.scene.create_game_object(name);
+    engine.scene.set_position(entity, position);
+    engine.scene.set_scale(entity, Vec3::splat(scale));
+    let object = engine.scene.get_mut(entity).unwrap();
+    object.layer = layer;
+    object.add(MeshFilter {
+        mesh: Some(Mesh::cube()),
+    });
+    object.add(MeshRenderer::new(Material::unlit(color)));
+    entity
+}
+
+fn configure_clear_camera(
+    engine: &mut Engine,
+    entity: Entity,
+    flags: CameraClearFlags,
+    color: Color,
+    depth: i32,
+) {
+    engine.scene.set_position(entity, Vec3::new(0.0, 0.0, -5.0));
+    let camera = engine
+        .scene
+        .get_mut(entity)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap();
+    camera.set_clear_flags(flags);
+    camera.clear_color = color;
+    camera.depth = depth;
+}
+
+#[test]
+fn engine_clear_flags_preserve_color_and_depth_between_cameras() {
+    let mut engine = Engine::new();
+    let cam_a = engine.create_camera();
+    let cam_b = engine.scene.create_game_object("Second Camera");
+    engine.scene.get_mut(cam_b).unwrap().add(Camera::default());
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+    let is_green = |c: Color| c.g > 0.65 && c.r < 0.25 && c.b < 0.25;
+    let is_blue = |c: Color| c.b > 0.65 && c.r < 0.25 && c.g < 0.25;
+
+    // Near red cube on layer 1 for camera A; farther blue cube on layer 2 for camera B.
+    add_layered_cube(&mut engine, "Near", Color::RED, 1, Vec3::ZERO, 2.0);
+    let far = add_layered_cube(
+        &mut engine,
+        "Far",
+        Color::BLUE,
+        2,
+        Vec3::new(0.0, 0.0, 2.0),
+        1.0,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_a,
+        CameraClearFlags::SolidColor,
+        Color::GREEN,
+        0,
+    );
+    configure_clear_camera(
+        &mut engine,
+        cam_b,
+        CameraClearFlags::DepthOnly,
+        Color::BLACK,
+        1,
+    );
+    engine
+        .scene
+        .get_mut(cam_a)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .culling_mask = 1 << 1;
+    engine
+        .scene
+        .get_mut(cam_b)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .culling_mask = 1 << 2;
+
+    // DepthOnly clears camera B's depth, so its farther blue cube draws over camera A's red cube,
+    // while camera A's color remains outside the blue cube and on camera B's uncovered pixels.
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        is_blue(center),
+        "DepthOnly must clear earlier depth and keep earlier color: {center:?}"
+    );
+    let ring = image.pixel(72, 40);
+    assert!(
+        is_red(ring),
+        "DepthOnly must preserve lower camera color where no new geometry draws: {ring:?}"
+    );
+    let corner = image.pixel(2, 2);
+    assert!(
+        is_green(corner),
+        "DepthOnly must preserve lower camera background: {corner:?}"
+    );
+
+    // Nothing keeps both color and depth, so the farther blue cube is hidden by the red cube.
+    configure_clear_camera(
+        &mut engine,
+        cam_b,
+        CameraClearFlags::Nothing,
+        Color::BLACK,
+        1,
+    );
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        is_red(center),
+        "Nothing must keep earlier depth so farther geometry is occluded: {center:?}"
+    );
+    assert!(is_green(image.pixel(2, 2)));
+
+    // Moving the blue cube in front of the red cube lets Nothing draw it over the red one.
+    engine.scene.set_position(far, Vec3::new(0.0, 0.0, -2.0));
+    let image = engine.render(120, 80).unwrap();
+    let center = image.pixel(60, 40);
+    assert!(
+        is_blue(center),
+        "Nothing must draw closer geometry over earlier cameras: {center:?}"
+    );
+
+    // With no drawable geometry, both flags keep camera A's color in the camera B viewport.
+    engine.scene.set_position(far, Vec3::new(0.0, 0.0, 2.0));
+    engine
+        .scene
+        .get_mut(cam_b)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .culling_mask = 0;
+    for flags in [CameraClearFlags::DepthOnly, CameraClearFlags::Nothing] {
+        configure_clear_camera(&mut engine, cam_b, flags, Color::BLACK, 1);
+        let image = engine.render(120, 80).unwrap();
+        assert!(
+            is_red(image.pixel(60, 40)) && is_green(image.pixel(2, 2)),
+            "{flags:?} with no geometry must not clear color"
+        );
+    }
+}
+
+#[test]
+fn engine_render_to_texture_targets_keep_main_image_and_target_resolution() {
+    let mut engine = Engine::new();
+    let cam_main = engine.create_camera();
+    let cam_mini = engine.scene.create_game_object("Minimap Camera");
+    engine
+        .scene
+        .get_mut(cam_mini)
+        .unwrap()
+        .add(Camera::default());
+    let is_red = |c: Color| c.r > 0.65 && c.g < 0.25 && c.b < 0.25;
+    let is_green = |c: Color| c.g > 0.65 && c.r < 0.25 && c.b < 0.25;
+    let is_blue = |c: Color| c.b > 0.65 && c.r < 0.25 && c.g < 0.25;
+
+    add_layered_cube(&mut engine, "Cube", Color::RED, 0, Vec3::ZERO, 1.0);
+    configure_clear_camera(
+        &mut engine,
+        cam_main,
+        CameraClearFlags::SolidColor,
+        Color::GREEN,
+        0,
+    );
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_main)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.culling_mask = 0;
+    }
+    configure_clear_camera(
+        &mut engine,
+        cam_mini,
+        CameraClearFlags::SolidColor,
+        Color::BLUE,
+        5,
+    );
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_mini)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.target_texture = Some("Minimap".to_string());
+    }
+    engine.create_render_texture("Minimap", 32, 24);
+
+    let main = engine.render(120, 80).unwrap();
+    assert!(
+        is_green(main.pixel(60, 40)),
+        "render-target camera must not composite into the main image: {:?}",
+        main.pixel(60, 40)
+    );
+    let mini = engine.render_texture("Minimap").unwrap();
+    assert_eq!((mini.width(), mini.height()), (32, 24));
+    assert!(
+        is_red(mini.pixel(16, 12)),
+        "render target must draw the scene at target resolution: {:?}",
+        mini.pixel(16, 12)
+    );
+    assert!(
+        is_blue(mini.pixel(16, 1)),
+        "render target clear color must fill uncovered pixels: {:?}",
+        mini.pixel(16, 1)
+    );
+    let texture = mini.to_texture();
+    assert_eq!(texture.name, "Minimap");
+    assert_eq!((texture.width, texture.height), (32, 24));
+
+    // DepthOnly without drawable geometry preserves the previous target image.
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_mini)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.set_clear_flags(CameraClearFlags::DepthOnly);
+        camera.culling_mask = 0;
+    }
+    let _ = engine.render(120, 80).unwrap();
+    let mini = engine.render_texture("Minimap").unwrap();
+    assert!(
+        is_red(mini.pixel(16, 12)) && is_blue(mini.pixel(16, 1)),
+        "DepthOnly target must keep prior target color"
+    );
+
+    // Unknown target names are created lazily at the main render size.
+    {
+        let camera = engine
+            .scene
+            .get_mut(cam_mini)
+            .unwrap()
+            .get_mut::<Camera>()
+            .unwrap();
+        camera.set_clear_flags(CameraClearFlags::SolidColor);
+        camera.clear_color = Color::BLUE;
+        camera.target_texture = Some("Lazy".to_string());
+    }
+    let main = engine.render(120, 80).unwrap();
+    assert!(is_green(main.pixel(60, 40)));
+    let lazy = engine.render_texture("Lazy").unwrap();
+    assert_eq!((lazy.width(), lazy.height()), (120, 80));
+    assert!(
+        is_blue(lazy.pixel(60, 40)),
+        "lazy target must render at the main render size: {:?}",
+        lazy.pixel(60, 40)
+    );
+    assert_eq!(engine.render_textures.len(), 2);
+    assert!(engine.render_texture("Missing").is_none());
+    assert!(engine.render_texture_mut("Lazy").is_some());
 }

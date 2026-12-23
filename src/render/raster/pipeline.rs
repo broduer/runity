@@ -5,8 +5,8 @@ use std::rc::Rc;
 use crate::core::{Entity, Scene};
 use crate::math::{Color, Vec2, Vec3};
 use crate::render::{
-    Camera, CullMode, ImageBuffer, LightKind, MeshFilter, MeshRenderer, RenderSettings,
-    RenderStats, TonemapMode,
+    Camera, CameraClearFlags, CullMode, ImageBuffer, LightKind, MeshFilter, MeshRenderer,
+    RenderSettings, RenderStats, TonemapMode,
 };
 
 use super::background::fill_background;
@@ -37,7 +37,9 @@ fn finite_or_zero(v: [f32; 3]) -> Rgb {
 /// occlusion-test world-space and camera-plane canvases.
 #[derive(Clone, Debug)]
 pub struct RenderFrame {
-    /// Final sRGB RGBA image for the camera.
+    /// Final sRGB RGBA image for the camera. `Skybox` and `SolidColor` cameras produce opaque
+    /// pixels. With `DepthOnly` and `Nothing`, uncovered pixels are transparent black and drawn
+    /// translucent pixels carry their coverage as alpha.
     pub image: ImageBuffer,
     /// World-surface depth buffer, row-major, top row first; `INFINITY` means empty.
     pub depth: Vec<f32>,
@@ -119,6 +121,10 @@ pub fn render_scene_frame_with_billboards(
         .and_then(|o| o.get::<Camera>())
         .cloned()
         .unwrap_or_default();
+    let preserve_color = matches!(
+        camera.clear_flags(),
+        CameraClearFlags::DepthOnly | CameraClearFlags::Nothing
+    );
     let camera_world = scene.world_matrix(camera_entity);
     let viewport = camera.viewport_pixels(width, height);
     let (vx, vy, vw, vh) = viewport;
@@ -301,7 +307,16 @@ pub fn render_scene_frame_with_billboards(
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
+            let coverage = frame.coverage[idx].clamp(0.0, 1.0);
+            if preserve_color && coverage <= 0.0 {
+                out.pixels[idx] = Color::CLEAR;
+                continue;
+            }
             let mut c = finite_or_zero(frame.color[idx]);
+            if preserve_color && coverage < 1.0 {
+                // Transparent layers over an unfilled background store premultiplied color.
+                c = scale3(c, 1.0 / coverage);
+            }
             if vignette > 0.0 {
                 let dx = (x as f32 + 0.5) / width as f32 - 0.5;
                 let dy = (y as f32 + 0.5) / height as f32 - 0.5;
@@ -324,14 +339,15 @@ pub fn render_scene_frame_with_billboards(
                     [aces(c[0]), aces(c[1]), aces(c[2])]
                 }
             };
+            let alpha = if preserve_color { coverage } else { 1.0 };
             let encoded = if settings.gamma_correction {
-                Color::new(mapped[0], mapped[1], mapped[2], 1.0).from_linear()
+                Color::new(mapped[0], mapped[1], mapped[2], alpha).from_linear()
             } else {
                 Color::new(
                     mapped[0].clamp(0.0, 1.0),
                     mapped[1].clamp(0.0, 1.0),
                     mapped[2].clamp(0.0, 1.0),
-                    1.0,
+                    alpha,
                 )
             };
             out.pixels[idx] = encoded;

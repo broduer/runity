@@ -790,3 +790,80 @@ fn render_frame_exposes_opaque_depth_buffer() {
     assert!(frame.image.pixel(32, 32).r > 0.9);
     assert!(frame.stats.triangles_rasterized > 0);
 }
+
+#[test]
+fn clear_flags_depth_only_and_nothing_leave_untouched_pixels_transparent() {
+    let (mut scene, cam) = base_scene(Vec3::new(0.0, 0.0, -4.0), Vec3::ZERO);
+    add_mesh(
+        &mut scene,
+        "Cube",
+        Mesh::cube(),
+        Material::unlit(Color::RED),
+        Vec3::ZERO,
+    );
+    let camera = scene.get_mut(cam).unwrap().get_mut::<Camera>().unwrap();
+    camera.set_clear_flags(CameraClearFlags::DepthOnly);
+    assert_eq!(camera.clear_flags(), CameraClearFlags::DepthOnly);
+    let frame = render_scene_frame_with_billboards(&scene, cam, 64, 64, &flat_settings(), &[]);
+    let corner = frame.image.pixel(1, 1);
+    assert!(
+        corner.a == 0.0 && corner.r == 0.0 && corner.g == 0.0 && corner.b == 0.0,
+        "DepthOnly uncovered pixel must be transparent black: {corner:?}"
+    );
+    let center = frame.image.pixel(32, 32);
+    assert!(
+        center.r > 0.9 && center.a > 0.99,
+        "DepthOnly geometry must stay opaque: {center:?}"
+    );
+    assert!(frame.depth[32 * 64 + 32].is_finite());
+
+    scene
+        .get_mut(cam)
+        .unwrap()
+        .get_mut::<Camera>()
+        .unwrap()
+        .set_clear_flags(CameraClearFlags::Nothing);
+    let frame = render_scene_frame_with_billboards(&scene, cam, 64, 64, &flat_settings(), &[]);
+    assert_eq!(frame.image.pixel(1, 1).a, 0.0);
+    let center = frame.image.pixel(32, 32);
+    assert!(center.r > 0.9 && center.a > 0.99, "center {center:?}");
+}
+
+#[test]
+fn camera_clear_flags_and_target_texture_round_trip_with_legacy_json() {
+    let mut value = serde_json::to_value(Camera::default()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("target_texture");
+    object.insert(
+        "background_mode".to_string(),
+        serde_json::Value::String("DepthOnly".to_string()),
+    );
+    let legacy: Camera = serde_json::from_value(value).unwrap();
+    assert_eq!(legacy.clear_flags(), CameraClearFlags::DepthOnly);
+    assert_eq!(legacy.background_mode, BackgroundMode::DepthOnly);
+    assert!(legacy.target_texture.is_none());
+
+    let camera = Camera::default()
+        .with_clear_flags(CameraClearFlags::Nothing)
+        .with_target_texture("Minimap");
+    let json = serde_json::to_string(&camera).unwrap();
+    let back: Camera = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.clear_flags(), CameraClearFlags::Nothing);
+    assert_eq!(back.target_texture.as_deref(), Some("Minimap"));
+    let default_json = serde_json::to_string(&Camera::default()).unwrap();
+    assert!(!default_json.contains("target_texture"));
+}
+
+#[test]
+fn render_texture_clamps_size_and_exposes_pixels() {
+    let mut target = RenderTexture::new("Tiny", 0, 0);
+    assert_eq!((target.width(), target.height()), (1, 1));
+    assert_eq!(target.pixel(0, 0), Color::CLEAR);
+    assert!((target.pixel(9, 9).a - 0.0).abs() < 1e-6);
+    assert_eq!(target.depth.len(), 1);
+    target.image.set_pixel(0, 0, Color::RED);
+    assert_eq!(target.pixel(0, 0), Color::RED);
+    let texture = target.to_texture();
+    assert_eq!(texture.name, "Tiny");
+    assert_eq!((texture.width, texture.height), (1, 1));
+}

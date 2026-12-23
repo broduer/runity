@@ -49,9 +49,9 @@ pub use crate::physics::{
     PhysicsSettings, Rigidbody, Rigidbody2D,
 };
 pub use crate::render::{
-    render_scene, render_scene_frame_with_billboards, step_trails, Camera, ImageBuffer, Light,
-    Material, Mesh, MeshFilter, MeshRenderer, RenderFrame, RenderSettings, RenderStats, ShaderKind,
-    SpriteRenderer, Texture2D, TrailRenderer,
+    render_scene, render_scene_frame_with_billboards, step_trails, Camera, CameraClearFlags,
+    ImageBuffer, Light, Material, Mesh, MeshFilter, MeshRenderer, RenderFrame, RenderSettings,
+    RenderStats, RenderTexture, ShaderKind, SpriteRenderer, Texture2D, TrailRenderer,
 };
 pub use crate::services::ServiceHub;
 pub use crate::terrain::{Terrain, TerrainCollider, TerrainData};

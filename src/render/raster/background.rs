@@ -1,7 +1,7 @@
 //! Skybox, gradient and solid-color background fill.
 
 use crate::math::{Mat4, Vec3};
-use crate::render::{BackgroundMode, Camera, RenderSettings};
+use crate::render::{Camera, CameraClearFlags, RenderSettings};
 
 use super::color::{add3, mix3, rgb_of, scale3, Rgb};
 use super::triangle::Frame;
@@ -15,12 +15,15 @@ pub(super) fn fill_background(
     sun: Option<(Vec3, Rgb)>,
 ) {
     let (vx, vy, vw, vh) = viewport;
-    if camera.background_mode == BackgroundMode::SolidColor {
-        let clear = rgb_of(camera.clear_color);
-        for p in &mut frame.color {
-            *p = clear;
+    match camera.clear_flags() {
+        CameraClearFlags::DepthOnly | CameraClearFlags::Nothing => return,
+        CameraClearFlags::SolidColor => {
+            let clear = rgb_of(camera.clear_color);
+            frame.color.fill(clear);
+            frame.coverage.fill(1.0);
+            return;
         }
-        return;
+        CameraClearFlags::Skybox => {}
     }
     let (right, up, forward) = Camera::basis(camera_world);
     let aspect = vw / vh.max(1.0);
@@ -58,4 +61,5 @@ pub(super) fn fill_background(
             frame.color[y * w + x] = c;
         }
     }
+    frame.coverage.fill(1.0);
 }
