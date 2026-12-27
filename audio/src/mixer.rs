@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::clip::AudioClip;
-use crate::mask::{DownmixOptions, DownmixProcessor};
+use crate::mask::{is_valid_channel_mask, DownmixOptions, DownmixProcessor, WideDownmixProcessor};
 use crate::source::{AudioSource, PlayState};
-use crate::spatial::{spatial_gains, SpatialListener};
+use crate::spatial::{spatial_lane_gains, SpatialListener};
 use crate::stream::WavStream;
 
 /// Offline mixer for a fixed output sample rate and channel count.
@@ -17,8 +17,8 @@ use crate::stream::WavStream;
 /// non-looping sources stop when they reach the end. The final output is clamped to
 /// `-1.0..=1.0` and non-finite values become `0.0`.
 ///
-/// Output has mono or stereo channels. Mono clips are copied to both stereo channels, stereo
-/// clips are averaged when mixed to mono, and clips downmix through their channel-mask metadata
+/// Output has 1 to 32 channels. Mono clips are copied to both stereo channels, stereo clips are
+/// averaged when mixed to mono, and clips downmix through their channel-mask metadata
 /// when it is set: left-position speakers and center speakers feed the left output,
 /// right-position speakers and center speakers feed the right output, and low-frequency
 /// channels are omitted. Mono output averages all non-low-frequency channels. A side with no
@@ -44,9 +44,13 @@ use crate::stream::WavStream;
 pub struct AudioMixer {
     /// Output sample rate in frames per second (Hz).
     pub sample_rate: u32,
-    /// Output channel count (`1` = mono, `2` = stereo).
+    /// Output channel count (`1` = mono, `2` = stereo, `3..=32` = wide).
     pub channels: u16,
-    /// Speaker gains, bit trims and low-frequency handling for masked folds.
+    /// Optional target WAVE speaker-position mask for output layouts wider than stereo. Zero
+    /// means unspecified: 6-channel output defaults to 5.1 (`0x3F`) and 8-channel output
+    /// defaults to 7.1 (`0x63F`). A non-zero mask applies only when valid for `channels`.
+    pub channel_mask: u32,
+    /// Speaker gains, bit trims, per-channel matrix and low-frequency handling for downmixes.
     pub downmix: DownmixOptions,
     voice_states: BTreeMap<VoiceKey, VoiceDownmixState>,
 }
@@ -60,13 +64,58 @@ impl Default for AudioMixer {
 impl AudioMixer {
     /// Creates a mixer with output `sample_rate` and `channels`.
     ///
-    /// A zero sample rate becomes `1`, and channels are clamped to mono or stereo (`1..=2`).
+    /// A zero sample rate becomes `1`, and channels clamp to `1..=32`. Six-channel output
+    /// defaults to 5.1 (`0x3F`), eight-channel output defaults to 7.1 (`0x63F`), and other wide
+    /// outputs keep positional lanes unless [`AudioMixer::with_channel_mask`] sets a valid
+    /// mask.
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
-            channels: channels.clamp(1, 2),
+            channels: channels.clamp(1, 32),
+            channel_mask: 0,
             downmix: DownmixOptions::default(),
             voice_states: BTreeMap::new(),
+        }
+    }
+
+    /// Sets the target WAVE speaker mask for output layouts wider than stereo and returns the
+    /// mixer.
+    pub fn with_channel_mask(mut self, mask: u32) -> Self {
+        self.channel_mask = mask;
+        self
+    }
+
+    /// Replaces the target WAVE speaker mask for output layouts wider than stereo.
+    pub fn set_channel_mask(&mut self, mask: u32) {
+        self.channel_mask = mask;
+    }
+
+    /// Returns the active WAVE speaker mask for output layouts wider than stereo.
+    ///
+    /// This is the explicit mask when valid for the output channel count, or the default 5.1
+    /// (`0x3F`) / 7.1 (`0x63F`) mask for 6 / 8 output channels. Returns `None` for mono/stereo
+    /// output, other channel counts without an explicit mask, or an invalid non-zero mask.
+    pub fn channel_mask(&self) -> Option<u32> {
+        let mask = self.effective_channel_mask();
+        (mask != 0).then_some(mask)
+    }
+
+    fn effective_channel_mask(&self) -> u32 {
+        let channels = self.channels.clamp(1, 32) as usize;
+        if channels <= 2 {
+            return 0;
+        }
+        if self.channel_mask != 0 {
+            return if is_valid_channel_mask(self.channel_mask, channels as u16) {
+                self.channel_mask
+            } else {
+                0
+            };
+        }
+        match channels {
+            6 => 0x3F,
+            8 => 0x63F,
+            _ => 0,
         }
     }
 
@@ -116,7 +165,7 @@ impl AudioMixer {
         frames: usize,
         listener: Option<SpatialListener>,
     ) -> Vec<f32> {
-        let channels = self.channels as usize;
+        let channels = self.channels.clamp(1, 32) as usize;
         let Some(total) = frames.checked_mul(channels) else {
             return Vec::new();
         };
@@ -177,10 +226,11 @@ impl AudioMixer {
         output: &mut [f32],
         listener: Option<SpatialListener>,
     ) {
-        let channels = self.channels as usize;
+        let channels = self.channels.clamp(1, 32) as usize;
         let frames = output.len() / channels;
         output.fill(0.0);
         let output_rate = self.sample_rate;
+        let target_mask = self.effective_channel_mask();
         let options = self.downmix;
         let mut seen_keys = BTreeSet::new();
         for (index, source) in sources.iter_mut().enumerate() {
@@ -206,6 +256,7 @@ impl AudioMixer {
                     frames,
                     channels,
                     output_rate,
+                    target_mask,
                     listener,
                     options,
                     &mut state,
@@ -218,6 +269,7 @@ impl AudioMixer {
                     frames,
                     channels,
                     output_rate,
+                    target_mask,
                     listener,
                     options,
                     &mut state,
@@ -275,12 +327,18 @@ enum MediaKey {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum MixerProcessor {
+    Narrow(DownmixProcessor),
+    Wide(WideDownmixProcessor),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct VoiceDownmixState {
     media: MediaKey,
     output_channels: usize,
     epoch: u64,
     expected_cursor: f64,
-    processor: DownmixProcessor,
+    processor: MixerProcessor,
 }
 
 fn cursor_matches(expected: f64, actual: f64) -> bool {
@@ -364,6 +422,7 @@ fn mix_source(
     output_frames: usize,
     output_channels: usize,
     output_rate: u32,
+    target_mask: u32,
     listener: Option<SpatialListener>,
     options: DownmixOptions,
     state: &mut Option<VoiceDownmixState>,
@@ -376,7 +435,8 @@ fn mix_source(
         return;
     }
     let media_key = media.identity();
-    let (left_gain, right_gain, center_gain) = spatial_gains(
+    let media_channels = media.channels();
+    let lane_gains = spatial_lane_gains(
         source.volume,
         source.position,
         source.spatial_blend,
@@ -384,6 +444,7 @@ fn mix_source(
         source.max_distance,
         listener,
         output_channels,
+        target_mask,
     );
     let pitch = source.effective_pitch();
     let step = pitch as f64 * media_rate as f64 / output_rate.max(1) as f64;
@@ -397,26 +458,58 @@ fn mix_source(
     }
     let options = options.sanitized();
     let epoch = source.playback_epoch();
-    let mut processor = match state.take() {
-        Some(existing)
-            if existing.media == media_key
+    let reusable = state
+        .take()
+        .filter(|existing| {
+            existing.media == media_key
                 && existing.output_channels == output_channels
                 && existing.epoch == epoch
                 && cursor_matches(existing.expected_cursor, cursor)
-                && existing.processor.matches(
-                    media.channel_mask(),
-                    media.channels(),
-                    output_rate,
-                    options,
-                ) =>
-        {
-            existing.processor
-        }
-        _ => DownmixProcessor::new(media.channel_mask(), media.channels(), output_rate, options),
+                && match &existing.processor {
+                    MixerProcessor::Narrow(processor) => {
+                        output_channels <= 2
+                            && processor.matches(
+                                media.channel_mask(),
+                                media_channels,
+                                output_rate,
+                                options,
+                            )
+                    }
+                    MixerProcessor::Wide(processor) => {
+                        output_channels > 2
+                            && processor.matches(
+                                media.channel_mask(),
+                                media_channels,
+                                target_mask,
+                                output_channels,
+                                output_rate,
+                                options,
+                            )
+                    }
+                }
+        })
+        .map(|existing| existing.processor);
+    let mut processor = match reusable {
+        Some(processor) => Some(processor),
+        None if output_channels <= 2 => Some(MixerProcessor::Narrow(DownmixProcessor::new(
+            media.channel_mask(),
+            media_channels,
+            output_rate,
+            options,
+        ))),
+        None => WideDownmixProcessor::new(
+            media.channel_mask(),
+            media_channels,
+            target_mask,
+            output_channels,
+            output_rate,
+            options,
+        )
+        .map(MixerProcessor::Wide),
     };
     let mut frame_a = Vec::new();
     let mut frame_b = Vec::new();
-    let mut folded = [0.0f32; 2];
+    let mut folded = [0.0f32; 32];
 
     for output_frame in 0..output_frames {
         if source.looping {
@@ -442,19 +535,29 @@ fn mix_source(
                 *a += (*b - *a) * fraction;
             }
         }
-        processor.fold_frame(&frame_a, output_channels, &mut folded);
-        for channel in 0..output_channels {
-            let sample = folded[channel.min(1)];
-            let sample = if sample.is_finite() { sample } else { 0.0 };
-            let gain = if output_channels >= 2 {
-                match channel {
-                    0 => left_gain,
-                    1 => right_gain,
-                    _ => center_gain,
+        if let Some(active) = processor.as_mut() {
+            match active {
+                MixerProcessor::Narrow(processor) => {
+                    processor.fold_frame(&frame_a, output_channels, &mut folded[..2]);
                 }
+                MixerProcessor::Wide(processor) => {
+                    processor.fold_frame(&frame_a, &mut folded);
+                }
+            }
+        }
+        for channel in 0..output_channels {
+            let sample = if let Some(active) = processor.as_ref() {
+                match active {
+                    MixerProcessor::Narrow(_) => folded[channel.min(1)],
+                    MixerProcessor::Wide(_) => folded[channel],
+                }
+            } else if media_channels == 1 {
+                frame_a[0]
             } else {
-                center_gain
+                frame_a[channel.min(media_channels - 1)]
             };
+            let sample = if sample.is_finite() { sample } else { 0.0 };
+            let gain = lane_gains[channel.min(31)];
             output[output_frame * output_channels + channel] += sample * gain;
         }
         cursor += step;
@@ -470,7 +573,7 @@ fn mix_source(
         }
     }
     source.set_cursor_frames(cursor);
-    *state = Some(VoiceDownmixState {
+    *state = processor.map(|processor| VoiceDownmixState {
         media: media_key,
         output_channels,
         epoch,

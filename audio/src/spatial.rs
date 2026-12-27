@@ -96,6 +96,65 @@ pub fn spatial_gains(
     (left_gain, right_gain, center_gain)
 }
 
+/// Computes per-lane spatial gains for up to 32 output lanes.
+///
+/// Mono output uses the center gain (attenuation without panning). Stereo output uses the
+/// left gain for lane 0 and the right gain for lane 1. Wider output with a valid non-zero
+/// `channel_mask` routes each lane by its WAVE speaker bit: left-side speakers use the left
+/// gain, right-side speakers use the right gain, center speakers use the center gain, and the
+/// low-frequency speaker uses the center gain (attenuation without panning). A zero or invalid
+/// mask, lanes without a speaker bit, and output widths above 32 fall back to left gain on
+/// lane 0, right gain on lane 1 and center gain on every other lane. The input rules match
+/// [`spatial_gains`].
+#[allow(clippy::too_many_arguments)]
+pub fn spatial_lane_gains(
+    volume: f32,
+    position: Option<[f32; 3]>,
+    spatial_blend: f32,
+    min_distance: f32,
+    max_distance: f32,
+    listener: Option<SpatialListener>,
+    output_channels: usize,
+    channel_mask: u32,
+) -> [f32; 32] {
+    let (left_gain, right_gain, center_gain) = spatial_gains(
+        volume,
+        position,
+        spatial_blend,
+        min_distance,
+        max_distance,
+        listener,
+        output_channels,
+    );
+    let mut gains = [center_gain; 32];
+    let masked = output_channels > 2
+        && output_channels <= 18
+        && channel_mask != 0
+        && crate::mask::is_valid_channel_mask(channel_mask, output_channels as u16);
+    if masked {
+        let mut lane = 0usize;
+        for bit in 0..18u32 {
+            if channel_mask & (1 << bit) == 0 {
+                continue;
+            }
+            if lane < gains.len() {
+                gains[lane] = match bit {
+                    0 | 4 | 6 | 9 | 12 | 15 => left_gain,
+                    1 | 5 | 7 | 10 | 14 | 17 => right_gain,
+                    _ => center_gain,
+                };
+            }
+            lane += 1;
+        }
+    } else if output_channels >= 2 {
+        gains[0] = left_gain;
+        gains[1] = right_gain;
+    } else {
+        gains[0] = center_gain;
+    }
+    gains
+}
+
 fn normalized_right(right: [f32; 3]) -> [f32; 3] {
     let len_sq = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
     if len_sq.is_finite() && len_sq > 1e-12 {

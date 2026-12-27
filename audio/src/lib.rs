@@ -36,13 +36,13 @@ mod wav;
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mask::{
-    is_valid_channel_mask, speaker_lane_map, CrossoverFilter, DownmixOptions, DownmixPlan,
-    DownmixProcessor, WideDownmixProcessor,
+    is_valid_channel_mask, speaker_lane_map, ChannelMatrix, CrossoverFilter, DownmixOptions,
+    DownmixPlan, DownmixProcessor, WideDownmixProcessor, CHANNEL_MATRIX_SIZE,
 };
 pub use mixer::{mix_sources, AudioMixer};
 pub use preset::{DownmixPreset, DownmixPresetLibrary, DOWNMIX_PRESET_VERSION};
 pub use source::{AudioSource, PlayState};
-pub use spatial::{spatial_gains, SpatialListener};
+pub use spatial::{spatial_gains, spatial_lane_gains, SpatialListener};
 pub use stream::WavStream;
 pub use wav::{
     decode_wav, encode_wav, encode_wav_with, load_wav, write_wav, write_wav_with, WavEncoding,

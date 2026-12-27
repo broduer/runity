@@ -308,7 +308,7 @@ impl AudioClip {
         } else {
             None
         };
-        let mut wide = if dst_ch > 2 && src_mask != 0 && channel_mask != 0 {
+        let mut wide = if dst_ch > 2 {
             WideDownmixProcessor::new(
                 src_mask,
                 src_ch,

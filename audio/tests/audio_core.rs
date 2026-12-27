@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use audio::{
-    decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, speaker_lane_map, write_wav,
-    write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, CrossoverFilter,
-    DownmixOptions, DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor,
-    NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream, WideDownmixProcessor,
-    DOWNMIX_PRESET_VERSION,
+    decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, spatial_lane_gains,
+    speaker_lane_map, write_wav, write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource,
+    ChannelMatrix, ClipHandle, CrossoverFilter, DownmixOptions, DownmixPlan, DownmixPreset,
+    DownmixPresetLibrary, DownmixProcessor, NullAudioEngine, PlayState, SpatialListener,
+    WavEncoding, WavStream, WideDownmixProcessor, CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -3189,4 +3189,279 @@ fn wide_lfe_output_bus_applies_bass_management_and_layout_mapping() {
     assert!(WideDownmixProcessor::new(0, 6, 0x3F, 6, rate, options).is_none());
     assert!(WideDownmixProcessor::new(0x3F, 6, 0x3F, 7, rate, options).is_none());
     assert!(WideDownmixProcessor::new(0x3F, 6, 0x3F, 6, 0, options).is_some());
+}
+
+#[test]
+fn channel_matrix_routes_overrides_and_serializes() {
+    assert_eq!(CHANNEL_MATRIX_SIZE, 32);
+    let mut matrix = ChannelMatrix::new();
+    assert_eq!(matrix.get(0, 0), 0.0);
+    assert!(matrix.set(0, 0, 0.5));
+    assert_eq!(matrix.get(0, 0), 0.5);
+    assert!(!matrix.set(32, 0, 1.0));
+    assert!(!matrix.set(0, 32, 1.0));
+    assert_eq!(matrix.get(32, 0), 0.0);
+    assert_eq!(matrix.get(0, 32), 0.0);
+    let dirty = ChannelMatrix::new()
+        .with_gain(0, 0, -1.0)
+        .with_gain(0, 1, f32::NAN)
+        .with_gain(1, 1, 2.0);
+    let clean = dirty.sanitized();
+    assert_eq!(clean.get(0, 0), 0.0);
+    assert_eq!(clean.get(0, 1), 0.0);
+    assert_eq!(clean.get(1, 1), 2.0);
+    let identity = ChannelMatrix::identity(6);
+    for channel in 0..6 {
+        assert_eq!(identity.get(channel, channel), 1.0);
+    }
+    assert_eq!(identity.get(6, 6), 0.0);
+    assert_eq!(ChannelMatrix::identity(40).get(31, 31), 1.0);
+
+    // A 5.1 source uses explicit matrix rows and ignores category, LFE and redirect options.
+    let frame = [0.5f32, 0.2, 0.1, 0.3, 0.4, 0.0];
+    let clip = AudioClip::new(frame.to_vec(), 1_000, 6).with_channel_mask(0x3F);
+    let matrix = ChannelMatrix::new()
+        .with_gain(0, 0, 0.25)
+        .with_gain(0, 3, 0.5)
+        .with_gain(1, 1, 0.75)
+        .with_gain(1, 4, 0.1);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.0)
+        .with_lfe_gain(0.0)
+        .with_bass_redirect(180.0, 1.0)
+        .with_channel_matrix(matrix);
+    let expected_left = 0.5 * 0.25 + 0.3 * 0.5;
+    let expected_right = 0.2 * 0.75 + 0.4 * 0.1;
+    let stereo = clip.to_stereo_with_options(options);
+    assert!((stereo.sample(0, 0) - expected_left).abs() < 1e-6);
+    assert!((stereo.sample(0, 1) - expected_right).abs() < 1e-6);
+    let mono = clip.to_mono_with_options(options);
+    assert!((mono.sample(0, 0) - expected_left).abs() < 1e-6);
+
+    let plan = DownmixPlan::with_options(0x3F, 6, options);
+    assert!((plan.sample(&frame, 0, 2) - expected_left).abs() < 1e-6);
+    assert!((plan.sample(&frame, 1, 2) - expected_right).abs() < 1e-6);
+    assert!((plan.sample(&frame, 0, 1) - expected_left).abs() < 1e-6);
+
+    // The matrix also applies to unmasked positional sources and to wide targets, including
+    // targets without an LFE lane and zero target masks.
+    let plain = AudioClip::new(vec![0.2, 0.4, 0.6], 1_000, 3);
+    let plain_matrix = ChannelMatrix::new()
+        .with_gain(0, 2, 0.4)
+        .with_gain(1, 0, 0.3);
+    let plain_options = DownmixOptions::new().with_channel_matrix(plain_matrix);
+    let plain_stereo = plain.to_stereo_with_options(plain_options);
+    assert!((plain_stereo.sample(0, 0) - 0.24).abs() < 1e-6);
+    assert!((plain_stereo.sample(0, 1) - 0.06).abs() < 1e-6);
+
+    let quad = clip.downmix_to_with_options(4, 0x33, options);
+    assert_eq!((quad.channels, quad.channel_mask()), (4, Some(0x33)));
+    assert!((quad.sample(0, 0) - expected_left).abs() < 1e-6);
+    assert!((quad.sample(0, 1) - expected_right).abs() < 1e-6);
+    assert_eq!(quad.sample(0, 2), 0.0);
+    assert_eq!(quad.sample(0, 3), 0.0);
+    let unmasked_wide = clip.downmix_to_with_options(4, 0, options);
+    assert_eq!(
+        (unmasked_wide.channels, unmasked_wide.channel_mask()),
+        (4, None)
+    );
+    assert!((unmasked_wide.sample(0, 0) - expected_left).abs() < 1e-6);
+    assert!((unmasked_wide.sample(0, 1) - expected_right).abs() < 1e-6);
+
+    let mut wide = WideDownmixProcessor::new(0x3F, 6, 0, 4, 1_000, options).expect("matrix wide");
+    let mut out = [0.0f32; 4];
+    wide.fold_frame(&frame, &mut out);
+    assert!((out[0] - expected_left).abs() < 1e-6);
+    assert!((out[1] - expected_right).abs() < 1e-6);
+    assert_eq!(out[2], 0.0);
+    assert_eq!(out[3], 0.0);
+    assert!(WideDownmixProcessor::new(0x3F, 6, 0x33, 4, 1_000, options).is_some());
+
+    // A matrix row mixes at most 32 source channels and ignores a higher output row.
+    let identity = ChannelMatrix::identity(32);
+    assert_eq!(identity.mix_row(&vec![1.0; 40], 31), 1.0);
+    assert_eq!(identity.mix_row(&[1.0], 32), 0.0);
+
+    // Options without a matrix skip the field in JSON; matrix options round-trip.
+    let default_json = serde_json::to_string(&DownmixOptions::new()).unwrap();
+    assert!(!default_json.contains("channel_matrix"));
+    let legacy: DownmixOptions = serde_json::from_str("{}").unwrap();
+    assert!(legacy.channel_matrix.is_none());
+    let matrix_json = serde_json::to_string(&options).unwrap();
+    assert!(matrix_json.contains("channel_matrix"));
+    assert_eq!(
+        serde_json::from_str::<DownmixOptions>(&matrix_json).unwrap(),
+        options.sanitized()
+    );
+    assert_eq!(options.clone().clear_channel_matrix().channel_matrix, None);
+}
+
+#[test]
+fn core_mixer_wide_lfe_spatial_lanes_and_matrix_work() {
+    let rate = 1_000u32;
+    let mut samples = Vec::new();
+    for (tone, lfe) in [(0.1f32, 0.8f32), (0.2, 0.0), (0.3, 0.6), (0.4, 0.0)] {
+        samples.extend_from_slice(&[tone, tone * 0.5, tone * 0.25, lfe, tone * 0.75, tone]);
+    }
+    let clip = AudioClip::new(samples, rate, 6).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.4)
+        .with_lfe_crossover_hz(220.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_hz(180.0)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_gain(0.6)
+        .with_surround_highpass(140.0, CrossoverFilter::LinkwitzRiley4)
+        .with_speaker_highpass_hz(0, Some(0.0))
+        .with_speaker_delay_ms(0, 1.0)
+        .with_lfe_delay_ms(1.0);
+
+    for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
+        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let mut mixer = AudioMixer::new(rate, channels).with_downmix_options(options);
+        assert_eq!(mixer.channels, channels);
+        assert_eq!(mixer.channel_mask(), Some(mask));
+        let mut source = AudioSource::new(clip.clone());
+        source.play();
+        let mut output = mixer.mix(std::slice::from_mut(&mut source), 2);
+        output.extend_from_slice(&mixer.mix(std::slice::from_mut(&mut source), 2));
+        assert_eq!(output.len(), expected.samples.len());
+        for (actual, want) in output.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "core mixer {channels}ch: {actual} vs {want}"
+            );
+        }
+    }
+
+    // Invalid explicit masks disable wide handling; channel counts clamp to 1..=32.
+    assert_eq!(
+        AudioMixer::new(rate, 8)
+            .with_channel_mask(0x3F)
+            .channel_mask(),
+        None
+    );
+    assert_eq!(
+        AudioMixer::new(rate, 6)
+            .with_channel_mask(0x63F)
+            .channel_mask(),
+        None
+    );
+    assert_eq!(AudioMixer::new(rate, 0).channels, 1);
+    assert_eq!(AudioMixer::new(rate, 40).channels, 32);
+
+    // 7.1 to 5.1 drops side mains and adds their redirected bass to the LFE lane.
+    let side_clip = AudioClip::new(
+        vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+        rate,
+        8,
+    )
+    .with_channel_mask(0x63F);
+    let expected = side_clip.downmix_to_with_options(6, 0x3F, options);
+    let mut narrow_mixer = AudioMixer::new(rate, 6).with_downmix_options(options);
+    let mut source = AudioSource::new(side_clip);
+    source.play();
+    let output = narrow_mixer.mix(std::slice::from_mut(&mut source), 2);
+    for (actual, want) in output.iter().zip(&expected.samples) {
+        assert!(
+            (actual - want).abs() < 1e-5,
+            "7.1 to 5.1 {actual} vs {want}"
+        );
+    }
+    assert!(output[6 + 3].abs() > 0.0);
+
+    // Lane-aware spatial gains: left speakers get left gain, right speakers right gain, and
+    // center plus LFE lanes get center gain (attenuation without pan).
+    let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let gains = spatial_lane_gains(
+        1.0,
+        Some([6.0, 0.0, 0.0]),
+        1.0,
+        1.0,
+        11.0,
+        Some(listener),
+        6,
+        0x3F,
+    );
+    assert!((gains[0] - 0.25).abs() < 1e-5);
+    assert!((gains[1] - 0.75).abs() < 1e-5);
+    assert!((gains[2] - 0.5).abs() < 1e-5);
+    assert!((gains[3] - 0.5).abs() < 1e-5);
+    assert!((gains[4] - 0.25).abs() < 1e-5);
+    assert!((gains[5] - 0.75).abs() < 1e-5);
+    let gains_71 = spatial_lane_gains(
+        1.0,
+        Some([6.0, 0.0, 0.0]),
+        1.0,
+        1.0,
+        11.0,
+        Some(listener),
+        8,
+        0x63F,
+    );
+    assert!((gains_71[6] - 0.25).abs() < 1e-5);
+    assert!((gains_71[7] - 0.75).abs() < 1e-5);
+    let fallback = spatial_lane_gains(
+        1.0,
+        Some([6.0, 0.0, 0.0]),
+        1.0,
+        1.0,
+        11.0,
+        Some(listener),
+        6,
+        0,
+    );
+    assert!((fallback[0] - 0.25).abs() < 1e-5);
+    assert!((fallback[1] - 0.75).abs() < 1e-5);
+    assert!((fallback[2] - 0.5).abs() < 1e-5);
+
+    let surround =
+        AudioClip::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], rate, 6).with_channel_mask(0x3F);
+    let mut source = AudioSource::new(surround)
+        .with_position([6.0, 0.0, 0.0])
+        .with_spatial(1.0, 1.0, 11.0);
+    source.play();
+    let mut mixer = AudioMixer::new(rate, 6);
+    let output = mixer.mix_with_listener(std::slice::from_mut(&mut source), 1, Some(listener));
+    let expected = [
+        0.1 * 0.25,
+        0.2 * 0.75,
+        0.3 * 0.5,
+        0.4 * 0.5,
+        0.5 * 0.25,
+        0.6 * 0.75,
+    ];
+    for (actual, want) in output.iter().zip(&expected) {
+        assert!(
+            (actual - want).abs() < 1e-5,
+            "spatial wide {actual} vs {want}"
+        );
+    }
+
+    // Matrix options route through the core mixer for stereo and wide outputs.
+    let matrix = ChannelMatrix::new()
+        .with_gain(0, 0, 0.25)
+        .with_gain(0, 3, 0.5)
+        .with_gain(1, 1, 0.75);
+    let matrix_options = DownmixOptions::new().with_channel_matrix(matrix);
+    let matrix_clip =
+        AudioClip::new(vec![0.5, 0.2, 0.1, 0.3, 0.4, 0.0], rate, 6).with_channel_mask(0x3F);
+    let mut source = AudioSource::new(matrix_clip.clone());
+    source.play();
+    let mut stereo = AudioMixer::new(rate, 2).with_downmix_options(matrix_options);
+    let output = stereo.mix(std::slice::from_mut(&mut source), 1);
+    assert!((output[0] - 0.275).abs() < 1e-6);
+    assert!((output[1] - 0.15).abs() < 1e-6);
+
+    let mut source = AudioSource::new(matrix_clip);
+    source.play();
+    let mut wide = AudioMixer::new(rate, 4).with_downmix_options(matrix_options);
+    let output = wide.mix(std::slice::from_mut(&mut source), 1);
+    assert_eq!(output.len(), 4);
+    assert!((output[0] - 0.275).abs() < 1e-6);
+    assert!((output[1] - 0.15).abs() < 1e-6);
+    assert_eq!(output[2], 0.0);
+    assert_eq!(output[3], 0.0);
 }

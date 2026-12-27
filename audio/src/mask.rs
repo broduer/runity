@@ -87,6 +87,106 @@ pub enum CrossoverFilter {
     LinkwitzRiley4,
 }
 
+/// Largest edge of a per-channel [`ChannelMatrix`]: 32 source channels by 32 output lanes.
+pub const CHANNEL_MATRIX_SIZE: usize = 32;
+
+/// Per-channel downmix gain matrix with up to 32 source and 32 output channels.
+///
+/// Row index is the output lane and column index is the source channel, so
+/// `gains[output][source]` scales source channel `source` into output lane `output`. Gains
+/// are finite and non-negative after sanitizing, and values above `1.0` are allowed. A matrix
+/// overrides automatic speaker routing, category gains, speaker-bit trims and bass
+/// management for the voice it is applied to.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChannelMatrix([[f32; CHANNEL_MATRIX_SIZE]; CHANNEL_MATRIX_SIZE]);
+
+impl Default for ChannelMatrix {
+    fn default() -> Self {
+        Self([[0.0; CHANNEL_MATRIX_SIZE]; CHANNEL_MATRIX_SIZE])
+    }
+}
+
+impl ChannelMatrix {
+    /// Creates a silent matrix with every gain at `0.0`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a matrix with unity gain from source channel `i` to output lane `i` for
+    /// `channels` channels, clamped to `0..=32`.
+    pub fn identity(channels: usize) -> Self {
+        let mut matrix = Self::new();
+        for index in 0..channels.min(CHANNEL_MATRIX_SIZE) {
+            matrix.0[index][index] = 1.0;
+        }
+        matrix
+    }
+
+    /// Sets one gain and returns the matrix. Out-of-range indices are ignored. Finite gains
+    /// clamp to non-negative values and non-finite gains become `0.0`.
+    pub fn with_gain(mut self, output: usize, source: usize, gain: f32) -> Self {
+        self.set(output, source, gain);
+        self
+    }
+
+    /// Sets `gains[output][source]`, returning `false` when either index is 32 or higher.
+    /// Finite gains clamp to non-negative values and non-finite gains become `0.0`.
+    pub fn set(&mut self, output: usize, source: usize, gain: f32) -> bool {
+        if output >= CHANNEL_MATRIX_SIZE || source >= CHANNEL_MATRIX_SIZE {
+            return false;
+        }
+        self.0[output][source] = sanitize_matrix_gain(gain);
+        true
+    }
+
+    /// Returns `gains[output][source]`, or `0.0` when either index is 32 or higher.
+    pub fn get(&self, output: usize, source: usize) -> f32 {
+        if output >= CHANNEL_MATRIX_SIZE || source >= CHANNEL_MATRIX_SIZE {
+            0.0
+        } else {
+            self.0[output][source]
+        }
+    }
+
+    /// Returns a copy with every gain finite and non-negative.
+    pub fn sanitized(self) -> Self {
+        let mut matrix = Self::default();
+        for output in 0..CHANNEL_MATRIX_SIZE {
+            for source in 0..CHANNEL_MATRIX_SIZE {
+                matrix.0[output][source] = sanitize_matrix_gain(self.0[output][source]);
+            }
+        }
+        matrix
+    }
+
+    /// Mixes one source frame into output lane `output` using matrix row `output`.
+    ///
+    /// Returns `0.0` for an out-of-range output lane or an empty frame. Source channels beyond
+    /// 32 are ignored.
+    pub fn mix_row(&self, frame: &[f32], output: usize) -> f32 {
+        if output >= CHANNEL_MATRIX_SIZE {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        for (source, &sample) in frame.iter().enumerate().take(CHANNEL_MATRIX_SIZE) {
+            let gain = self.0[output][source];
+            if gain != 0.0 {
+                sum += sample * gain;
+            }
+        }
+        sum
+    }
+}
+
+fn sanitize_matrix_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Per-speaker gains, delays and low-frequency handling used for masked downmixes to stereo
 /// or mono and for wide output masks with a low-frequency lane.
 ///
@@ -96,7 +196,8 @@ pub enum CrossoverFilter {
 /// the plain fold: category gains `1.0`, all speaker trims `1.0`, low-frequency channels
 /// omitted (`lfe_gain` is `0.0`), filters bypassed, no delays and bass redirection off. Options
 /// apply to masked folds and to wide targets whose valid mask includes a low-frequency lane;
-/// positional folds for clips without a valid mask ignore them. `DownmixPlan::sample` is
+/// positional folds for clips without a valid mask ignore them. A `channel_matrix` overrides
+/// routing, gains and bass management with explicit source-to-lane gains. `DownmixPlan::sample` is
 /// stateless and applies only gains and the low-frequency level; use [`DownmixProcessor`] for
 /// stereo or mono folds and [`WideDownmixProcessor`] for wide targets to run the time-domain
 /// controls: per-speaker delays and high-pass overrides, bass redirection (including the
@@ -120,6 +221,12 @@ pub struct DownmixOptions {
     /// speaker is its category gain multiplied by this trim; the low-frequency bit multiplies
     /// the low-frequency signal before averaging, and `lfe_gain` remains the mix-in level.
     pub speaker_gains: [f32; 18],
+    /// Optional per-channel downmix gain matrix that overrides automatic speaker routing,
+    /// category gains, speaker-bit trims and bass management. Row index is the output lane and
+    /// column index is the source channel. `None` uses the normal speaker routing. Default
+    /// `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_matrix: Option<ChannelMatrix>,
     /// Low-frequency low-pass crossover frequency in Hz. `0.0` bypasses the filter. A positive
     /// value below half the processor sample rate enables the filter chosen by
     /// `lfe_crossover_filter` on the low-frequency path before mix-in. Default `0.0`.
@@ -170,6 +277,7 @@ impl Default for DownmixOptions {
             center_gain: 1.0,
             lfe_gain: 0.0,
             speaker_gains: [1.0; 18],
+            channel_matrix: None,
             lfe_crossover_hz: 0.0,
             lfe_delay_ms: 0.0,
             lfe_crossover_filter: CrossoverFilter::OnePole,
@@ -206,6 +314,19 @@ impl DownmixOptions {
     /// Sets the center speaker gain.
     pub fn with_center_gain(mut self, gain: f32) -> Self {
         self.center_gain = gain;
+        self
+    }
+
+    /// Sets a per-channel downmix gain matrix that overrides automatic routing, category
+    /// gains, speaker-bit trims and bass management. The matrix is sanitized.
+    pub fn with_channel_matrix(mut self, matrix: ChannelMatrix) -> Self {
+        self.channel_matrix = Some(matrix.sanitized());
+        self
+    }
+
+    /// Removes any per-channel downmix gain matrix and restores automatic speaker routing.
+    pub fn clear_channel_matrix(mut self) -> Self {
+        self.channel_matrix = None;
         self
     }
 
@@ -462,6 +583,7 @@ impl DownmixOptions {
             center_gain: gain(self.center_gain),
             lfe_gain: gain(self.lfe_gain),
             speaker_gains,
+            channel_matrix: self.channel_matrix.map(ChannelMatrix::sanitized),
             lfe_crossover_hz: cutoff(self.lfe_crossover_hz),
             lfe_delay_ms: delay(self.lfe_delay_ms),
             lfe_crossover_filter: self.lfe_crossover_filter,
@@ -591,6 +713,10 @@ impl DownmixPlan {
         self.options
     }
 
+    pub(crate) fn options_ref(&self) -> &DownmixOptions {
+        &self.options
+    }
+
     /// Folds one interleaved source `frame` into `output_channel` of `output_channels`.
     ///
     /// `output_channels` of `1` produces mono output; `2` or more uses the stereo left mix for
@@ -598,6 +724,9 @@ impl DownmixPlan {
     /// differs from the planned channel count falls back to positional folding. Empty frames
     /// return `0.0`.
     pub fn sample(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
+        if let Some(matrix) = self.options.channel_matrix.as_ref() {
+            return matrix.mix_row(frame, output_channel);
+        }
         if frame.is_empty() {
             return 0.0;
         }
@@ -608,7 +737,7 @@ impl DownmixPlan {
     }
 
     fn sample_masked(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
-        let options = self.options;
+        let options = &self.options;
         let sums = MaskedSums::gather(&self.sides, &self.bits, options, frame);
         if sums.non_lfe_count() == 0 {
             return sums.lfe_average();
@@ -722,14 +851,20 @@ impl DownmixProcessor {
         if count == 0 {
             return;
         }
+        if let Some(matrix) = self.state.plan.options_ref().channel_matrix.as_ref() {
+            for (channel, slot) in output.iter_mut().take(count).enumerate() {
+                *slot = matrix.mix_row(frame, channel);
+            }
+            return;
+        }
         if !self.state.plan.masked || frame.len() != self.state.plan.channels {
             for (channel, slot) in output.iter_mut().take(count).enumerate() {
                 *slot = self.state.plan.sample(frame, channel, output_channels);
             }
             return;
         }
-        let options = self.state.plan.options();
         let processed = self.state.process(frame);
+        let options = self.state.plan.options_ref();
         let sums = processed.sums;
         self.state.delayed.clear();
         if sums.non_lfe_count() == 0 {
@@ -797,7 +932,10 @@ pub struct WideDownmixProcessor {
 impl WideDownmixProcessor {
     /// Builds a wide-target processor, or returns `None` when the source or target mask is
     /// invalid, the source is unmasked or positional, the target has two or fewer channels, or
-    /// the target mask has no low-frequency lane (bit `3`). Options are sanitized.
+    /// the target mask has no low-frequency lane (bit `3`). Options are sanitized. When
+    /// `options` sets a `channel_matrix`, the matrix routes every source channel to output
+    /// lanes directly, so zero or unmasked layouts and target masks without a low-frequency
+    /// lane are also accepted (non-zero masks must still be valid for their channel counts).
     pub fn new(
         source_mask: u32,
         source_channels: usize,
@@ -815,12 +953,23 @@ impl WideDownmixProcessor {
         }
         let source_channels_u16 = source_channels as u16;
         let target_channels_u16 = target_channels as u16;
-        if source_mask == 0
-            || !is_valid_channel_mask(source_mask, source_channels_u16)
-            || target_mask == 0
-            || !is_valid_channel_mask(target_mask, target_channels_u16)
-            || target_mask & (1 << 3) == 0
+        if (source_mask != 0 && !is_valid_channel_mask(source_mask, source_channels_u16))
+            || (target_mask != 0 && !is_valid_channel_mask(target_mask, target_channels_u16))
         {
+            return None;
+        }
+        let options = options.sanitized();
+        if options.channel_matrix.is_some() {
+            let state = DownmixState::new(source_mask, source_channels, sample_rate, options);
+            return Some(Self {
+                state,
+                target_mask,
+                target_channels,
+                lanes: Vec::new(),
+                lfe_lane: 0,
+            });
+        }
+        if source_mask == 0 || target_mask == 0 || target_mask & (1 << 3) == 0 {
             return None;
         }
         let lanes = speaker_lane_map(source_mask, target_mask, source_channels_u16)?;
@@ -889,6 +1038,12 @@ impl WideDownmixProcessor {
         for slot in output.iter_mut().take(count) {
             *slot = 0.0;
         }
+        if let Some(matrix) = self.state.plan.options_ref().channel_matrix.as_ref() {
+            for (channel, slot) in output.iter_mut().take(count).enumerate() {
+                *slot = matrix.mix_row(frame, channel);
+            }
+            return;
+        }
         if !self.state.plan.masked || frame.len() != self.state.plan.channels {
             return;
         }
@@ -897,7 +1052,7 @@ impl WideDownmixProcessor {
             output[self.lfe_lane] = processed.lfe;
         }
         let plan = &self.state.plan;
-        let options = plan.options();
+        let options = plan.options_ref();
         for (index, lane) in self.lanes.iter().enumerate() {
             let side = plan.sides[index];
             if side == SpeakerSide::LowFrequency {
@@ -942,7 +1097,7 @@ struct ProcessedFrame {
     lfe: f32,
 }
 
-fn speaker_category_gain(side: SpeakerSide, options: DownmixOptions) -> f32 {
+fn speaker_category_gain(side: SpeakerSide, options: &DownmixOptions) -> f32 {
     match side {
         SpeakerSide::Left => options.left_gain,
         SpeakerSide::Right => options.right_gain,
@@ -955,7 +1110,7 @@ impl DownmixState {
     fn new(channel_mask: u32, channels: usize, sample_rate: u32, options: DownmixOptions) -> Self {
         let sample_rate = sample_rate.max(1);
         let plan = DownmixPlan::with_options(channel_mask, channels, options);
-        let options = plan.options();
+        let options = plan.options_ref().clone();
         let masked = plan.is_masked();
         let rate = sample_rate as f64;
         let has_non_lfe =
@@ -1042,7 +1197,7 @@ impl DownmixState {
         self.source_mask == channel_mask
             && self.source_channels == channels
             && self.sample_rate == sample_rate.max(1)
-            && self.plan.options() == options.sanitized()
+            && self.plan.options_ref() == &options.sanitized()
     }
 
     fn reset(&mut self) {
@@ -1058,7 +1213,7 @@ impl DownmixState {
     }
 
     fn process(&mut self, frame: &[f32]) -> ProcessedFrame {
-        let options = self.plan.options();
+        let options = self.plan.options_ref();
         self.delayed.clear();
         for &sample in frame {
             self.delayed
@@ -1357,7 +1512,7 @@ struct MaskedSums {
 }
 
 impl MaskedSums {
-    fn gather(sides: &[SpeakerSide], bits: &[u8], options: DownmixOptions, frame: &[f32]) -> Self {
+    fn gather(sides: &[SpeakerSide], bits: &[u8], options: &DownmixOptions, frame: &[f32]) -> Self {
         let mut sums = Self {
             left_sum: 0.0,
             right_sum: 0.0,

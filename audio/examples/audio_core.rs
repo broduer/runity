@@ -1,8 +1,9 @@
 //! Runnable tour of the deterministic audio core crate.
 
 use audio::{
-    AudioClip, AudioEngine, AudioMixer, AudioSource, CrossoverFilter, DownmixOptions,
-    DownmixPresetLibrary, NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream,
+    spatial_lane_gains, AudioClip, AudioEngine, AudioMixer, AudioSource, ChannelMatrix,
+    CrossoverFilter, DownmixOptions, DownmixPresetLibrary, NullAudioEngine, PlayState,
+    SpatialListener, WavEncoding, WavStream,
 };
 
 fn main() {
@@ -244,15 +245,74 @@ fn main() {
     assert_eq!(wide_target.sample(0, 6), 0.0);
     assert_eq!(wide_target.sample(0, 7), 0.0);
 
+    // A per-channel gain matrix overrides automatic category and speaker-bit routing for
+    // stereo and wide targets, including layouts without an LFE lane.
+    let matrix = ChannelMatrix::new()
+        .with_gain(0, 0, 0.5)
+        .with_gain(0, 3, 0.25)
+        .with_gain(1, 1, 0.75)
+        .with_gain(1, 4, 0.1)
+        .with_gain(2, 4, 0.5)
+        .with_gain(3, 5, 0.25);
+    let matrix_options = DownmixOptions::new()
+        .with_center_gain(0.0)
+        .with_lfe_gain(0.0)
+        .with_channel_matrix(matrix);
+    let matrix_quad = surround.downmix_to_with_options(4, 0x33, matrix_options);
+    println!(
+        "gain matrix: 5.1 -> quad mask=0x{:X} lanes={:.3}/{:.3}/{:.3}/{:.3}",
+        matrix_quad.channel_mask().unwrap_or(0),
+        matrix_quad.sample(0, 0),
+        matrix_quad.sample(0, 1),
+        matrix_quad.sample(0, 2),
+        matrix_quad.sample(0, 3),
+    );
+    assert!((matrix_quad.sample(0, 0) - 0.275).abs() < 1e-4);
+    assert!((matrix_quad.sample(0, 1) - 0.19).abs() < 1e-4);
+    assert!((matrix_quad.sample(0, 2) - 0.2).abs() < 1e-4);
+    assert!((matrix_quad.sample(0, 3) - 0.125).abs() < 1e-4);
+    assert_eq!(matrix_quad.channel_mask(), Some(0x33));
+    assert_eq!(matrix_options.channel_matrix, Some(matrix.sanitized()));
+
+    // The core mixer keeps the wide 5.1 LFE output lane with the same category gains.
+    let mut wide_target_source = AudioSource::new(surround.clone());
+    wide_target_source.play();
+    let mut wide_mixer = AudioMixer::new(sample_rate, 6).with_downmix_options(
+        DownmixOptions::new()
+            .with_center_gain(0.5)
+            .with_lfe_gain(0.5),
+    );
+    assert_eq!(wide_mixer.channel_mask(), Some(0x3F));
+    let wide_frame = wide_mixer.mix(std::slice::from_mut(&mut wide_target_source), 1);
+    println!(
+        "wide mixer: mask=0x{:X} lanes={:.2}/{:.2}/{:.2}/{:.2}/{:.2}/{:.2}",
+        wide_mixer.channel_mask().unwrap_or(0),
+        wide_frame[0],
+        wide_frame[1],
+        wide_frame[2],
+        wide_frame[3],
+        wide_frame[4],
+        wide_frame[5],
+    );
+    assert_eq!(wide_frame.len(), 6);
+    assert!((wide_frame[2] - 0.15).abs() < 1e-4);
+    assert!((wide_frame[3] - 0.9).abs() < 1e-4);
+
     // Named bass-management profiles save as versioned JSON and load with defaults intact.
     let mut presets = DownmixPresetLibrary::with_builtins();
     assert_eq!(presets.insert("Example", redirect_options), None);
+    assert_eq!(presets.insert("Matrix", matrix_options), None);
     let preset_json = presets.to_json().expect("serialize presets");
     let loaded_presets = DownmixPresetLibrary::from_json(&preset_json).expect("parse presets");
     assert_eq!(
         loaded_presets.get("Example"),
         Some(redirect_options.sanitized())
     );
+    assert_eq!(
+        loaded_presets.get("Matrix"),
+        Some(matrix_options.sanitized())
+    );
+    assert!(preset_json.contains("channel_matrix"));
     println!(
         "presets: {} profiles, {} JSON bytes, Cinema center={:.1}",
         loaded_presets.len(),
@@ -279,6 +339,24 @@ fn main() {
         .with_spatial(1.0, 1.0, 11.0);
     spatial.play();
     let listener = SpatialListener::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let lane_gains = spatial_lane_gains(
+        1.0,
+        Some([6.0, 0.0, 0.0]),
+        1.0,
+        1.0,
+        11.0,
+        Some(listener),
+        6,
+        0x3F,
+    );
+    println!(
+        "spatial lanes: FL={:.2} FR={:.2} C={:.2} LFE={:.2} BL={:.2} BR={:.2}",
+        lane_gains[0], lane_gains[1], lane_gains[2], lane_gains[3], lane_gains[4], lane_gains[5]
+    );
+    assert!((lane_gains[0] - 0.25).abs() < 1e-4);
+    assert!((lane_gains[1] - 0.75).abs() < 1e-4);
+    assert!((lane_gains[2] - 0.5).abs() < 1e-4);
+    assert!((lane_gains[3] - 0.5).abs() < 1e-4);
     let mut stereo = AudioMixer::new(sample_rate, 2);
     let panned = stereo.mix_with_listener(std::slice::from_mut(&mut spatial), 1, Some(listener));
     println!("spatial: left={:.3}, right={:.3}", panned[0], panned[1]);
