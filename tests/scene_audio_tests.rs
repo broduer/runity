@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use runity::audio::{
     spatial_lane_gains, AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource,
-    CoreAudioClip, CoreAudioEngine, CoreAudioSource, CoreWavStream, CrossoverFilter,
+    BusEffect, CoreAudioClip, CoreAudioEngine, CoreAudioSource, CoreWavStream, CrossoverFilter,
     DownmixOptions, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
@@ -1887,15 +1887,26 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     assert_eq!(one_shot.mix(&mut empty, 1.0 / 8_000.0), 1);
     assert_samples(&one_shot.take_buffer(), &[left, right]);
 
+    // The core scene bridge applies the same downmix options to one-shot voices.
+    let mut core_one_shot = SceneAudioEngine::new(8_000, 2).with_downmix_options(options.clone());
+    core_one_shot.play_one_shot(clip.clone(), 1.0, 1.0);
+    assert_eq!(core_one_shot.mix(&mut empty, 1.0 / 8_000.0), 1);
+    assert_samples(&core_one_shot.take_buffer(), &[left, right]);
+
     // Six-channel output defaults to 5.1: wide bass management applies the center gain to
     // its lane, keeps the dedicated LFE lane, and ignores the stereo lfe_gain mix-in level.
     let mut wide = AudioEngine::new(8_000)
         .with_channels(6)
         .with_downmix_options(options.clone());
     assert_eq!(wide.channel_mask(), Some(0x3F));
-    wide.play_one_shot(clip, 1.0, 1.0);
+    wide.play_one_shot(clip.clone(), 1.0, 1.0);
     assert_eq!(wide.mix(&mut empty, 1.0 / 8_000.0), 1);
     assert_samples(&wide.take_buffer(), &[0.1, 0.2, 0.15, 0.9, 0.4, 0.5]);
+    let mut core_wide = SceneAudioEngine::new(8_000, 6).with_downmix_options(options.clone());
+    assert_eq!(core_wide.channel_mask(), Some(0x3F));
+    core_wide.play_one_shot(clip, 1.0, 1.0);
+    assert_eq!(core_wide.mix(&mut empty, 1.0 / 8_000.0), 1);
+    assert_samples(&core_wide.take_buffer(), &[0.1, 0.2, 0.15, 0.9, 0.4, 0.5]);
 }
 
 #[test]
@@ -2570,4 +2581,177 @@ fn builtin_and_core_engines_share_wide_masks_up_to_32_channels() {
     let out32 = builtin32.take_buffer();
     assert_eq!(out32.len(), 32);
     assert!(out32.iter().all(|sample| (*sample - 0.25).abs() < 1e-6));
+}
+
+#[test]
+fn core_scene_engine_buses_effects_and_one_shots_match_builtin() {
+    let tone = AudioClip::sine("tone", 220.0, 1.0, 8_000, 0.5);
+    let shot_clip = AudioClip::square("shot", 440.0, 0.25, 8_000, 0.4);
+    let make_scene = || {
+        let mut scene = Scene::new("core-bus-parity");
+        let listener = scene.create_game_object("Listener");
+        scene.get_mut(listener).unwrap().add(AudioListener::new());
+        let sfx = scene.create_game_object("Sfx");
+        scene.set_position(sfx, Vec3::new(4.0, 0.0, 0.0));
+        scene.get_mut(sfx).unwrap().add(
+            AudioSource::new(tone.clone())
+                .with_bus("SFX")
+                .with_spatial(1.0, 1.0, 30.0)
+                .with_looping(true),
+        );
+        let music = scene.create_game_object("Music");
+        scene
+            .get_mut(music)
+            .unwrap()
+            .add(AudioSource::new(tone.clone()).with_looping(true));
+        (scene, sfx, music)
+    };
+    fn configure_builtin(engine: &mut AudioEngine, shot: &AudioClip) {
+        engine.mixer.add_bus("SFX");
+        assert!(engine
+            .mixer
+            .add_effect("SFX", BusEffect::LowPass { cutoff_hz: 500.0 }));
+        assert!(engine
+            .mixer
+            .add_effect("SFX", BusEffect::Distortion { drive: 0.5 }));
+        assert!(engine.mixer.set_volume_db("SFX", -3.0));
+        assert!(engine
+            .mixer
+            .add_effect("Master", BusEffect::HighPass { cutoff_hz: 80.0 }));
+        engine.master_volume = 0.7;
+        engine.play_one_shot_on(shot.clone(), 0.6, 1.0, "SFX");
+        engine.play_one_shot_with(
+            shot.clone(),
+            0.5,
+            1.5,
+            "SFX",
+            Some(Vec3::new(-6.0, 0.0, 0.0)),
+            1.0,
+            1.0,
+            20.0,
+        );
+        engine.play_one_shot_at(shot.clone(), 0.4, 0.8, Vec3::new(3.0, 0.0, 0.0), 1.0, 20.0);
+    }
+    fn configure_core(engine: &mut SceneAudioEngine, shot: &AudioClip) {
+        engine.mixer.add_bus("SFX");
+        assert!(engine
+            .mixer
+            .add_effect("SFX", BusEffect::LowPass { cutoff_hz: 500.0 }));
+        assert!(engine
+            .mixer
+            .add_effect("SFX", BusEffect::Distortion { drive: 0.5 }));
+        assert!(engine.mixer.set_volume_db("SFX", -3.0));
+        assert!(engine
+            .mixer
+            .add_effect("Master", BusEffect::HighPass { cutoff_hz: 80.0 }));
+        engine.master_volume = 0.7;
+        engine.play_one_shot_on(shot.clone(), 0.6, 1.0, "SFX");
+        engine.play_one_shot_with(
+            shot.clone(),
+            0.5,
+            1.5,
+            "SFX",
+            Some(Vec3::new(-6.0, 0.0, 0.0)),
+            1.0,
+            1.0,
+            20.0,
+        );
+        engine.play_one_shot_at(shot.clone(), 0.4, 0.8, Vec3::new(3.0, 0.0, 0.0), 1.0, 20.0);
+    }
+
+    let (mut builtin_scene, builtin_sfx, builtin_music) = make_scene();
+    let (mut core_scene, core_sfx, core_music) = make_scene();
+    let mut builtin = AudioEngine::new(8_000).with_channels(2);
+    configure_builtin(&mut builtin, &shot_clip);
+    let mut core = SceneAudioEngine::new(8_000, 2);
+    configure_core(&mut core, &shot_clip);
+
+    for dt in [0.05, 0.05] {
+        let frames = (dt * 8_000.0) as usize;
+        assert_eq!(builtin.mix(&mut builtin_scene, dt), frames);
+        assert_eq!(core.mix(&mut core_scene, dt), frames);
+        let expected = builtin.take_buffer();
+        let actual = core.take_buffer();
+        assert!(expected.iter().any(|sample| sample.abs() > 0.02));
+        assert_samples(&actual, &expected);
+        for (builtin_entity, core_entity) in [(builtin_sfx, core_sfx), (builtin_music, core_music)]
+        {
+            assert_eq!(
+                source(&builtin_scene, builtin_entity).playing,
+                source(&core_scene, core_entity).playing
+            );
+            assert!(
+                approx(
+                    source(&builtin_scene, builtin_entity).time,
+                    source(&core_scene, core_entity).time
+                ),
+                "source cursor differs"
+            );
+        }
+        assert_eq!(core.one_shots.len(), builtin.one_shots.len());
+        for (core_shot, builtin_shot) in core.one_shots.iter().zip(builtin.one_shots.iter()) {
+            assert_eq!(core_shot.bus, builtin_shot.bus);
+            assert!(
+                approx(core_shot.time, builtin_shot.time),
+                "one-shot cursor {} vs {}",
+                core_shot.time,
+                builtin_shot.time
+            );
+        }
+    }
+
+    // Bus mute and Master mute match the built-in output.
+    builtin.mixer.set_muted("SFX", true);
+    core.mixer.set_muted("SFX", true);
+    assert_eq!(builtin.mix(&mut builtin_scene, 0.01), 80);
+    assert_eq!(core.mix(&mut core_scene, 0.01), 80);
+    assert_samples(&core.take_buffer(), &builtin.take_buffer());
+    builtin.mixer.set_muted("Master", true);
+    core.mixer.set_muted("Master", true);
+    assert_eq!(builtin.mix(&mut builtin_scene, 0.01), 80);
+    assert_eq!(core.mix(&mut core_scene, 0.01), 80);
+    let expected = builtin.take_buffer();
+    let actual = core.take_buffer();
+    assert!(expected.iter().all(|sample| sample.abs() < 1e-6));
+    assert_samples(&actual, &expected);
+
+    // Offline renders include buses, effects, master volume and queued one-shots.
+    let offline_builtin = {
+        let mut engine = AudioEngine::new(8_000).with_channels(2);
+        configure_builtin(&mut engine, &shot_clip);
+        engine.render_to_buffer(&make_scene().0, 0.12).unwrap()
+    };
+    let offline_core = {
+        let mut engine = SceneAudioEngine::new(8_000, 2);
+        configure_core(&mut engine, &shot_clip);
+        engine.render_to_buffer(&make_scene().0, 0.12).unwrap()
+    };
+    assert_eq!(offline_core.channels, offline_builtin.channels);
+    assert_samples(&offline_core.samples, &offline_builtin.samples);
+
+    // Unknown buses are created on demand; one-shots finish and can be stopped.
+    let mut one_shot_scene = Scene::new("one-shot-core");
+    let entity = one_shot_scene.create_game_object("Weapons");
+    one_shot_scene.get_mut(entity).unwrap().add(
+        AudioSource::new(tone.clone())
+            .with_bus("Weapons")
+            .with_looping(true),
+    );
+    let mut core_shots = SceneAudioEngine::new(8_000, 2);
+    core_shots.play_one_shot(shot_clip.clone(), 0.5, 1.0);
+    assert_eq!(core_shots.mix(&mut one_shot_scene, 0.01), 80);
+    assert!(core_shots.mixer.bus("Weapons").is_some());
+    let _ = core_shots.take_buffer();
+    assert_eq!(core_shots.one_shots.len(), 1);
+    core_shots.stop_all_one_shots();
+    assert!(core_shots.one_shots.is_empty());
+    assert_eq!(core_shots.mix(&mut one_shot_scene, 0.01), 80);
+    let _ = core_shots.take_buffer();
+
+    let mut empty = Scene::new("empty-core-shot");
+    let mut shots = SceneAudioEngine::new(8_000, 2);
+    shots.play_one_shot(shot_clip.clone(), 0.5, 1.0);
+    assert_eq!(shots.mix(&mut empty, 0.25), 2_000);
+    let _ = shots.take_buffer();
+    assert!(shots.one_shots.is_empty(), "finished one-shot is removed");
 }

@@ -166,6 +166,31 @@ impl AudioMixer {
         output
     }
 
+    /// Renders `frames` output frames like [`AudioMixer::mix_with_listener`] without the final
+    /// clamp to `-1.0..=1.0`.
+    ///
+    /// The buffer has `frames * channels` samples and still sanitizes source samples and gains,
+    /// so bus effects and bus gain can be applied before final clipping. Callers must clamp the
+    /// finished mix to `-1.0..=1.0` and map non-finite samples to `0.0` themselves.
+    pub fn mix_with_listener_unclipped(
+        &mut self,
+        sources: &mut [AudioSource],
+        frames: usize,
+        listener: Option<SpatialListener>,
+    ) -> Vec<f32> {
+        let channels = self.channels.clamp(1, 32) as usize;
+        let Some(total) = frames.checked_mul(channels) else {
+            return Vec::new();
+        };
+        let mut output = Vec::new();
+        if output.try_reserve_exact(total).is_err() {
+            return Vec::new();
+        }
+        output.resize(total, 0.0);
+        self.mix_into_with_listener_impl(sources, &mut output, listener, false);
+        output
+    }
+
     /// Renders `seconds` of audio into a new interleaved buffer.
     ///
     /// The frame count is rounded from `seconds * sample_rate`; non-positive or non-finite
@@ -213,6 +238,16 @@ impl AudioMixer {
         sources: &mut [AudioSource],
         output: &mut [f32],
         listener: Option<SpatialListener>,
+    ) {
+        self.mix_into_with_listener_impl(sources, output, listener, true);
+    }
+
+    fn mix_into_with_listener_impl(
+        &mut self,
+        sources: &mut [AudioSource],
+        output: &mut [f32],
+        listener: Option<SpatialListener>,
+        clip_output: bool,
     ) {
         let channels = self.channels.clamp(1, 32) as usize;
         let frames = output.len() / channels;
@@ -270,12 +305,14 @@ impl AudioMixer {
             }
         }
         self.voice_states.retain(|key, _| seen_keys.contains(key));
-        for sample in output.iter_mut() {
-            *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+        if clip_output {
+            for sample in output.iter_mut() {
+                *sample = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
         }
     }
 }
