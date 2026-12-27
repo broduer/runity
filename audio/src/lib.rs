@@ -25,6 +25,7 @@
 
 mod clip;
 mod engine;
+mod mask;
 mod mixer;
 mod source;
 mod spatial;
@@ -33,8 +34,9 @@ mod wav;
 
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
+pub use mask::is_valid_channel_mask;
 pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
 pub use spatial::{spatial_gains, SpatialListener};
 pub use stream::WavStream;
-pub use wav::{decode_wav, encode_wav, is_valid_channel_mask, load_wav, write_wav, WavError};
+pub use wav::{decode_wav, encode_wav, load_wav, write_wav, WavError};

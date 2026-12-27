@@ -2,6 +2,7 @@
 //! attenuation and stereo panning.
 
 use crate::clip::AudioClip;
+use crate::mask::{speaker_side, SpeakerSide, SPEAKER_MASK_BITS};
 use crate::source::{AudioSource, PlayState};
 use crate::spatial::{spatial_gains, SpatialListener};
 use crate::stream::WavStream;
@@ -15,15 +16,14 @@ use crate::stream::WavStream;
 /// `-1.0..=1.0` and non-finite values become `0.0`.
 ///
 /// Output has mono or stereo channels. Mono clips are copied to both stereo channels, stereo
-/// clips are averaged when mixed to mono, and clips with more than two channels downmix through
-/// their channel-mask metadata when it is set: left-position speakers and center speakers feed
-/// the left output, right-position speakers and center speakers feed the right output, and
-/// low-frequency channels are omitted. Mono output averages all non-low-frequency channels. A
-/// side with no speakers falls back to the overall average, and clips without a mask (or with
-/// an invalid mask) use positional averaging: all channels for mono output, or even channels
-/// for the left output and odd channels for the right output. Sources can hold either an
-/// in-memory clip or a [`WavStream`]; streaming sources decode only the frames the mixer
-/// requests.
+/// clips are averaged when mixed to mono, and clips downmix through their channel-mask metadata
+/// when it is set: left-position speakers and center speakers feed the left output,
+/// right-position speakers and center speakers feed the right output, and low-frequency
+/// channels are omitted. Mono output averages all non-low-frequency channels. A side with no
+/// speakers falls back to the overall average, and clips without a mask (or with an invalid
+/// mask) use positional averaging: all channels for mono output, or even channels for the left
+/// output and odd channels for the right output. Sources can hold either an in-memory clip or
+/// a [`WavStream`]; streaming sources decode only the frames the mixer requests.
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
@@ -249,7 +249,7 @@ fn mix_source(
 ) {
     let media_frames = media.frames();
     let media_rate = media.sample_rate();
-    let channel_mask = media.channel_mask();
+    let downmix = DownmixPlan::new(media.channel_mask(), media.channels());
     if media_frames == 0 || media_rate == 0 {
         source.stop();
         return;
@@ -298,11 +298,11 @@ fn mix_source(
         }
         for channel in 0..output_channels {
             let sample = if needs_next {
-                let a = downmixed_sample(&frame_a, channel_mask, channel, output_channels);
-                let b = downmixed_sample(&frame_b, channel_mask, channel, output_channels);
+                let a = downmix.sample(&frame_a, channel, output_channels);
+                let b = downmix.sample(&frame_b, channel, output_channels);
                 a + (b - a) * fraction
             } else {
-                downmixed_sample(&frame_a, channel_mask, channel, output_channels)
+                downmix.sample(&frame_a, channel, output_channels)
             };
             let sample = if sample.is_finite() { sample } else { 0.0 };
             let gain = if output_channels >= 2 {
@@ -330,39 +330,110 @@ fn mix_source(
     source.set_cursor_frames(cursor);
 }
 
+const MAX_DOWNMIX_CHANNELS: usize = 32;
+
+/// Per-source downmix routing computed once before the sample loop.
 #[derive(Copy, Clone)]
-enum SpeakerSide {
-    Left,
-    Right,
-    Center,
-    LowFrequency,
+struct DownmixPlan {
+    sides: [SpeakerSide; MAX_DOWNMIX_CHANNELS],
+    channels: usize,
+    masked: bool,
 }
 
-fn speaker_side(bit: u32) -> Option<SpeakerSide> {
-    match bit {
-        0 | 4 | 6 | 9 | 12 | 15 => Some(SpeakerSide::Left),
-        1 | 5 | 7 | 10 | 14 | 17 => Some(SpeakerSide::Right),
-        2 | 8 | 11 | 13 | 16 => Some(SpeakerSide::Center),
-        3 => Some(SpeakerSide::LowFrequency),
-        _ => None,
+impl DownmixPlan {
+    fn new(channel_mask: u32, channels: usize) -> Self {
+        let mut plan = Self {
+            sides: [SpeakerSide::Center; MAX_DOWNMIX_CHANNELS],
+            channels,
+            masked: false,
+        };
+        if channel_mask == 0
+            || channels == 0
+            || channels > MAX_DOWNMIX_CHANNELS
+            || channel_mask & !SPEAKER_MASK_BITS != 0
+            || channel_mask.count_ones() as usize != channels
+        {
+            return plan;
+        }
+        let mut used = 0usize;
+        for bit in 0..18u32 {
+            if channel_mask & (1 << bit) != 0 {
+                let Some(side) = speaker_side(bit) else {
+                    return plan;
+                };
+                plan.sides[used] = side;
+                used += 1;
+            }
+        }
+        plan.masked = used == channels;
+        plan
     }
-}
 
-fn downmixed_sample(
-    frame: &[f32],
-    channel_mask: u32,
-    output_channel: usize,
-    output_channels: usize,
-) -> f32 {
-    if frame.is_empty() {
-        return 0.0;
+    fn sample(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
+        if frame.is_empty() {
+            return 0.0;
+        }
+        if self.masked && frame.len() == self.channels {
+            return self.sample_masked(frame, output_channel, output_channels);
+        }
+        downmix_positional(frame, output_channel, output_channels)
     }
-    if channel_mask != 0 {
-        if let Some(sample) = downmix_masked(frame, channel_mask, output_channel, output_channels) {
-            return sample;
+
+    fn sample_masked(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
+        let mut left_sum = 0.0f32;
+        let mut left_count = 0usize;
+        let mut right_sum = 0.0f32;
+        let mut right_count = 0usize;
+        let mut center_sum = 0.0f32;
+        let mut center_count = 0usize;
+        let mut lfe_sum = 0.0f32;
+        let mut lfe_count = 0usize;
+        for (index, &sample) in frame.iter().enumerate() {
+            match self.sides[index] {
+                SpeakerSide::Left => {
+                    left_sum += sample;
+                    left_count += 1;
+                }
+                SpeakerSide::Right => {
+                    right_sum += sample;
+                    right_count += 1;
+                }
+                SpeakerSide::Center => {
+                    center_sum += sample;
+                    center_count += 1;
+                }
+                SpeakerSide::LowFrequency => {
+                    lfe_sum += sample;
+                    lfe_count += 1;
+                }
+            }
+        }
+        let non_lfe_sum = left_sum + right_sum + center_sum;
+        let non_lfe_count = left_count + right_count + center_count;
+        let all_sum = non_lfe_sum + lfe_sum;
+        let all_count = lfe_count + non_lfe_count;
+        let full_average = if non_lfe_count > 0 {
+            non_lfe_sum / non_lfe_count as f32
+        } else if all_count > 0 {
+            all_sum / all_count as f32
+        } else {
+            0.0
+        };
+        if output_channels <= 1 {
+            return full_average;
+        }
+        let side = output_channel.min(1);
+        let (side_sum, side_count) = if side == 0 {
+            (left_sum + center_sum, left_count + center_count)
+        } else {
+            (right_sum + center_sum, right_count + center_count)
+        };
+        if side_count > 0 {
+            side_sum / side_count as f32
+        } else {
+            full_average
         }
     }
-    downmix_positional(frame, output_channel, output_channels)
 }
 
 fn downmix_positional(frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
@@ -389,83 +460,4 @@ fn downmix_positional(frame: &[f32], output_channel: usize, output_channels: usi
             }
         }
     }
-}
-
-fn downmix_masked(
-    frame: &[f32],
-    channel_mask: u32,
-    output_channel: usize,
-    output_channels: usize,
-) -> Option<f32> {
-    if channel_mask & !0x0003_FFFF != 0 {
-        return None;
-    }
-    let channel_count = channel_mask.count_ones() as usize;
-    if channel_count != frame.len() || channel_count > 32 {
-        return None;
-    }
-    let mut sides = [SpeakerSide::Center; 32];
-    let mut count = 0usize;
-    for bit in 0..18u32 {
-        if channel_mask & (1 << bit) != 0 {
-            sides[count] = speaker_side(bit)?;
-            count += 1;
-        }
-    }
-    if count != frame.len() {
-        return None;
-    }
-    let mut left_sum = 0.0f32;
-    let mut left_count = 0usize;
-    let mut right_sum = 0.0f32;
-    let mut right_count = 0usize;
-    let mut center_sum = 0.0f32;
-    let mut center_count = 0usize;
-    let mut lfe_sum = 0.0f32;
-    let mut lfe_count = 0usize;
-    for (index, &sample) in frame.iter().enumerate() {
-        match sides[index] {
-            SpeakerSide::Left => {
-                left_sum += sample;
-                left_count += 1;
-            }
-            SpeakerSide::Right => {
-                right_sum += sample;
-                right_count += 1;
-            }
-            SpeakerSide::Center => {
-                center_sum += sample;
-                center_count += 1;
-            }
-            SpeakerSide::LowFrequency => {
-                lfe_sum += sample;
-                lfe_count += 1;
-            }
-        }
-    }
-    let non_lfe_sum = left_sum + right_sum + center_sum;
-    let non_lfe_count = left_count + right_count + center_count;
-    let all_sum = non_lfe_sum + lfe_sum;
-    let all_count = lfe_count + non_lfe_count;
-    let full_average = if non_lfe_count > 0 {
-        non_lfe_sum / non_lfe_count as f32
-    } else if all_count > 0 {
-        all_sum / all_count as f32
-    } else {
-        0.0
-    };
-    if output_channels <= 1 {
-        return Some(full_average);
-    }
-    let side = output_channel.min(1);
-    let (side_sum, side_count) = if side == 0 {
-        (left_sum + center_sum, left_count + center_count)
-    } else {
-        (right_sum + center_sum, right_count + center_count)
-    };
-    Some(if side_count > 0 {
-        side_sum / side_count as f32
-    } else {
-        full_average
-    })
 }

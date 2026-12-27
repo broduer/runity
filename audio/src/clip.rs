@@ -112,7 +112,7 @@ impl AudioClip {
     /// so the mixer falls back to positional channel averaging. See [`AudioClip::channel_mask`]
     /// for the bit meanings.
     pub fn with_channel_mask(mut self, mask: u32) -> Self {
-        self.channel_mask = if wav::is_valid_channel_mask(mask, self.channels) {
+        self.channel_mask = if crate::mask::is_valid_channel_mask(mask, self.channels) {
             mask
         } else {
             0
