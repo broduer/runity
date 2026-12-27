@@ -23,14 +23,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::audio::clip::clip_probe;
+use crate::audio::mixer::finalize_bus_mix;
 use crate::audio::runtime::{listener_from_scene, SceneMedia};
 use crate::audio::{
-    process_bus, AudioClip, AudioMixer, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine,
-    CoreAudioMixer, CoreAudioSource, MixerBus, MixerRuntime, NullAudioEngine, OneShot,
-    SpatialListener,
+    AudioClip, AudioMixer, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine, CoreAudioMixer,
+    CoreAudioSource, MixerRuntime, NullAudioEngine, OneShot, SpatialListener,
 };
 use crate::core::{Entity, Scene};
 use crate::math::Vec3;
+
+struct OneShotMeta {
+    cache: Option<CachedClip>,
+    key: u64,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct ClipIdentity {
@@ -192,8 +197,7 @@ pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     clips: ClipCache,
     bus_mixers: BTreeMap<String, CoreAudioMixer>,
     filter_state: MixerRuntime,
-    one_shot_caches: Vec<Option<CachedClip>>,
-    one_shot_keys: Vec<u64>,
+    one_shot_meta: Vec<OneShotMeta>,
     next_one_shot_key: u64,
     downmix_presets: ::audio::DownmixPresetLibrary,
 }
@@ -225,8 +229,7 @@ impl SceneAudioEngine<NullAudioEngine> {
             clips: ClipCache::default(),
             bus_mixers: BTreeMap::new(),
             filter_state: MixerRuntime::default(),
-            one_shot_caches: Vec::new(),
-            one_shot_keys: Vec::new(),
+            one_shot_meta: Vec::new(),
             next_one_shot_key: 0,
             downmix_presets: ::audio::DownmixPresetLibrary::with_builtins(),
         }
@@ -250,8 +253,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             clips: self.clips,
             bus_mixers: self.bus_mixers,
             filter_state: self.filter_state,
-            one_shot_caches: self.one_shot_caches,
-            one_shot_keys: self.one_shot_keys,
+            one_shot_meta: self.one_shot_meta,
             next_one_shot_key: self.next_one_shot_key,
             downmix_presets: self.downmix_presets,
         }
@@ -451,16 +453,14 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             min_distance,
             max_distance,
         });
-        self.one_shot_caches.push(None);
-        self.one_shot_keys.push(key);
+        self.one_shot_meta.push(OneShotMeta { cache: None, key });
     }
 
     /// Stops and removes every queued or active one-shot voice. Scene [`AudioSource`]
     /// playback is not affected.
     pub fn stop_all_one_shots(&mut self) {
         self.one_shots.clear();
-        self.one_shot_caches.clear();
-        self.one_shot_keys.clear();
+        self.one_shot_meta.clear();
     }
 
     /// Drains and returns the interleaved samples rendered since the last drain.
@@ -833,16 +833,14 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
 
         self.sync_one_shot_metadata();
         let shots = std::mem::take(&mut self.one_shots);
-        let shot_caches = std::mem::take(&mut self.one_shot_caches);
-        let shot_keys = std::mem::take(&mut self.one_shot_keys);
+        let shot_meta = std::mem::take(&mut self.one_shot_meta);
         struct ShotEntry {
             shot: OneShot,
-            cache: Option<CachedClip>,
-            key: u64,
+            meta: OneShotMeta,
             alive: bool,
         }
         let mut shot_entries: Vec<ShotEntry> = Vec::new();
-        for ((shot, cache), key) in shots.into_iter().zip(shot_caches).zip(shot_keys) {
+        for (shot, mut meta) in shots.into_iter().zip(shot_meta) {
             if shot.clip.is_empty() {
                 continue;
             }
@@ -851,7 +849,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 self.mixer.ensure_bus(&bus);
             }
             let identity = ClipIdentity::new(&shot.clip);
-            let cache = match cache {
+            let cache = match meta.cache.take() {
                 Some(cached) if cached.identity == identity => cached,
                 _ => CachedClip::from_clip(&shot.clip),
             };
@@ -878,16 +876,16 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 voice.set_position([position.x, position.y, position.z]);
             }
             voice.set_spatial(shot.spatial_blend, shot.min_distance, shot.max_distance);
-            voice.set_voice_key(Some(key));
+            voice.set_voice_key(Some(meta.key));
             let entry = buses.entry(bus).or_default();
             let voice_index = entry.voices.len();
             entry.voices.push(voice);
             let shot_index = shot_entries.len();
             entry.shots.push((shot_index, voice_index));
+            meta.cache = Some(cache);
             shot_entries.push(ShotEntry {
                 shot,
-                cache: Some(cache),
-                key,
+                meta,
                 alive: true,
             });
         }
@@ -956,73 +954,28 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         }
 
         let mut kept_shots = Vec::new();
-        let mut kept_caches = Vec::new();
-        let mut kept_keys = Vec::new();
+        let mut kept_meta = Vec::new();
         for entry in shot_entries {
             if entry.alive {
                 kept_shots.push(entry.shot);
-                kept_caches.push(entry.cache);
-                kept_keys.push(entry.key);
+                kept_meta.push(entry.meta);
             }
         }
         self.one_shots = kept_shots;
-        self.one_shot_caches = kept_caches;
-        self.one_shot_keys = kept_keys;
+        self.one_shot_meta = kept_meta;
         if !buffers_ok {
             return false;
         }
 
-        let mut master_buf = raw_buses
-            .remove("Master")
-            .unwrap_or_else(|| vec![0.0_f32; expected_len]);
-        for bus in bus_config.buses.iter().filter(|bus| bus.name != "Master") {
-            let Some(mut buf) = raw_buses.remove(&bus.name) else {
-                continue;
-            };
-            let state = self.filter_state.state_mut(&bus.name);
-            process_bus(
-                &mut buf,
-                channels,
-                core_sr,
-                &bus.effects,
-                bus.volume_db,
-                bus.muted,
-                state,
-            );
-            for (dst, src) in master_buf.iter_mut().zip(buf.iter()) {
-                *dst += *src;
-            }
-        }
-        let master = bus_config
-            .buses
-            .iter()
-            .find(|bus| bus.name == "Master")
-            .cloned()
-            .unwrap_or_else(|| MixerBus::new("Master"));
-        {
-            let state = self.filter_state.state_mut("Master");
-            process_bus(
-                &mut master_buf,
-                channels,
-                core_sr,
-                &master.effects,
-                master.volume_db,
-                master.muted,
-                state,
-            );
-        }
-        let master_volume = if self.master_volume.is_finite() {
-            self.master_volume.clamp(0.0, 4.0)
-        } else {
-            0.0
-        };
-        for sample in &mut master_buf {
-            *sample = if sample.is_finite() {
-                (*sample * master_volume).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
+        let master_buf = finalize_bus_mix(
+            &bus_config,
+            &mut raw_buses,
+            channels,
+            core_sr,
+            &mut self.filter_state,
+            self.master_volume,
+            expected_len,
+        );
         let format = (core_sr, channels as u16);
         if self.buffer_format != format {
             self.buffer.clear();
@@ -1040,14 +993,10 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
 
     fn sync_one_shot_metadata(&mut self) {
         let len = self.one_shots.len();
-        self.one_shot_caches.truncate(len);
-        while self.one_shot_caches.len() < len {
-            self.one_shot_caches.push(None);
-        }
-        self.one_shot_keys.truncate(len);
-        while self.one_shot_keys.len() < len {
+        self.one_shot_meta.truncate(len);
+        while self.one_shot_meta.len() < len {
             let key = self.alloc_one_shot_key();
-            self.one_shot_keys.push(key);
+            self.one_shot_meta.push(OneShotMeta { cache: None, key });
         }
     }
 

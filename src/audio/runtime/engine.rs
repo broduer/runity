@@ -9,7 +9,7 @@ use crate::math::Vec3;
 use ::audio::{DownmixOptions, DownmixPresetLibrary};
 
 use crate::audio::clip::AudioClip;
-use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
+use crate::audio::mixer::{finalize_bus_mix, AudioMixer, MixerRuntime};
 
 use super::playback::{
     listener_from_scene, render_clip_into, DownmixVoiceState, ListenerInfo, PlaybackParams,
@@ -575,58 +575,16 @@ impl AudioEngine {
         self.one_shots = kept;
         self.one_shot_states = kept_states;
 
-        // Bus processing: non-master buses first, then Master, then master volume.
-        let buses = self.mixer.buses.clone();
-        let mut master_buf = bus_buffers
-            .remove("Master")
-            .unwrap_or_else(|| vec![0.0_f32; buffer_len]);
-        for bus in buses.iter().filter(|b| b.name != "Master") {
-            let Some(mut buf) = bus_buffers.remove(&bus.name) else {
-                continue;
-            };
-            let state = self.filter_state.state_mut(&bus.name);
-            process_bus(
-                &mut buf,
-                out_channels,
-                sr,
-                &bus.effects,
-                bus.volume_db,
-                bus.muted,
-                state,
-            );
-            for (dst, src) in master_buf.iter_mut().zip(buf.iter()) {
-                *dst += *src;
-            }
-        }
-        let master = buses
-            .iter()
-            .find(|b| b.name == "Master")
-            .cloned()
-            .unwrap_or_else(|| crate::audio::mixer::MixerBus::new("Master"));
-        {
-            let state = self.filter_state.state_mut("Master");
-            process_bus(
-                &mut master_buf,
-                out_channels,
-                sr,
-                &master.effects,
-                master.volume_db,
-                master.muted,
-                state,
-            );
-        }
-        let master_volume = if self.master_volume.is_finite() {
-            self.master_volume.clamp(0.0, 4.0)
-        } else {
-            0.0
-        };
-        for s in &mut master_buf {
-            *s = if s.is_finite() {
-                (*s * master_volume).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
+        // Bus processing: non-master buses, then Master, then master volume and clamp.
+        let master_buf = finalize_bus_mix(
+            &self.mixer,
+            &mut bus_buffers,
+            out_channels,
+            sr,
+            &mut self.filter_state,
+            self.master_volume,
+            buffer_len,
+        );
         self.buffer.extend_from_slice(&master_buf);
         frames
     }

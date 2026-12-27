@@ -1,6 +1,6 @@
 //! Audio mixer: buses, dB volume, mute and per-bus effects (low-pass, high-pass, distortion).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -356,6 +356,72 @@ pub fn process_bus(
 pub struct MixerRuntime {
     /// Filter state per bus name. States are added on demand by [`Self::state_mut`].
     pub states: HashMap<String, BusState>,
+}
+
+/// Finishes a mixer pass shared by the built-in and core scene engines: processes every
+/// non-master bus (effects, dB volume, mute), sums it into `Master`, processes `Master`, then
+/// applies master volume and clamps to `-1.0..=1.0`.
+pub(crate) fn finalize_bus_mix(
+    mixer: &AudioMixer,
+    raw_buses: &mut BTreeMap<String, Vec<f32>>,
+    channels: usize,
+    sample_rate: u32,
+    filter_state: &mut MixerRuntime,
+    master_volume: f32,
+    buffer_len: usize,
+) -> Vec<f32> {
+    let mut master_buf = raw_buses
+        .remove("Master")
+        .unwrap_or_else(|| vec![0.0_f32; buffer_len]);
+    master_buf.resize(buffer_len, 0.0);
+    for bus in mixer.buses.iter().filter(|bus| bus.name != "Master") {
+        let mut buf = raw_buses
+            .remove(&bus.name)
+            .unwrap_or_else(|| vec![0.0_f32; buffer_len]);
+        buf.resize(buffer_len, 0.0);
+        let state = filter_state.state_mut(&bus.name);
+        process_bus(
+            &mut buf,
+            channels,
+            sample_rate,
+            &bus.effects,
+            bus.volume_db,
+            bus.muted,
+            state,
+        );
+        for (dst, src) in master_buf.iter_mut().zip(buf.iter()) {
+            *dst += *src;
+        }
+    }
+    let master = mixer
+        .buses
+        .iter()
+        .find(|bus| bus.name == "Master")
+        .cloned()
+        .unwrap_or_else(|| MixerBus::new("Master"));
+    let state = filter_state.state_mut("Master");
+    process_bus(
+        &mut master_buf,
+        channels,
+        sample_rate,
+        &master.effects,
+        master.volume_db,
+        master.muted,
+        state,
+    );
+    let master_volume = if master_volume.is_finite() {
+        master_volume.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    for sample in &mut master_buf {
+        *sample = if sample.is_finite() {
+            (*sample * master_volume).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    master_buf
 }
 
 impl MixerRuntime {
