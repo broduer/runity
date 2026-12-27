@@ -66,6 +66,7 @@ pub struct AudioEngine {
     pub one_shots: Vec<OneShot>,
     filter_state: MixerRuntime,
     downmix_states: BTreeMap<u64, DownmixVoiceState>,
+    one_shot_states: Vec<Option<DownmixVoiceState>>,
     /// World-space position of the listener used by the most recent [`AudioEngine::mix`] call,
     /// or `None` when no active listener was found.
     pub last_listener: Option<Vec3>,
@@ -96,6 +97,7 @@ impl AudioEngine {
             one_shots: Vec::new(),
             filter_state: MixerRuntime::default(),
             downmix_states: BTreeMap::new(),
+            one_shot_states: Vec::new(),
             last_listener: None,
         }
     }
@@ -195,7 +197,6 @@ impl AudioEngine {
             spatial_blend,
             min_distance,
             max_distance,
-            downmix_state: None,
         });
     }
 
@@ -203,6 +204,7 @@ impl AudioEngine {
     /// playback is not affected.
     pub fn stop_all_one_shots(&mut self) {
         self.one_shots.clear();
+        self.one_shot_states.clear();
     }
 
     /// Drains and returns the interleaved samples rendered since the last drain.
@@ -230,9 +232,13 @@ impl AudioEngine {
         let Some(src) = scene_source_mut(scene, entity) else {
             return false;
         };
+        let reset_state = !src.playing && src.time <= 0.0;
         src.started = true;
         src.playing = true;
         src.time = sanitize_scene_cursor(src.time);
+        if reset_state {
+            self.downmix_states.remove(&entity);
+        }
         true
     }
 
@@ -260,6 +266,7 @@ impl AudioEngine {
         src.started = true;
         src.playing = false;
         src.time = 0.0;
+        self.downmix_states.remove(&entity);
         true
     }
 
@@ -427,8 +434,12 @@ impl AudioEngine {
 
         // One-shots.
         let shots = std::mem::take(&mut self.one_shots);
+        let old_states = std::mem::take(&mut self.one_shot_states);
+        let mut old_states = old_states.into_iter();
         let mut kept = Vec::with_capacity(shots.len());
+        let mut kept_states = Vec::with_capacity(shots.len());
         for mut shot in shots {
+            let mut voice_state = old_states.next().flatten();
             if shot.clip.is_empty() {
                 continue;
             }
@@ -459,14 +470,16 @@ impl AudioEngine {
                 out_channels,
                 listener,
                 buf,
-                &mut shot.downmix_state,
+                &mut voice_state,
             );
             if !finished {
                 shot.time = new_time;
                 kept.push(shot);
+                kept_states.push(voice_state);
             }
         }
         self.one_shots = kept;
+        self.one_shot_states = kept_states;
 
         // Bus processing: non-master buses first, then Master, then master volume.
         let buses = self.mixer.buses.clone();
@@ -525,10 +538,6 @@ impl AudioEngine {
     }
 
     fn fresh_offline_engine(&self) -> AudioEngine {
-        let mut one_shots = self.one_shots.clone();
-        for shot in &mut one_shots {
-            shot.downmix_state = None;
-        }
         AudioEngine {
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -536,9 +545,10 @@ impl AudioEngine {
             master_volume: self.master_volume,
             downmix: self.downmix,
             buffer: Vec::new(),
-            one_shots,
+            one_shots: self.one_shots.clone(),
             filter_state: MixerRuntime::default(),
             downmix_states: BTreeMap::new(),
+            one_shot_states: Vec::new(),
             last_listener: None,
         }
     }

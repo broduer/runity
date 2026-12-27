@@ -1982,3 +1982,132 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
         assert!(approx(*actual, *want), "one-shot {actual} vs {want}");
     }
 }
+
+fn lfe_management_clip(values: &[f32]) -> AudioClip {
+    let mut samples = Vec::new();
+    for (index, &value) in values.iter().enumerate() {
+        let tone = 0.1 + index as f32 * 0.01;
+        samples.extend_from_slice(&[tone, tone * 0.5, tone * 0.25, value, tone * 0.75, tone]);
+    }
+    AudioClip::new("bass", 1_000, 6, samples).with_channel_mask(0x3F)
+}
+
+fn bass_management_options() -> DownmixOptions {
+    DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_surround_gain(0.5)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_delay_ms(2.0)
+}
+
+#[test]
+fn bass_management_keeps_filter_state_when_a_source_pauses_or_is_reordered() {
+    let clip_a = lfe_management_clip(&[0.8, 0.0, 0.6, 0.0, 0.8, 0.0, 0.4, 0.0]);
+    let clip_b = lfe_management_clip(&[0.0, 0.7, 0.0, 0.5, 0.0, 0.9, 0.0, 0.3]);
+    let options = bass_management_options();
+    let dt = 2.0 / 1_000.0;
+    let make_scene = || {
+        let mut scene = Scene::new("pause-parity");
+        let a = scene.create_game_object("A");
+        scene
+            .get_mut(a)
+            .unwrap()
+            .add(AudioSource::new(clip_a.clone()));
+        let b = scene.create_game_object("B");
+        scene
+            .get_mut(b)
+            .unwrap()
+            .add(AudioSource::new(clip_b.clone()));
+        (scene, a)
+    };
+
+    let (mut builtin_scene, builtin_a) = make_scene();
+    let mut builtin = AudioEngine::new(1_000)
+        .with_channels(2)
+        .with_downmix_options(options);
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+    let mut builtin_out = builtin.take_buffer();
+    assert!(builtin.pause(&mut builtin_scene, builtin_a));
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+    builtin_out.extend_from_slice(&builtin.take_buffer());
+    assert!(builtin.play(&mut builtin_scene, builtin_a));
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+    builtin_out.extend_from_slice(&builtin.take_buffer());
+
+    let (mut core_scene, core_a) = make_scene();
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    assert_eq!(core.mix(&mut core_scene, dt), 2);
+    let mut core_out = core.take_buffer();
+    assert!(core.pause(&mut core_scene, core_a));
+    assert_eq!(core.mix(&mut core_scene, dt), 2);
+    core_out.extend_from_slice(&core.take_buffer());
+    assert!(core.play(&mut core_scene, core_a));
+    assert_eq!(core.mix(&mut core_scene, dt), 2);
+    core_out.extend_from_slice(&core.take_buffer());
+
+    assert_eq!(builtin_out.len(), 12);
+    assert_samples(&builtin_out, &core_out);
+    assert!(builtin_out.iter().any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
+fn bass_management_stop_restart_and_long_offline_renders_match_backends() {
+    let clip = lfe_management_clip(&[0.8, 0.0, 0.8, 0.0]);
+    let options = bass_management_options();
+    let make_scene = || {
+        let mut scene = Scene::new("stop-restart");
+        let entity = scene.create_game_object("Loop");
+        let obj = scene.get_mut(entity).unwrap();
+        let mut source = AudioSource::new(clip.clone());
+        source.looped = true;
+        obj.add(source);
+        (scene, entity)
+    };
+    let dt = 4.0 / 1_000.0;
+
+    let (mut builtin_scene, builtin_entity) = make_scene();
+    let mut builtin = AudioEngine::new(1_000)
+        .with_channels(2)
+        .with_downmix_options(options);
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 4);
+    let first_builtin = builtin.take_buffer();
+    assert!(builtin.stop(&mut builtin_scene, builtin_entity));
+    assert!(builtin.play(&mut builtin_scene, builtin_entity));
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 4);
+    let restarted_builtin = builtin.take_buffer();
+    assert_samples(&restarted_builtin, &first_builtin);
+
+    let (mut core_scene, core_entity) = make_scene();
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    assert_eq!(core.mix(&mut core_scene, dt), 4);
+    let first_core = core.take_buffer();
+    assert!(core.stop(&mut core_scene, core_entity));
+    assert!(core.play(&mut core_scene, core_entity));
+    assert_eq!(core.mix(&mut core_scene, dt), 4);
+    let restarted_core = core.take_buffer();
+    assert_samples(&restarted_core, &first_core);
+    assert_samples(&restarted_core, &restarted_builtin);
+
+    // Long offline renders cross the 1024-frame chunk boundary in both engines.
+    let (builtin_scene, _) = make_scene();
+    let builtin_offline = builtin.render_to_buffer(&builtin_scene, 1.5).unwrap();
+    let (core_scene, _) = make_scene();
+    let core_offline = core.render_to_buffer(&core_scene, 1.5).unwrap();
+    assert_eq!(builtin_offline.samples.len(), 3_000);
+    assert_eq!(core_offline.samples.len(), builtin_offline.samples.len());
+    for (index, (a, b)) in core_offline
+        .samples
+        .iter()
+        .zip(&builtin_offline.samples)
+        .enumerate()
+    {
+        assert!(
+            (a - b).abs() < 1e-3,
+            "offline sample {index}: core {a} vs built-in {b}"
+        );
+    }
+    assert!(core_offline
+        .samples
+        .iter()
+        .any(|sample| sample.abs() > 0.01));
+}

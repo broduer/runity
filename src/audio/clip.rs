@@ -24,6 +24,24 @@ pub struct AudioClip {
     pub channel_mask: u32,
 }
 
+/// Cheap content probe used by clip caches and playback state keys.
+pub(crate) fn clip_probe(clip: &AudioClip) -> [u32; 3] {
+    fn probe(sample: Option<&f32>) -> u32 {
+        match sample {
+            Some(value) if value.is_finite() => value.clamp(-1.0, 1.0).to_bits(),
+            _ => 0.0_f32.to_bits(),
+        }
+    }
+    let channels = clip.channels.max(1) as usize;
+    let len = clip.samples.len() - clip.samples.len() % channels;
+    let samples = &clip.samples[..len];
+    [
+        probe(samples.first()),
+        probe(samples.get(len / 2)),
+        probe(samples.last()),
+    ]
+}
+
 /// Basic oscillator shapes used by [`AudioClip::tone`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Waveform {

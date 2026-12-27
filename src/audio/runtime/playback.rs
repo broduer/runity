@@ -3,7 +3,7 @@
 use crate::core::Scene;
 use crate::math::Vec3;
 
-use crate::audio::clip::AudioClip;
+use crate::audio::clip::{clip_probe, AudioClip};
 
 use super::source::AudioListener;
 
@@ -35,28 +35,10 @@ struct PlaybackKey {
     output_channels: u16,
 }
 
-fn clip_probe(clip: &AudioClip) -> [u32; 3] {
-    fn probe(sample: Option<&f32>) -> u32 {
-        match sample {
-            Some(value) if value.is_finite() => value.clamp(-1.0, 1.0).to_bits(),
-            _ => 0.0_f32.to_bits(),
-        }
-    }
-    let channels = clip.channels.max(1) as usize;
-    let len = clip.samples.len() - clip.samples.len() % channels;
-    let samples = &clip.samples[..len];
-    [
-        probe(samples.first()),
-        probe(samples.get(len / 2)),
-        probe(samples.last()),
-    ]
-}
-
 /// Persisted low-frequency filter and delay state for one rendered clip voice.
 #[derive(Clone, Debug)]
 pub(crate) struct DownmixVoiceState {
     key: PlaybackKey,
-    options: ::audio::DownmixOptions,
     expected_time: f32,
     processor: ::audio::DownmixProcessor,
 }
@@ -146,7 +128,6 @@ pub(super) fn render_clip_into(
     let src_rate = clip.sample_rate as f64;
     let frames_f = src_frames as f64;
     let step = pitch as f64 * src_rate / sr as f64;
-    let options = params.downmix.sanitized();
     let state_key = PlaybackKey {
         frames: src_frames,
         sample_rate: clip.sample_rate,
@@ -159,8 +140,13 @@ pub(super) fn render_clip_into(
     let mut processor = if out_channels <= 2 {
         let reusable = state.take().filter(|existing| {
             existing.key == state_key
-                && existing.options == options
                 && time_matches(existing.expected_time, start)
+                && existing.processor.matches(
+                    clip.channel_mask,
+                    src_channels,
+                    sample_rate.max(1),
+                    params.downmix,
+                )
         });
         Some(match reusable {
             Some(existing) => existing.processor,
@@ -239,7 +225,6 @@ pub(super) fn render_clip_into(
         if let Some(processor) = processor.take() {
             *state = Some(DownmixVoiceState {
                 key: state_key,
-                options,
                 expected_time: new_time,
                 processor,
             });

@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::audio::clip::clip_probe;
 use crate::audio::runtime::{listener_from_scene, SceneMedia};
 use crate::audio::{
     AudioClip, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine, CoreAudioMixer,
@@ -42,26 +43,14 @@ impl ClipIdentity {
         let channels = clip.channels.max(1);
         let channel_count = channels as usize;
         let len = clip.samples.len() - clip.samples.len() % channel_count;
-        let samples = &clip.samples[..len];
         Self {
             ptr: clip.samples.as_ptr() as usize,
             len,
             sample_rate: clip.sample_rate,
             channels,
             channel_mask: clip.channel_mask,
-            probe: [
-                probe_sample(samples.first()),
-                probe_sample(samples.get(len / 2)),
-                probe_sample(samples.last()),
-            ],
+            probe: clip_probe(clip),
         }
-    }
-}
-
-fn probe_sample(sample: Option<&f32>) -> u32 {
-    match sample {
-        Some(sample) if sample.is_finite() => sample.clamp(-1.0, 1.0).to_bits(),
-        _ => 0.0_f32.to_bits(),
     }
 }
 
@@ -157,7 +146,9 @@ pub enum SceneAudioBackend {
 /// and a `stream` [`CoreWavStream`](crate::audio::CoreWavStream) handle play on demand: only
 /// the frames the mixer requests decode, while transport commands, cursor write-back, looping,
 /// pitch and spatial fields work the same as for clips. Mixer buses and bus effects are not
-/// applied.
+/// applied. Core voices are tagged with the entity id and the bridge passes silent placeholders
+/// for inactive, paused, muted and stopped sources, so per-voice low-frequency filter and delay
+/// state survives pausing, finishing or reordering another source.
 pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     mixer: CoreAudioMixer,
     backend: B,
@@ -296,9 +287,17 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// cursor) resumes from its cursor. The resulting play state and cursor are written back
     /// to the scene component. Returns `false` when `entity` or its [`AudioSource`] is missing.
     pub fn play(&mut self, scene: &mut Scene, entity: Entity) -> bool {
+        let was_stopped = scene
+            .get(entity)
+            .and_then(|obj| obj.get::<AudioSource>())
+            .map(|src| !src.playing && src.time <= 0.0)
+            .unwrap_or(false);
         let Some(voice) = self.with_voice(scene, entity, |engine, voice| engine.play(voice)) else {
             return false;
         };
+        if was_stopped {
+            self.mixer.clear_voice_state(entity);
+        }
         write_back(scene, entity, &voice)
     }
 
@@ -318,7 +317,11 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         let Some(voice) = self.with_voice(scene, entity, |engine, voice| engine.stop(voice)) else {
             return false;
         };
-        write_back(scene, entity, &voice)
+        let written = write_back(scene, entity, &voice);
+        if written {
+            self.mixer.clear_voice_state(entity);
+        }
+        written
     }
 
     /// Sets the linear volume of the scene source on `entity` through the core
@@ -494,20 +497,25 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         });
         let mut entity_ids: Vec<Entity> = Vec::new();
         scene.walk(|entity, obj| {
-            if scene.is_active(entity) && obj.has::<AudioSource>() {
+            if obj.has::<AudioSource>() {
                 entity_ids.push(entity);
             }
         });
         self.clips.prune(scene);
 
-        let mut voice_entities: Vec<Entity> = Vec::new();
+        enum Slot {
+            Real(CoreAudioSource),
+            Paused,
+            Stopped,
+        }
+        let mut voice_entities: Vec<(Entity, usize)> = Vec::new();
         let mut voices: Vec<CoreAudioSource> = Vec::new();
         for entity in entity_ids {
             let position = scene.position(entity);
-            let voice = {
-                let Some(src) = scene_source_mut(scene, entity) else {
-                    continue;
-                };
+            let active = scene.is_active(entity);
+            let slot = if !active {
+                Slot::Stopped
+            } else if let Some(src) = scene_source_mut(scene, entity) {
                 let has_media_slot = src.clip.is_some() || src.stream.is_some();
                 if !src.started {
                     src.started = true;
@@ -516,25 +524,51 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                     }
                 }
                 if !src.playing || src.mute {
-                    continue;
-                }
-                if src.resolved_media().is_none() {
+                    if src.playing || src.time > 0.0 {
+                        Slot::Paused
+                    } else {
+                        Slot::Stopped
+                    }
+                } else if src.resolved_media().is_none() {
                     src.playing = false;
                     if has_media_slot {
                         src.time = 0.0;
                     }
-                    continue;
+                    Slot::Stopped
+                } else {
+                    Slot::Real(self.voice_from_source(entity, src, position))
                 }
-                self.voice_from_source(entity, src, position)
+            } else {
+                Slot::Stopped
             };
-            voice_entities.push(entity);
-            voices.push(voice);
+            match slot {
+                Slot::Real(mut voice) => {
+                    voice.set_voice_key(Some(entity));
+                    let index = voices.len();
+                    voices.push(voice);
+                    voice_entities.push((entity, index));
+                }
+                Slot::Paused => {
+                    let mut voice = CoreAudioSource::silent();
+                    voice.set_voice_key(Some(entity));
+                    voice.play();
+                    voice.pause();
+                    voices.push(voice);
+                }
+                Slot::Stopped => {
+                    let mut voice = CoreAudioSource::silent();
+                    voice.set_voice_key(Some(entity));
+                    voices.push(voice);
+                }
+            }
         }
 
         let mixed = self.mixer.mix_with_listener(&mut voices, frames, listener);
-        for (entity, voice) in voice_entities.iter().zip(voices.iter()) {
-            if let Some(src) = scene_source_mut(scene, *entity) {
-                write_voice_state(src, voice);
+        for &(entity, index) in &voice_entities {
+            if let Some(voice) = voices.get(index) {
+                if let Some(src) = scene_source_mut(scene, entity) {
+                    write_voice_state(src, voice);
+                }
             }
         }
         if mixed.len() == expected_len {
@@ -606,6 +640,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         }
         voice.set_position([position.x, position.y, position.z]);
         voice.set_spatial(src.spatial_blend, src.min_distance, src.max_distance);
+        voice.set_voice_key(Some(entity));
         voice
     }
 }
