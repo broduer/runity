@@ -11,7 +11,9 @@ use ::audio::DownmixOptions;
 use crate::audio::clip::AudioClip;
 use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
 
-use super::playback::{listener_from_scene, render_clip_into, ListenerInfo, PlaybackParams};
+use super::playback::{
+    listener_from_scene, render_clip_into, DownmixVoiceState, ListenerInfo, PlaybackParams,
+};
 use super::source::{AudioSource, OneShot};
 
 fn scene_source_mut(scene: &mut Scene, entity: Entity) -> Option<&mut AudioSource> {
@@ -57,12 +59,13 @@ pub struct AudioEngine {
     pub mixer: AudioMixer,
     /// Final linear gain applied after the Master bus.
     pub master_volume: f32,
-    /// Per-speaker gains and low-frequency mix-in level for masked mono/stereo folds.
+    /// Per-speaker gains and low-frequency handling for masked mono/stereo folds.
     pub downmix: DownmixOptions,
     buffer: Vec<f32>,
     /// Active one-shot voices; finished voices are removed as they are mixed.
     pub one_shots: Vec<OneShot>,
     filter_state: MixerRuntime,
+    downmix_states: BTreeMap<u64, DownmixVoiceState>,
     /// World-space position of the listener used by the most recent [`AudioEngine::mix`] call,
     /// or `None` when no active listener was found.
     pub last_listener: Option<Vec3>,
@@ -92,6 +95,7 @@ impl AudioEngine {
             buffer: Vec::new(),
             one_shots: Vec::new(),
             filter_state: MixerRuntime::default(),
+            downmix_states: BTreeMap::new(),
             last_listener: None,
         }
     }
@@ -191,6 +195,7 @@ impl AudioEngine {
             spatial_blend,
             min_distance,
             max_distance,
+            downmix_state: None,
         });
     }
 
@@ -339,16 +344,19 @@ impl AudioEngine {
             .or_insert_with(|| vec![0.0_f32; buffer_len]);
 
         // Scene AudioSources.
-        for entity in source_entities {
+        for &entity in &source_entities {
             let entity_pos = scene.position(entity);
             let Some(obj) = scene.get_mut(entity) else {
+                self.downmix_states.remove(&entity);
                 continue;
             };
             let Some(src) = obj.get_mut::<AudioSource>() else {
+                self.downmix_states.remove(&entity);
                 continue;
             };
             if src.is_stream_only() {
                 // Stream-only sources belong to the core scene bridge; leave their state alone.
+                self.downmix_states.remove(&entity);
                 continue;
             }
             if !src.started {
@@ -358,15 +366,20 @@ impl AudioEngine {
                 }
             }
             if !src.playing || src.mute {
+                if !src.playing && src.time <= 0.0 {
+                    self.downmix_states.remove(&entity);
+                }
                 continue;
             }
             let Some(clip) = src.clip.clone() else {
                 src.playing = false;
+                self.downmix_states.remove(&entity);
                 continue;
             };
             if clip.is_empty() {
                 src.playing = false;
                 src.time = 0.0;
+                self.downmix_states.remove(&entity);
                 continue;
             }
             let bus_name = if src.mixer_bus.is_empty() {
@@ -387,6 +400,7 @@ impl AudioEngine {
             let buf = bus_buffers
                 .entry(bus_name)
                 .or_insert_with(|| vec![0.0_f32; buffer_len]);
+            let mut voice_state = self.downmix_states.remove(&entity);
             let (new_time, finished) = render_clip_into(
                 &clip,
                 src.time,
@@ -396,14 +410,20 @@ impl AudioEngine {
                 out_channels,
                 listener,
                 buf,
+                &mut voice_state,
             );
             if finished {
                 src.playing = false;
                 src.time = 0.0;
             } else {
                 src.time = new_time;
+                if let Some(state) = voice_state {
+                    self.downmix_states.insert(entity, state);
+                }
             }
         }
+        self.downmix_states
+            .retain(|entity, _| source_entities.contains(entity));
 
         // One-shots.
         let shots = std::mem::take(&mut self.one_shots);
@@ -439,6 +459,7 @@ impl AudioEngine {
                 out_channels,
                 listener,
                 buf,
+                &mut shot.downmix_state,
             );
             if !finished {
                 shot.time = new_time;
@@ -504,6 +525,10 @@ impl AudioEngine {
     }
 
     fn fresh_offline_engine(&self) -> AudioEngine {
+        let mut one_shots = self.one_shots.clone();
+        for shot in &mut one_shots {
+            shot.downmix_state = None;
+        }
         AudioEngine {
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -511,8 +536,9 @@ impl AudioEngine {
             master_volume: self.master_volume,
             downmix: self.downmix,
             buffer: Vec::new(),
-            one_shots: self.one_shots.clone(),
+            one_shots,
             filter_state: MixerRuntime::default(),
+            downmix_states: BTreeMap::new(),
             last_listener: None,
         }
     }

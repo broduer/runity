@@ -470,6 +470,54 @@ fn mix_clips_to_renders_explicit_target_layouts() {
 }
 
 #[test]
+fn mix_clips_apply_speaker_trims_and_lfe_bass_controls() {
+    let mut samples = Vec::new();
+    for value in [0.8f32, 0.0, 0.8, 0.0] {
+        samples.extend_from_slice(&[0.1, 0.2, 0.3, value, 0.4, 0.5]);
+    }
+    let surround = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_front_gain(1.0)
+        .with_surround_gain(0.25)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_delay_ms(2.0);
+    let bounce = surround.to_stereo_with_options(options);
+    let mixed = mix_clips_to_with_options(&[surround.clone()], 2, 0x3, options);
+    assert_eq!((mixed.channels, mixed.channel_mask), (2, 0x3));
+    assert_eq!(mixed.frames(), bounce.frames());
+    for (actual, expected) in mixed.samples.iter().zip(&bounce.samples) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "mix_clips {actual} vs bounce {expected}"
+        );
+    }
+    let no_delay =
+        mix_clips_to_with_options(&[surround.clone()], 2, 0x3, options.with_lfe_delay_ms(0.0));
+    assert!(
+        (mixed.sample(0, 0) - no_delay.sample(0, 0)).abs() > 1e-3,
+        "LFE delay changes the first folded frame"
+    );
+
+    // 7.1 front, side and back trims use distinct effective gains through mix_clips.
+    let frame = [0.5f32, 0.5, 0.5, 0.4, 0.5, 0.5, 0.5, 0.5];
+    let surround_71 = AudioClip::new("7.1", 8_000, 8, frame.to_vec()).with_channel_mask(0x63F);
+    let trim_options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_front_gain(1.0)
+        .with_surround_gain(0.5)
+        .with_back_gain(0.25);
+    let bounce = surround_71.to_stereo_with_options(trim_options);
+    let mixed = mix_clips_to_with_options(&[surround_71], 2, 0x3, trim_options);
+    let expected_frame0 = (0.5 + 0.5 * 0.25 + 0.5 * 0.5 + 0.5) / 4.0 + 0.5 * 0.4;
+    assert!((mixed.sample(0, 0) - expected_frame0).abs() < 1e-5);
+    assert!((mixed.sample(0, 1) - expected_frame0).abs() < 1e-5);
+    for (actual, expected) in mixed.samples.iter().zip(&bounce.samples) {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn runity_clip_downmix_and_wav_format_wrappers() {
     let surround = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
         .with_channel_mask(0x3F);
@@ -506,9 +554,14 @@ fn runity_clip_downmix_and_wav_format_wrappers() {
         (WavEncoding::Pcm24, 1e-6),
         (WavEncoding::Pcm32, 1e-6),
         (WavEncoding::Float32, 1e-6),
+        (WavEncoding::Float64, 1e-6),
     ] {
         let bytes = surround.to_wav_bytes_with(encoding).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+        assert_eq!(
+            u16::from_le_bytes([bytes[34], bytes[35]]),
+            encoding.bits_per_sample()
+        );
         assert_eq!(
             u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
             0x3F
@@ -539,11 +592,13 @@ fn runity_clip_downmix_and_wav_format_wrappers() {
 
     let path =
         std::env::temp_dir().join(format!("runity_audio_f32_test_{}.wav", std::process::id()));
-    surround.save_wav_with(WavEncoding::Float32, &path).unwrap();
-    let loaded = AudioClip::load_wav(&path).unwrap();
+    for encoding in [WavEncoding::Float32, WavEncoding::Float64] {
+        surround.save_wav_with(encoding, &path).unwrap();
+        let loaded = AudioClip::load_wav(&path).unwrap();
+        assert_eq!((loaded.channels, loaded.channel_mask), (6, 0x3F));
+        assert!((loaded.sample(0, 2) - 0.3).abs() < 1e-6);
+    }
     let _ = std::fs::remove_file(&path);
-    assert_eq!((loaded.channels, loaded.channel_mask), (6, 0x3F));
-    assert!((loaded.sample(0, 2) - 0.3).abs() < 1e-6);
 
     // Invalid channels and zero sample rates still fail through the core encoder.
     let mut bad = AudioClip::from_mono("bad", 8_000, vec![0.0]);

@@ -1895,3 +1895,90 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     assert_eq!(wide.mix(&mut empty, 1.0 / 8_000.0), 1);
     assert_samples(&wide.take_buffer(), &[0.1, 0.2, 0.3, 0.9, 0.4, 0.5]);
 }
+
+#[test]
+fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
+    let mut samples = Vec::new();
+    for value in [0.8f32, 0.0, 0.8, 0.0] {
+        samples.extend_from_slice(&[0.1, 0.2, 0.3, value, 0.4, 0.5]);
+    }
+    let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_center_gain(0.5)
+        .with_surround_gain(0.5)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_delay_ms(2.0);
+    let expected = clip.to_stereo_with_options(options);
+    let expected_samples = &expected.samples;
+    assert_eq!(expected_samples.len(), 8);
+
+    let make_scene = || {
+        let mut scene = Scene::new("bass-management");
+        let entity = scene.create_game_object("Surround");
+        scene
+            .get_mut(entity)
+            .unwrap()
+            .add(AudioSource::new(clip.clone()));
+        scene
+    };
+    let dt = 2.0 / 1_000.0;
+
+    // Built-in engine keeps filter and delay state across mix calls.
+    let mut builtin_scene = make_scene();
+    let mut builtin = AudioEngine::new(1_000)
+        .with_channels(2)
+        .with_downmix_options(options);
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+    let mut builtin_out = builtin.take_buffer();
+    assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+    builtin_out.extend_from_slice(&builtin.take_buffer());
+    assert_eq!(builtin_out.len(), expected_samples.len());
+    for (actual, want) in builtin_out.iter().zip(expected_samples) {
+        assert!(approx(*actual, *want), "built-in {actual} vs {want}");
+    }
+    let offline_builtin = builtin
+        .render_to_buffer(&builtin_scene, 4.0 / 1_000.0)
+        .unwrap();
+    assert_eq!(offline_builtin.samples.len(), expected_samples.len());
+    for (actual, want) in offline_builtin.samples.iter().zip(expected_samples) {
+        assert!(
+            approx(*actual, *want),
+            "built-in offline {actual} vs {want}"
+        );
+    }
+
+    // Core scene bridge keeps the same state through its core mixer.
+    let mut core_scene = make_scene();
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    assert_eq!(core.mix(&mut core_scene, dt), 2);
+    let mut core_out = core.take_buffer();
+    assert_eq!(core.mix(&mut core_scene, dt), 2);
+    core_out.extend_from_slice(&core.take_buffer());
+    assert_eq!(core_out.len(), expected_samples.len());
+    for (actual, want) in core_out.iter().zip(expected_samples) {
+        assert!(approx(*actual, *want), "core {actual} vs {want}");
+    }
+    for (a, b) in core_out.iter().zip(&builtin_out) {
+        assert!(approx(*a, *b), "backend parity {a} vs {b}");
+    }
+    let offline_core = core.render_to_buffer(&core_scene, 4.0 / 1_000.0).unwrap();
+    assert_eq!(offline_core.samples.len(), expected_samples.len());
+    for (actual, want) in offline_core.samples.iter().zip(expected_samples) {
+        assert!(approx(*actual, *want), "core offline {actual} vs {want}");
+    }
+
+    // Built-in one-shots keep per-voice filter and delay state across calls too.
+    let mut one_shots = AudioEngine::new(1_000)
+        .with_channels(2)
+        .with_downmix_options(options);
+    one_shots.play_one_shot(clip, 1.0, 1.0);
+    let mut empty = Scene::new("shots");
+    assert_eq!(one_shots.mix(&mut empty, dt), 2);
+    let mut shot_out = one_shots.take_buffer();
+    assert_eq!(one_shots.mix(&mut empty, dt), 2);
+    shot_out.extend_from_slice(&one_shots.take_buffer());
+    for (actual, want) in shot_out.iter().zip(expected_samples) {
+        assert!(approx(*actual, *want), "one-shot {actual} vs {want}");
+    }
+}

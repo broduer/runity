@@ -257,4 +257,5 @@ pub struct OneShot {
     pub min_distance: f32,
     /// Distance at which spatial attenuation reaches zero, in world units.
     pub max_distance: f32,
+    pub(crate) downmix_state: Option<super::playback::DownmixVoiceState>,
 }

@@ -22,8 +22,8 @@ mod scene;
 
 pub use ::audio::{
     AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer,
-    AudioSource as CoreAudioSource, ClipHandle, DownmixOptions, NullAudioEngine, PlayState,
-    SpatialListener, WavEncoding, WavStream as CoreWavStream,
+    AudioSource as CoreAudioSource, ClipHandle, DownmixOptions, DownmixPlan, DownmixProcessor,
+    NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream as CoreWavStream,
 };
 pub use clip::{
     adsr_envelope, mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options,
