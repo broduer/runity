@@ -6,13 +6,15 @@
 //! components stay the source of truth for clip, volume, pitch, looping, play state and cursor,
 //! so the bridge can be enabled or disabled between frames without losing position.
 //!
-//! The core mixer applies volume, pitch resampling, looping, channel conversion, spatial
-//! attenuation and stereo panning. During each mix, the first active object with an
-//! [`AudioListener`](crate::audio::AudioListener) supplies the listener position and right direction, and every active scene
+//! The core mixer applies volume, pitch resampling, looping, channel conversion with
+//! channel-mask-aware multichannel downmixing, spatial attenuation and stereo panning. During
+//! each mix, the first active object with an [`AudioListener`](crate::audio::AudioListener)
+//! supplies the listener position and right direction, and every active scene
 //! [`AudioSource`] contributes its world position plus `spatial_blend`, `min_distance` and
-//! `max_distance` to the core [`SpatialListener`] and core source. The bridge does not apply
-//! mixer buses, bus effects or one-shot voices; use the built-in [`crate::audio::AudioEngine`]
-//! when those features are needed.
+//! `max_distance` to the core [`SpatialListener`] and core source. Scene sources with a
+//! `stream` handle and no clip stream WAV audio on demand through the core mixer.
+//! The bridge does not apply mixer buses, bus effects or one-shot voices; use the built-in
+//! [`crate::audio::AudioEngine`] when those features are needed.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -145,12 +147,15 @@ pub enum SceneAudioBackend {
 /// [`NullAudioEngine`]; use [`Self::with_backend`] to install another engine, then inspect it
 /// with [`Self::backend`] or [`Self::backend_mut`].
 ///
-/// The core mixer handles volume, pitch resampling, looping, mono/stereo conversion, spatial
-/// attenuation and stereo panning. Each mix reads the first active
-/// [`AudioListener`](crate::audio::AudioListener) for
-/// listener position and right direction, and each active source's world position,
-/// `spatial_blend`, `min_distance` and `max_distance` for attenuation and panning. Mixer buses
-/// and bus effects are not applied.
+/// The core mixer handles volume, pitch resampling, looping, mono/stereo conversion,
+/// channel-mask-aware multichannel downmixing, spatial attenuation and stereo panning. Each
+/// mix reads the first active [`AudioListener`](crate::audio::AudioListener) for listener
+/// position and right direction, and each active source's world position, `spatial_blend`,
+/// `min_distance` and `max_distance` for attenuation and panning. Scene sources with no clip
+/// and a `stream` [`CoreWavStream`](crate::audio::CoreWavStream) handle play on demand: only
+/// the frames the mixer requests decode, while transport commands, cursor write-back, looping,
+/// pitch and spatial fields work the same as for clips. Mixer buses and bus effects are not
+/// applied.
 pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     mixer: CoreAudioMixer,
     backend: B,
@@ -483,25 +488,24 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 };
                 if !src.started {
                     src.started = true;
-                    if src.play_on_awake && src.clip.is_some() {
+                    if src.play_on_awake && (src.clip.is_some() || src.stream.is_some()) {
                         src.playing = true;
                     }
                 }
                 if !src.playing || src.mute {
                     continue;
                 }
-                match src.clip.as_ref() {
-                    None => {
-                        src.playing = false;
-                        continue;
-                    }
-                    Some(clip) if clip.is_empty() => {
-                        src.playing = false;
+                let has_clip = src.clip.as_ref().is_some_and(|clip| !clip.is_empty());
+                let has_stream = src.clip.is_none()
+                    && src.stream.as_ref().is_some_and(|stream| !stream.is_empty());
+                if !has_clip && !has_stream {
+                    src.playing = false;
+                    if src.clip.is_some() || src.stream.is_some() {
                         src.time = 0.0;
-                        continue;
                     }
-                    Some(_) => self.voice_from_source(entity, src, position),
+                    continue;
                 }
+                self.voice_from_source(entity, src, position)
             };
             voice_entities.push(entity);
             voices.push(voice);
@@ -554,42 +558,34 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         } else {
             0.0
         };
-        let mut voice = match src.clip.as_ref().filter(|clip| !clip.is_empty()) {
-            Some(clip) => {
+        let clip = src.clip.as_ref().filter(|clip| !clip.is_empty());
+        let stream = src.stream.as_ref().filter(|stream| !stream.is_empty());
+        let (mut voice, rate) = match (clip, stream) {
+            (Some(clip), _) => {
                 let handle = self.clips.handle(entity, clip);
-                let mut voice = CoreAudioSource::new(handle);
-                voice.set_volume(src.volume);
-                voice.set_pitch(src.pitch);
-                voice.set_looping(src.looped);
-                let rate = voice
-                    .clip
-                    .as_ref()
-                    .map(|handle| handle.clip().sample_rate)
-                    .unwrap_or(0) as f64;
-                let cursor = seconds * rate;
-                if src.playing {
-                    voice.play();
-                    voice.seek_frames(cursor);
-                } else if seconds > 0.0 {
-                    // A non-playing source with a positive cursor is paused; keep the cursor so
-                    // the next play command resumes from it.
-                    voice.play();
-                    voice.pause();
-                    voice.seek_frames(cursor);
-                }
-                voice
+                let rate = handle.clip().sample_rate as f64;
+                (CoreAudioSource::new(handle), rate)
             }
-            None => {
-                let mut voice = CoreAudioSource::silent();
-                voice.set_volume(src.volume);
-                voice.set_pitch(src.pitch);
-                voice.set_looping(src.looped);
-                if src.playing {
-                    voice.play();
-                }
-                voice
-            }
+            (None, Some(stream)) => (
+                CoreAudioSource::from_stream(stream.clone()),
+                stream.sample_rate() as f64,
+            ),
+            (None, None) => (CoreAudioSource::silent(), 0.0),
         };
+        voice.set_volume(src.volume);
+        voice.set_pitch(src.pitch);
+        voice.set_looping(src.looped);
+        let cursor = seconds * rate;
+        if src.playing {
+            voice.play();
+            voice.seek_frames(cursor);
+        } else if seconds > 0.0 && rate > 0.0 {
+            // A non-playing source with a positive cursor is paused; keep the cursor so
+            // the next play command resumes from it.
+            voice.play();
+            voice.pause();
+            voice.seek_frames(cursor);
+        }
         voice.set_position([position.x, position.y, position.z]);
         voice.set_spatial(src.spatial_blend, src.min_distance, src.max_distance);
         voice

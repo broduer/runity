@@ -7,7 +7,9 @@
 //! offers a scene-driven playback path through the `audio` crate's [`CoreAudioSource`],
 //! [`CoreAudioEngine`] trait and [`CoreAudioMixer`], including spatial attenuation and stereo
 //! panning from the active [`AudioListener`] and scene spatial fields. [`CoreWavStream`]
-//! re-exports the core progressive WAV stream handle for direct on-demand playback. ECS systems control
+//! re-exports the core progressive WAV stream handle for direct on-demand playback; scene
+//! [`AudioSource`] components with a stream play on demand through [`SceneAudioEngine`].
+//! ECS systems control
 //! linked scene [`AudioSource`] components through [`AudioCommands`], which
 //! [`Engine::update`](crate::engine::Engine::update) routes through the active
 //! [`SceneAudioBackend`] after each ECS stage.

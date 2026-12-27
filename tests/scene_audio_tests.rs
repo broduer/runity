@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use runity::audio::{
     AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource, CoreAudioClip,
-    CoreAudioEngine, CoreAudioSource, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
+    CoreAudioEngine, CoreAudioSource, CoreWavStream, NullAudioEngine, SceneAudioBackend,
+    SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
 use runity::ecs::{
@@ -1325,6 +1326,149 @@ fn scene_core_spatial_mix_matches_builtin_backend() {
             );
         }
     }
+}
+
+#[test]
+fn scene_streaming_source_plays_pauses_and_renders_offline() {
+    let wav = CoreAudioClip::mono(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let mut scene = Scene::new("core-stream");
+    let entity = scene.create_game_object("Stream");
+    scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::from_stream(stream.clone()).with_looping(true));
+    assert_eq!(stream.decoded_frames(), 0);
+
+    let mut engine = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(stream.decoded_frames(), 4, "only mixed frames decode");
+    let src = source(&scene, entity);
+    assert!(src.playing);
+    assert!(approx(src.time, 4.0 / 8_000.0));
+
+    // Pause keeps the cursor and decodes nothing while paused.
+    assert!(engine.pause(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
+    assert_eq!(stream.decoded_frames(), 4);
+    assert!(approx(source(&scene, entity).time, 4.0 / 8_000.0));
+
+    // Play resumes from the cursor and loops over the end.
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 6.0 / 8_000.0), 6);
+    assert_samples(&engine.take_buffer(), &[0.5, 0.6, 0.7, 0.8, 0.1, 0.2]);
+    // The scene cursor round-trips through an f32 time in seconds, so one boundary frame can
+    // decode its interpolated neighbor; the work stays proportional to the mixed frames.
+    let decoded = stream.decoded_frames();
+    assert!((10..=12).contains(&decoded), "decoded {decoded} frames");
+    assert!(approx(source(&scene, entity).time, 2.0 / 8_000.0));
+
+    // Offline rendering reads the stream from the start and leaves scene state alone.
+    let before = source(&scene, entity).time;
+    let rendered = engine.render_to_buffer(&scene, 4.0 / 8_000.0).unwrap();
+    assert_samples(&rendered.samples, &[0.1, 0.2, 0.3, 0.4]);
+    assert!(approx(source(&scene, entity).time, before));
+
+    // Clip and stream voices sum through the core mixer.
+    let clip_entity = scene.create_game_object("Clip");
+    scene.get_mut(clip_entity).unwrap().add(
+        AudioSource::new(AudioClip::from_mono("clip", 8_000, vec![0.05; 8]))
+            .with_looping(true)
+            .with_play_on_awake(false),
+    );
+    assert!(engine.play(&mut scene, clip_entity));
+    assert!(engine.stop(&mut scene, entity));
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&engine.take_buffer(), &[0.15, 0.25]);
+
+    // Stop rewinds the stream and play restarts from frame zero.
+    assert!(engine.stop(&mut scene, entity));
+    assert_eq!(source(&scene, entity).time, 0.0);
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.15]);
+}
+
+#[test]
+fn scene_streaming_source_finishes_and_handles_empty_and_invalid_media() {
+    let wav = CoreAudioClip::mono(vec![0.2, 0.4], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let mut scene = Scene::new("core-stream-finish");
+    let entity = scene.create_game_object("Short");
+    scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::from_stream(stream.clone()));
+
+    let mut engine = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(engine.mix(&mut scene, 4.0 / 8_000.0), 4);
+    assert_samples(&engine.take_buffer(), &[0.2, 0.4, 0.0, 0.0]);
+    let src = source(&scene, entity);
+    assert!(!src.playing, "non-looping stream finishes");
+    assert_eq!(src.time, 0.0);
+    assert_eq!(stream.decoded_frames(), 2);
+
+    // Play restarts a finished stream from frame zero.
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.2]);
+    assert!(source(&scene, entity).playing);
+    assert!(engine.stop(&mut scene, entity));
+
+    // An empty stream stops without decoding.
+    let empty_wav = CoreAudioClip::mono(Vec::new(), 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let empty = CoreWavStream::from_wav_bytes(&empty_wav).unwrap();
+    let empty_entity = scene.create_game_object("Empty");
+    scene
+        .get_mut(empty_entity)
+        .unwrap()
+        .add(AudioSource::from_stream(empty.clone()));
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
+    let src = source(&scene, empty_entity);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+    assert_eq!(empty.decoded_frames(), 0);
+
+    // set_stream clears any clip and resets runtime playback state.
+    let switch_entity = scene.create_game_object("Switch");
+    let mut switched = AudioSource::new(AudioClip::from_mono("clip", 8_000, vec![0.5; 8]));
+    switched.play();
+    switched.set_stream(Some(stream.clone()));
+    assert!(switched.clip.is_none());
+    assert!(!switched.playing);
+    assert!(!switched.started);
+    assert_eq!(switched.time, 0.0);
+    assert_eq!(switched.stream.as_ref(), Some(&stream));
+    scene.get_mut(switch_entity).unwrap().add(switched);
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.2]);
+
+    let mut resumed = AudioSource::default().with_stream(stream.clone());
+    assert!(resumed.stream.is_some());
+    assert!(resumed.clip.is_none());
+    resumed.resume();
+    assert!(resumed.playing);
+
+    // The built-in backend ignores stream-only sources and leaves them silent.
+    let mut builtin = AudioEngine::new(8_000).with_channels(1);
+    let builtin_entity = scene.create_game_object("BuiltinStream");
+    scene
+        .get_mut(builtin_entity)
+        .unwrap()
+        .add(AudioSource::from_stream(stream.clone()).with_looping(true));
+    builtin.mix(&mut scene, 2.0 / 8_000.0);
+    assert_samples(&builtin.take_buffer(), &[0.0, 0.0]);
+    assert!(!source(&scene, builtin_entity).playing);
 }
 
 #[test]

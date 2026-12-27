@@ -5,13 +5,24 @@ use serde::{Deserialize, Serialize};
 use crate::math::Vec3;
 
 use crate::audio::clip::AudioClip;
+use crate::audio::CoreWavStream;
 
 /// An audio source attached to a GameObject. The clip is embedded so scenes remain
 /// self-contained and serializable.
+///
+/// A source can also carry a streaming `CoreWavStream` handle in `stream`. `clip` takes
+/// precedence when both are set. Stream sources play on demand through
+/// [`SceneAudioEngine`](crate::audio::SceneAudioEngine); the built-in
+/// [`AudioEngine`](crate::audio::AudioEngine) backend leaves them silent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AudioSource {
-    /// Clip played by this source; `None` renders nothing.
+    /// Clip played by this source; `None` renders nothing (or plays `stream` through the core
+    /// scene bridge).
     pub clip: Option<AudioClip>,
+    /// Optional streaming WAV source (runtime-only, not serialized). `clip` takes precedence
+    /// when both are set. Streams decode frames on demand through the core scene bridge.
+    #[serde(skip)]
+    pub stream: Option<CoreWavStream>,
     /// Linear volume (`1.0` is unity).
     pub volume: f32,
     /// Playback speed multiplier (also shifts pitch).
@@ -45,6 +56,7 @@ impl Default for AudioSource {
     fn default() -> Self {
         Self {
             clip: None,
+            stream: None,
             volume: 1.0,
             pitch: 1.0,
             looped: false,
@@ -68,6 +80,31 @@ impl AudioSource {
             clip: Some(clip),
             ..Self::default()
         }
+    }
+
+    /// Creates a source that streams `stream` through the core scene bridge with default
+    /// settings.
+    pub fn from_stream(stream: CoreWavStream) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the streaming source, clears any in-memory clip, and resets playback state.
+    pub fn set_stream(&mut self, stream: Option<CoreWavStream>) {
+        self.clip = None;
+        self.stream = stream;
+        self.playing = false;
+        self.started = false;
+        self.time = 0.0;
+    }
+
+    /// Sets the streaming source, clears any in-memory clip, and returns the source for
+    /// chaining.
+    pub fn with_stream(mut self, stream: CoreWavStream) -> Self {
+        self.set_stream(Some(stream));
+        self
     }
 
     /// Sets the linear volume (`1.0` is unity; rendering clamps it to `0.0..=8.0`).
@@ -126,7 +163,7 @@ impl AudioSource {
 
     /// Resumes playback from the paused position.
     pub fn resume(&mut self) {
-        if self.clip.is_some() {
+        if self.clip.is_some() || self.stream.is_some() {
             self.playing = true;
         }
         self.started = true;
