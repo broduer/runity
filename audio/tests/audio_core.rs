@@ -2064,6 +2064,62 @@ fn lfe_lowpass_delay_and_chunk_consistency() {
     for (a, b) in single.iter().zip(&streamed) {
         assert!((a - b).abs() < 1e-4, "streamed mix {a} vs {b}");
     }
+
+    // A looping clip that wraps to frame zero still resets on stop and play because the
+    // playback epoch changes even when the cursor matches the saved expected position.
+    let mut loop_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut loop_source = AudioSource::new(clip.clone());
+    loop_source.set_looping(true);
+    loop_source.play();
+    let looped = loop_mixer.mix(std::slice::from_mut(&mut loop_source), 4);
+    assert_eq!(loop_source.cursor_frames(), 0.0);
+    loop_source.stop();
+    loop_source.play();
+    let looped_restart = loop_mixer.mix(std::slice::from_mut(&mut loop_source), 4);
+    for (a, b) in looped.iter().zip(&looped_restart) {
+        assert!((a - b).abs() < 1e-5, "looped restart {a} vs {b}");
+    }
+
+    // Stable voice keys keep state when the source slice is reordered or rebuilt.
+    let mut key_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut keyed = AudioSource::new(clip.clone()).with_voice_key(42);
+    keyed.play();
+    let first_half = key_mixer.mix(std::slice::from_mut(&mut keyed), 2);
+    let mut other = AudioSource::silent().with_voice_key(99);
+    other.play();
+    let mut rebuilt = [other, keyed];
+    let second_half = key_mixer.mix(&mut rebuilt, 2);
+    let combined: Vec<f32> = first_half
+        .iter()
+        .chain(second_half.iter())
+        .copied()
+        .collect();
+    for (a, b) in single.iter().zip(&combined) {
+        assert!((a - b).abs() < 1e-5, "keyed mix {a} vs {b}");
+    }
+    let mut clear_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut clear_source = AudioSource::new(clip.clone()).with_voice_key(42);
+    clear_source.play();
+    clear_mixer.mix(std::slice::from_mut(&mut clear_source), 2);
+    assert!(clear_mixer.clear_voice_state(42));
+    assert!(!clear_mixer.clear_voice_state(42));
+
+    // A layout with only low-frequency channels returns the processed average and ignores
+    // lfe_gain; the initial delay makes the first frame silent.
+    let lfe_only = AudioClip::new(vec![0.8, 0.0, 0.8, 0.0], 1_000, 1).with_channel_mask(0x8);
+    let ungained = lfe_only.to_stereo_with_options(options.with_lfe_gain(0.0));
+    let gained = lfe_only.to_stereo_with_options(options);
+    for (a, b) in ungained.samples.iter().zip(&gained.samples) {
+        assert!((a - b).abs() < 1e-6);
+    }
+    for frame in 0..4 {
+        for channel in 0..2 {
+            assert!(
+                (gained.sample(frame, channel) - expected[frame]).abs() < 1e-5,
+                "lfe-only frame {frame} channel {channel}"
+            );
+        }
+    }
 }
 
 #[test]

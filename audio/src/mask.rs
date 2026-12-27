@@ -368,58 +368,18 @@ impl DownmixPlan {
 
     fn sample_masked(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
         let options = self.options;
-        let mut left_sum = 0.0f32;
-        let mut left_count = 0usize;
-        let mut right_sum = 0.0f32;
-        let mut right_count = 0usize;
-        let mut center_sum = 0.0f32;
-        let mut center_count = 0usize;
-        let mut lfe_sum = 0.0f32;
-        let mut lfe_count = 0usize;
-        for (index, &sample) in frame.iter().enumerate() {
-            let trim = options.speaker_gains[self.bits[index] as usize];
-            match self.sides[index] {
-                SpeakerSide::Left => {
-                    left_sum += sample * options.left_gain * trim;
-                    left_count += 1;
-                }
-                SpeakerSide::Right => {
-                    right_sum += sample * options.right_gain * trim;
-                    right_count += 1;
-                }
-                SpeakerSide::Center => {
-                    center_sum += sample * options.center_gain * trim;
-                    center_count += 1;
-                }
-                SpeakerSide::LowFrequency => {
-                    lfe_sum += sample * trim;
-                    lfe_count += 1;
-                }
-            }
+        let sums = MaskedSums::gather(&self.sides, &self.bits, options, frame);
+        if sums.non_lfe_count() == 0 {
+            return sums.lfe_average();
         }
-        let non_lfe_sum = left_sum + right_sum + center_sum;
-        let non_lfe_count = left_count + right_count + center_count;
-        let lfe_average = if lfe_count > 0 {
-            lfe_sum / lfe_count as f32
-        } else {
-            0.0
-        };
-        if non_lfe_count == 0 {
-            return lfe_average;
-        }
-        let lfe_mix = options.lfe_gain * lfe_average;
-        let full_average = non_lfe_sum / non_lfe_count as f32 + lfe_mix;
+        let lfe_mix = options.lfe_gain * sums.lfe_average();
+        let full_average = sums.full_average(lfe_mix);
         if output_channels <= 1 {
             return full_average;
         }
         let side = output_channel.min(1);
-        let (side_sum, side_count) = if side == 0 {
-            (left_sum + center_sum, left_count + center_count)
-        } else {
-            (right_sum + center_sum, right_count + center_count)
-        };
-        if side_count > 0 {
-            side_sum / side_count as f32 + lfe_mix
+        if sums.side_count(side) > 0 {
+            sums.side_average(side, lfe_mix)
         } else {
             full_average
         }
@@ -438,7 +398,8 @@ impl DownmixPlan {
 /// frame. Filter and delay start silent; call [`DownmixProcessor::reset`] to clear them.
 /// Positional folds (unspecified or invalid masks) ignore options and do not use the time
 /// state. A layout with only low-frequency channels returns the processed low-frequency
-/// average so it does not fall silent.
+/// average (ignoring `lfe_gain`), so a positive delay can produce leading silence but the
+/// layout does not mix away.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownmixProcessor {
     plan: DownmixPlan,
@@ -535,65 +496,30 @@ impl DownmixProcessor {
             return;
         }
         let options = self.plan.options();
-        let mut left_sum = 0.0f32;
-        let mut left_count = 0usize;
-        let mut right_sum = 0.0f32;
-        let mut right_count = 0usize;
-        let mut center_sum = 0.0f32;
-        let mut center_count = 0usize;
-        let mut lfe_sum = 0.0f32;
-        let mut lfe_count = 0usize;
-        for (index, &sample) in frame.iter().enumerate() {
-            let trim = options.speaker_gains[self.plan.bits[index] as usize];
-            match self.plan.sides[index] {
-                SpeakerSide::Left => {
-                    left_sum += sample * options.left_gain * trim;
-                    left_count += 1;
-                }
-                SpeakerSide::Right => {
-                    right_sum += sample * options.right_gain * trim;
-                    right_count += 1;
-                }
-                SpeakerSide::Center => {
-                    center_sum += sample * options.center_gain * trim;
-                    center_count += 1;
-                }
-                SpeakerSide::LowFrequency => {
-                    lfe_sum += sample * trim;
-                    lfe_count += 1;
-                }
-            }
-        }
-        let non_lfe_sum = left_sum + right_sum + center_sum;
-        let non_lfe_count = left_count + right_count + center_count;
-        let lfe_average = if lfe_count > 0 {
-            lfe_sum / lfe_count as f32
+        let sums = MaskedSums::gather(&self.plan.sides, &self.plan.bits, options, frame);
+        let processed_lfe = if sums.lfe_count > 0 {
+            self.process_lfe(sums.lfe_average())
         } else {
             0.0
         };
-        let processed_lfe = if lfe_count > 0 {
-            self.process_lfe(lfe_average)
-        } else {
-            0.0
-        };
-        if non_lfe_count == 0 {
+        if sums.non_lfe_count() == 0 {
             for slot in output.iter_mut().take(count) {
                 *slot = processed_lfe;
             }
             return;
         }
         let lfe_mix = options.lfe_gain * processed_lfe;
-        let full_average = non_lfe_sum / non_lfe_count as f32 + lfe_mix;
+        let full_average = sums.full_average(lfe_mix);
         let (left_value, right_value) = if output_channels <= 1 {
             (full_average, full_average)
         } else {
-            let left = if left_count + center_count > 0 {
-                (left_sum + center_sum) / (left_count + center_count) as f32 + lfe_mix
+            let left = if sums.side_count(0) > 0 {
+                sums.side_average(0, lfe_mix)
             } else {
                 full_average
             };
-            let right = if right_count + center_count > 0 {
-                (right_sum + center_sum) / (right_count + center_count) as f32 + lfe_mix
+            let right = if sums.side_count(1) > 0 {
+                sums.side_average(1, lfe_mix)
             } else {
                 full_average
             };
@@ -631,6 +557,88 @@ impl DownmixProcessor {
     /// Returns `true` when the plan routes channels by speaker mask.
     pub fn is_masked(&self) -> bool {
         self.plan.is_masked()
+    }
+}
+
+/// Speaker-weighted sums and counts for one masked frame, shared by the stateless plan fold
+/// and the stateful processor fold.
+struct MaskedSums {
+    left_sum: f32,
+    right_sum: f32,
+    center_sum: f32,
+    left_count: usize,
+    right_count: usize,
+    center_count: usize,
+    lfe_sum: f32,
+    lfe_count: usize,
+}
+
+impl MaskedSums {
+    fn gather(sides: &[SpeakerSide], bits: &[u8], options: DownmixOptions, frame: &[f32]) -> Self {
+        let mut sums = Self {
+            left_sum: 0.0,
+            right_sum: 0.0,
+            center_sum: 0.0,
+            left_count: 0,
+            right_count: 0,
+            center_count: 0,
+            lfe_sum: 0.0,
+            lfe_count: 0,
+        };
+        for (index, &sample) in frame.iter().enumerate() {
+            let trim = options.speaker_gains[bits[index] as usize];
+            match sides[index] {
+                SpeakerSide::Left => {
+                    sums.left_sum += sample * options.left_gain * trim;
+                    sums.left_count += 1;
+                }
+                SpeakerSide::Right => {
+                    sums.right_sum += sample * options.right_gain * trim;
+                    sums.right_count += 1;
+                }
+                SpeakerSide::Center => {
+                    sums.center_sum += sample * options.center_gain * trim;
+                    sums.center_count += 1;
+                }
+                SpeakerSide::LowFrequency => {
+                    sums.lfe_sum += sample * trim;
+                    sums.lfe_count += 1;
+                }
+            }
+        }
+        sums
+    }
+
+    fn non_lfe_count(&self) -> usize {
+        self.left_count + self.right_count + self.center_count
+    }
+
+    fn lfe_average(&self) -> f32 {
+        if self.lfe_count > 0 {
+            self.lfe_sum / self.lfe_count as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn full_average(&self, lfe_mix: f32) -> f32 {
+        (self.left_sum + self.right_sum + self.center_sum) / self.non_lfe_count() as f32 + lfe_mix
+    }
+
+    fn side_count(&self, side: usize) -> usize {
+        if side == 0 {
+            self.left_count + self.center_count
+        } else {
+            self.right_count + self.center_count
+        }
+    }
+
+    fn side_average(&self, side: usize, lfe_mix: f32) -> f32 {
+        if side == 0 {
+            (self.left_sum + self.center_sum) / self.side_count(0) as f32 + lfe_mix
+        } else {
+            (self.right_sum + self.center_sum) / self.side_count(1) as f32 + lfe_mix
+        }
     }
 }
 

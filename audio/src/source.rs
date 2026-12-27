@@ -52,6 +52,8 @@ pub struct AudioSource {
     pub play_state: PlayState,
     stream: Option<WavStream>,
     cursor_frames: f64,
+    voice_key: Option<u64>,
+    playback_epoch: u64,
 }
 
 impl Default for AudioSource {
@@ -68,6 +70,8 @@ impl Default for AudioSource {
             play_state: PlayState::Stopped,
             stream: None,
             cursor_frames: 0.0,
+            voice_key: None,
+            playback_epoch: 0,
         }
     }
 }
@@ -103,6 +107,7 @@ impl AudioSource {
         self.stream = None;
         self.cursor_frames = 0.0;
         self.play_state = PlayState::Stopped;
+        self.restart_epoch();
     }
 
     /// Replaces the streaming source, clears any in-memory clip, and resets playback to the
@@ -112,6 +117,7 @@ impl AudioSource {
         self.stream = stream;
         self.cursor_frames = 0.0;
         self.play_state = PlayState::Stopped;
+        self.restart_epoch();
     }
 
     /// Returns the streaming source handle, if one is set.
@@ -221,6 +227,7 @@ impl AudioSource {
             PlayState::Stopped => {
                 self.cursor_frames = 0.0;
                 self.play_state = PlayState::Playing;
+                self.restart_epoch();
             }
             PlayState::Playing => {}
         }
@@ -237,6 +244,7 @@ impl AudioSource {
     pub fn stop(&mut self) {
         self.play_state = PlayState::Stopped;
         self.cursor_frames = 0.0;
+        self.restart_epoch();
     }
 
     /// Returns the current playback state.
@@ -288,10 +296,38 @@ impl AudioSource {
     /// Negative or non-finite values become zero. Looping sources wrap inside the mixer.
     pub fn seek_frames(&mut self, frames: f64) {
         self.cursor_frames = sanitize_cursor(frames);
+        self.restart_epoch();
+    }
+
+    /// Sets a stable mixer voice key used to keep per-voice low-frequency filter and delay
+    /// state across reordered or rebuilt sources, and returns the source.
+    ///
+    /// `None` (the default) keys mixer state by the source's position in the mixer slice.
+    pub fn with_voice_key(mut self, key: u64) -> Self {
+        self.voice_key = Some(key);
+        self
+    }
+
+    /// Replaces or clears the stable mixer voice key.
+    pub fn set_voice_key(&mut self, key: Option<u64>) {
+        self.voice_key = key;
+    }
+
+    /// Returns the stable mixer voice key, if one is set.
+    pub fn voice_key(&self) -> Option<u64> {
+        self.voice_key
     }
 
     pub(crate) fn set_cursor_frames(&mut self, frames: f64) {
         self.cursor_frames = frames;
+    }
+
+    pub(crate) fn playback_epoch(&self) -> u64 {
+        self.playback_epoch
+    }
+
+    fn restart_epoch(&mut self) {
+        self.playback_epoch = self.playback_epoch.wrapping_add(1);
     }
 
     pub(crate) fn cloned_stream(&self) -> Option<WavStream> {

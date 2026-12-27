@@ -1,6 +1,8 @@
 //! Offline mixer that sums playing sources into one clipped buffer, with optional spatial
 //! attenuation and stereo panning.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::clip::AudioClip;
 use crate::mask::{DownmixOptions, DownmixProcessor};
 use crate::source::{AudioSource, PlayState};
@@ -25,10 +27,12 @@ use crate::stream::WavStream;
 /// output and odd channels for the right output. [`AudioMixer::with_downmix_options`] and
 /// [`AudioMixer::set_downmix_options`] adjust per-speaker gains, bit trims, the low-frequency
 /// mix-in level, low-frequency low-pass crossover and delay for masked folds. The mixer keeps
-/// per-voice low-frequency filter and delay state across calls while the source index, media
-/// identity, sample rate, options and expected playback cursor match. Sources can hold either
-/// an in-memory clip or a [`WavStream`]; streaming sources decode only the frames the mixer
-/// requests.
+/// per-voice low-frequency filter and delay state across calls while the voice key (or slice
+/// position when no key is set), media identity, output format, options, playback epoch and
+/// expected cursor match. [`AudioSource::with_voice_key`] gives a voice a stable key so state
+/// survives reordering or rebuilt source lists; Stopped sources, stops, seeks, media changes
+/// and missing tagged voices reset their state. Sources can hold either an in-memory clip or a
+/// [`WavStream`]; streaming sources decode only the frames the mixer requests.
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
@@ -44,7 +48,7 @@ pub struct AudioMixer {
     pub channels: u16,
     /// Speaker gains, bit trims and low-frequency handling for masked folds.
     pub downmix: DownmixOptions,
-    voice_states: Vec<Option<VoiceDownmixState>>,
+    voice_states: BTreeMap<VoiceKey, VoiceDownmixState>,
 }
 
 impl Default for AudioMixer {
@@ -62,7 +66,7 @@ impl AudioMixer {
             sample_rate: sample_rate.max(1),
             channels: channels.clamp(1, 2),
             downmix: DownmixOptions::default(),
-            voice_states: Vec::new(),
+            voice_states: BTreeMap::new(),
         }
     }
 
@@ -82,6 +86,14 @@ impl AudioMixer {
     /// Returns the downmix options used by this mixer.
     pub fn downmix_options(&self) -> DownmixOptions {
         self.downmix
+    }
+
+    /// Removes stored low-frequency filter and delay state for a stable voice key set with
+    /// [`AudioSource::with_voice_key`] or [`AudioSource::set_voice_key`].
+    ///
+    /// Returns `true` when state existed.
+    pub fn clear_voice_state(&mut self, key: u64) -> bool {
+        self.voice_states.remove(&VoiceKey::Tag(key)).is_some()
     }
 
     /// Renders `frames` output frames and returns an interleaved buffer of
@@ -168,19 +180,23 @@ impl AudioMixer {
         let channels = self.channels as usize;
         let frames = output.len() / channels;
         output.fill(0.0);
-        if self.voice_states.len() != sources.len() {
-            self.voice_states.resize_with(sources.len(), || None);
-        }
         let output_rate = self.sample_rate;
         let options = self.downmix;
+        let mut seen_keys = BTreeSet::new();
         for (index, source) in sources.iter_mut().enumerate() {
+            let key = source
+                .voice_key()
+                .map(VoiceKey::Tag)
+                .unwrap_or(VoiceKey::Slot(index));
+            seen_keys.insert(key);
             if source.play_state == PlayState::Stopped {
-                self.voice_states[index] = None;
+                self.voice_states.remove(&key);
                 continue;
             }
             if source.play_state != PlayState::Playing {
                 continue;
             }
+            let mut state = self.voice_states.remove(&key);
             if let Some(handle) = source.clip.clone() {
                 let clip = handle.clip();
                 mix_source(
@@ -192,7 +208,7 @@ impl AudioMixer {
                     output_rate,
                     listener,
                     options,
-                    &mut self.voice_states[index],
+                    &mut state,
                 );
             } else if let Some(stream) = source.cloned_stream() {
                 mix_source(
@@ -204,12 +220,16 @@ impl AudioMixer {
                     output_rate,
                     listener,
                     options,
-                    &mut self.voice_states[index],
+                    &mut state,
                 );
             } else {
-                self.voice_states[index] = None;
+                state = None;
+            }
+            if let Some(state) = state {
+                self.voice_states.insert(key, state);
             }
         }
+        self.voice_states.retain(|key, _| seen_keys.contains(key));
         for sample in output.iter_mut() {
             *sample = if sample.is_finite() {
                 sample.clamp(-1.0, 1.0)
@@ -228,6 +248,12 @@ pub fn mix_sources(
     frames: usize,
 ) -> Vec<f32> {
     AudioMixer::new(sample_rate, channels).mix(sources, frames)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VoiceKey {
+    Tag(u64),
+    Slot(usize),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -251,9 +277,8 @@ enum MediaKey {
 #[derive(Clone, Debug, PartialEq)]
 struct VoiceDownmixState {
     media: MediaKey,
-    sample_rate: u32,
     output_channels: usize,
-    options: DownmixOptions,
+    epoch: u64,
     expected_cursor: f64,
     processor: DownmixProcessor,
 }
@@ -371,13 +396,19 @@ fn mix_source(
         cursor = cursor.rem_euclid(media_frames_f);
     }
     let options = options.sanitized();
+    let epoch = source.playback_epoch();
     let mut processor = match state.take() {
         Some(existing)
             if existing.media == media_key
-                && existing.sample_rate == output_rate
                 && existing.output_channels == output_channels
-                && existing.options == options
-                && cursor_matches(existing.expected_cursor, cursor) =>
+                && existing.epoch == epoch
+                && cursor_matches(existing.expected_cursor, cursor)
+                && existing.processor.matches(
+                    media.channel_mask(),
+                    media.channels(),
+                    output_rate,
+                    options,
+                ) =>
         {
             existing.processor
         }
@@ -441,9 +472,8 @@ fn mix_source(
     source.set_cursor_frames(cursor);
     *state = Some(VoiceDownmixState {
         media: media_key,
-        sample_rate: output_rate,
         output_channels,
-        options,
+        epoch,
         expected_cursor: cursor,
         processor,
     });
