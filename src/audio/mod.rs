@@ -22,10 +22,13 @@ mod scene;
 
 pub use ::audio::{
     AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer,
-    AudioSource as CoreAudioSource, ClipHandle, NullAudioEngine, PlayState, SpatialListener,
-    WavStream as CoreWavStream,
+    AudioSource as CoreAudioSource, ClipHandle, DownmixOptions, NullAudioEngine, PlayState,
+    SpatialListener, WavEncoding, WavStream as CoreWavStream,
 };
-pub use clip::{adsr_envelope, mix_clips, AudioClip, Waveform};
+pub use clip::{
+    adsr_envelope, mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options,
+    AudioClip, Waveform,
+};
 pub use commands::AudioCommands;
 pub use mixer::{
     db_to_linear, linear_to_db, process_bus, AudioMixer, BusEffect, BusState, MixerBus,

@@ -21,6 +21,7 @@ pub(super) struct PlaybackParams {
     pub(super) spatial_blend: f32,
     pub(super) min_distance: f32,
     pub(super) max_distance: f32,
+    pub(super) downmix: ::audio::DownmixOptions,
 }
 
 fn vec_to_array(value: Vec3) -> [f32; 3] {
@@ -96,8 +97,9 @@ pub(super) fn render_clip_into(
     let src_rate = clip.sample_rate as f64;
     let frames_f = src_frames as f64;
     let step = pitch as f64 * src_rate / sr as f64;
-    let downmix =
-        (out_channels <= 2).then(|| ::audio::DownmixPlan::new(clip.channel_mask, src_channels));
+    let downmix = (out_channels <= 2).then(|| {
+        ::audio::DownmixPlan::with_options(clip.channel_mask, src_channels, params.downmix)
+    });
     let mut frame = vec![0.0f32; src_channels];
     let mut cursor = start as f64 * src_rate;
     if params.looping {

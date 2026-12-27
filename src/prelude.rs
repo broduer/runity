@@ -25,8 +25,8 @@ pub use crate::assets::{
     load_obj, Asset, AssetBundle, AssetDatabase, AssetId, ExternalMesh, ObjModel, ProjectSettings,
 };
 pub use crate::audio::{
-    AudioClip, AudioCommands, AudioEngine, AudioListener, AudioMixer, AudioSource,
-    SceneAudioBackend, SceneAudioEngine, SpatialListener,
+    AudioClip, AudioCommands, AudioEngine, AudioListener, AudioMixer, AudioSource, DownmixOptions,
+    SceneAudioBackend, SceneAudioEngine, SpatialListener, WavEncoding,
 };
 pub use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, KeyCode, MouseButton,

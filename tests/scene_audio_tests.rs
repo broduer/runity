@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use runity::audio::{
     AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource, CoreAudioClip,
-    CoreAudioEngine, CoreAudioSource, CoreWavStream, NullAudioEngine, SceneAudioBackend,
-    SceneAudioEngine,
+    CoreAudioEngine, CoreAudioSource, CoreWavStream, DownmixOptions, NullAudioEngine,
+    SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
 use runity::ecs::{
@@ -1774,4 +1774,74 @@ fn builtin_and_core_backends_fold_masked_resampled_clips_identically() {
             assert!(approx(core_src.time, 0.0), "looped cursor wraps to zero");
         }
     }
+}
+
+#[test]
+fn downmix_options_apply_on_both_backends_and_offline_renders() {
+    let clip = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+        .with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let left = (0.1 + 0.15 + 0.4) / 3.0 + 0.45;
+    let right = (0.2 + 0.15 + 0.5) / 3.0 + 0.45;
+    let mono = 0.72;
+
+    for channels in [1u16, 2u16] {
+        let make = || {
+            let mut scene = Scene::new("downmix-options");
+            let entity = scene.create_game_object("Surround");
+            scene
+                .get_mut(entity)
+                .unwrap()
+                .add(AudioSource::new(clip.clone()).with_looping(true));
+            scene
+        };
+        let expected = if channels == 2 {
+            vec![left, right]
+        } else {
+            vec![mono]
+        };
+        let default = if channels == 2 {
+            vec![(0.1 + 0.3 + 0.4) / 3.0, (0.2 + 0.3 + 0.5) / 3.0]
+        } else {
+            vec![0.3]
+        };
+
+        let mut builtin_scene = make();
+        let mut builtin = AudioEngine::new(8_000)
+            .with_channels(channels)
+            .with_downmix_options(options);
+        assert_eq!(builtin.downmix_options(), options.sanitized());
+        assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 8_000.0), 1);
+        assert_samples(&builtin.take_buffer(), &expected);
+        let rendered = builtin
+            .render_to_buffer(&builtin_scene, 1.0 / 8_000.0)
+            .unwrap();
+        assert_samples(&rendered.samples, &expected);
+        builtin.set_downmix_options(DownmixOptions::default());
+        assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 8_000.0), 1);
+        assert_samples(&builtin.take_buffer(), &default);
+
+        let mut core_scene = make();
+        let mut core = SceneAudioEngine::new(8_000, channels).with_downmix_options(options);
+        assert_eq!(core.downmix_options(), options.sanitized());
+        assert_eq!(core.mix(&mut core_scene, 1.0 / 8_000.0), 1);
+        assert_samples(&core.take_buffer(), &expected);
+        let rendered = core.render_to_buffer(&core_scene, 1.0 / 8_000.0).unwrap();
+        assert_samples(&rendered.samples, &expected);
+        core.set_downmix_options(DownmixOptions::default());
+        assert_eq!(core.mix(&mut core_scene, 1.0 / 8_000.0), 1);
+        assert_samples(&core.take_buffer(), &default);
+    }
+
+    let bad = DownmixOptions::new()
+        .with_left_gain(-2.0)
+        .with_lfe_gain(f32::NAN);
+    let builtin = AudioEngine::new(8_000).with_downmix_options(bad);
+    assert_eq!(builtin.downmix_options().left_gain, 0.0);
+    assert_eq!(builtin.downmix_options().lfe_gain, 0.0);
+    let core = SceneAudioEngine::new(8_000, 2).with_downmix_options(bad);
+    assert_eq!(core.downmix_options().left_gain, 0.0);
+    assert_eq!(core.downmix_options().lfe_gain, 0.0);
 }

@@ -1,7 +1,10 @@
 //! Audio runtime tests.
 
 use super::*;
-use crate::audio::mix_clips;
+use crate::audio::{
+    mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options, DownmixOptions,
+    WavEncoding,
+};
 
 #[test]
 fn tone_generators_have_expected_bounds_and_shape() {
@@ -371,4 +374,211 @@ fn mix_clips_maps_speaker_layouts_and_validates_widest_mask() {
         (mixed.sample(3, 0) - 1.0).abs() < 1e-4,
         "clamped to the last frame"
     );
+}
+
+#[test]
+fn mix_clips_to_renders_explicit_target_layouts() {
+    let surround = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+        .with_channel_mask(0x3F);
+    let stereo = mix_clips_to(std::slice::from_ref(&surround), 2, 0x3);
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.channel_mask, 0x3);
+    assert!((stereo.sample(0, 0) - (0.1 + 0.3 + 0.4) / 3.0).abs() < 1e-4);
+    assert!((stereo.sample(0, 1) - (0.2 + 0.3 + 0.5) / 3.0).abs() < 1e-4);
+
+    let mono = mix_clips_to(&[surround.clone()], 1, 0x4);
+    assert_eq!(mono.channels, 1);
+    assert_eq!(mono.channel_mask, 0x4);
+    assert!((mono.sample(0, 0) - 0.3).abs() < 1e-4);
+
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let bass = mix_clips_to_with_options(&[surround.clone()], 2, 0x3, options);
+    assert!((bass.sample(0, 0) - ((0.1 + 0.15 + 0.4) / 3.0 + 0.45)).abs() < 1e-4);
+    assert!((bass.sample(0, 1) - ((0.2 + 0.15 + 0.5) / 3.0 + 0.45)).abs() < 1e-4);
+
+    // Options affect masked mono/stereo folds, not wider lane mapping.
+    let center_lfe = AudioClip::new("center-lfe", 8_000, 2, vec![0.5, 0.9]).with_channel_mask(0xC);
+    let folded = mix_clips_with_options(
+        &[center_lfe],
+        DownmixOptions::new()
+            .with_center_gain(0.5)
+            .with_lfe_gain(0.5),
+    );
+    assert_eq!((folded.channels, folded.channel_mask), (2, 0));
+    assert!((folded.sample(0, 0) - 0.7).abs() < 1e-4);
+    assert!((folded.sample(0, 1) - 0.7).abs() < 1e-4);
+    let front = AudioClip::new("front", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    let wide = mix_clips_with_options(&[front], DownmixOptions::new().with_lfe_gain(1.0));
+    assert_eq!((wide.channels, wide.channel_mask), (3, 0xB));
+    assert!((wide.sample(0, 2) - 0.9).abs() < 1e-4);
+
+    // Explicit wider targets map matching speaker bits and drop missing source speakers.
+    let quad = mix_clips_to(&[surround.clone()], 4, 0x33);
+    assert_eq!(quad.channel_mask, 0x33);
+    for (ch, expected) in [0.1, 0.2, 0.4, 0.5].iter().enumerate() {
+        assert!((quad.sample(0, ch) - expected).abs() < 1e-4, "channel {ch}");
+    }
+    let stereo_src = AudioClip::new("stereo", 8_000, 2, vec![0.2, -0.2]).with_channel_mask(0x3);
+    let up = mix_clips_to(&[stereo_src], 6, 0x3F);
+    for (ch, expected) in [0.2, -0.2, 0.0, 0.0, 0.0, 0.0].iter().enumerate() {
+        assert!((up.sample(0, ch) - expected).abs() < 1e-4, "channel {ch}");
+    }
+    let plain = AudioClip::new("plain", 8_000, 2, vec![0.2, -0.2]);
+    let positional = mix_clips_to(&[plain], 6, 0x3F);
+    for (ch, expected) in [0.2, -0.2, -0.2, -0.2, -0.2, -0.2].iter().enumerate() {
+        assert!(
+            (positional.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+    let center = AudioClip::from_mono("center", 8_000, vec![0.5]).with_channel_mask(0x4);
+    let mapped = mix_clips_to(&[center], 6, 0x3F);
+    for (ch, expected) in [0.0, 0.0, 0.5, 0.0, 0.0, 0.0].iter().enumerate() {
+        assert!(
+            (mapped.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Invalid masks clear, channel counts clamp, and empty input keeps the target format.
+    let invalid = mix_clips_to(&[surround.clone()], 2, 0x7);
+    assert_eq!((invalid.channels, invalid.channel_mask), (2, 0));
+    let clamped = mix_clips_to(&[surround.clone()], 0, 0);
+    assert_eq!((clamped.channels, clamped.channel_mask), (1, 0));
+    let empty = mix_clips_to(&[], 2, 0x3);
+    assert!(empty.is_empty());
+    assert_eq!(
+        (empty.channels, empty.channel_mask, empty.sample_rate),
+        (2, 0x3, 44_100)
+    );
+    let empty_clamped = mix_clips_to(&[], 0, 0);
+    assert_eq!((empty_clamped.channels, empty_clamped.channel_mask), (1, 0));
+
+    // Target mixing resamples slower clips and clamps interpolation at the clip end.
+    let low = AudioClip::new("low", 4_000, 3, vec![0.25, -0.5, 0.9, 0.4, -0.1, 0.75])
+        .with_channel_mask(0xB);
+    let high = AudioClip::new("high", 8_000, 1, vec![0.0; 4]);
+    let resampled = mix_clips_to(&[high, low], 2, 0x3);
+    assert_eq!(resampled.sample_rate, 8_000);
+    assert_eq!(resampled.frames(), 4);
+    assert!((resampled.sample(3, 0) - 0.4).abs() < 1e-4);
+    assert!((resampled.sample(3, 1) - -0.1).abs() < 1e-4);
+    assert!((resampled.sample(1, 0) - 0.325).abs() < 1e-4);
+    assert!((resampled.sample(1, 1) - -0.3).abs() < 1e-4);
+}
+
+#[test]
+fn runity_clip_downmix_and_wav_format_wrappers() {
+    let surround = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+        .with_channel_mask(0x3F);
+    let stereo = surround.to_stereo();
+    assert_eq!(stereo.name, "surround");
+    assert_eq!((stereo.channels, stereo.channel_mask), (2, 0x3));
+    assert!((stereo.sample(0, 0) - (0.1 + 0.3 + 0.4) / 3.0).abs() < 1e-4);
+    assert!((stereo.sample(0, 1) - (0.2 + 0.3 + 0.5) / 3.0).abs() < 1e-4);
+
+    let mono = surround.to_mono();
+    assert_eq!(mono.name, "surround");
+    assert_eq!((mono.channels, mono.channel_mask), (1, 0x4));
+    assert!((mono.sample(0, 0) - 0.3).abs() < 1e-4);
+
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let bass = surround.to_stereo_with_options(options);
+    assert!((bass.sample(0, 0) - ((0.1 + 0.15 + 0.4) / 3.0 + 0.45)).abs() < 1e-4);
+    let mono_bass = surround.to_mono_with_options(options);
+    assert!((mono_bass.sample(0, 0) - 0.72).abs() < 1e-4);
+    let quad = surround.downmix_to(4, 0x33);
+    assert_eq!((quad.channels, quad.channel_mask), (4, 0x33));
+    for (ch, expected) in [0.1, 0.2, 0.4, 0.5].iter().enumerate() {
+        assert!((quad.sample(0, ch) - expected).abs() < 1e-4, "channel {ch}");
+    }
+    let with_options = surround.downmix_to_with_options(4, 0x33, options);
+    assert_eq!(with_options.channel_mask, 0x33);
+
+    // Encoder wrappers cover every core format and preserve masks through the core encoder.
+    for (encoding, tolerance) in [
+        (WavEncoding::Pcm8, 0.01),
+        (WavEncoding::Pcm16, 1e-4),
+        (WavEncoding::Pcm24, 1e-6),
+        (WavEncoding::Pcm32, 1e-6),
+        (WavEncoding::Float32, 1e-6),
+    ] {
+        let bytes = surround.to_wav_bytes_with(encoding).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+        assert_eq!(
+            u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+            0x3F
+        );
+        let decoded = AudioClip::from_wav_bytes(&bytes).unwrap();
+        assert_eq!(decoded.channels, 6);
+        assert_eq!(decoded.channel_mask, 0x3F);
+        for (actual, expected) in decoded.samples.iter().zip(&surround.samples) {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "{encoding:?}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    // Masked mono writes extensible metadata; unmasked mono keeps a plain header.
+    let masked_mono = AudioClip::from_mono("center", 8_000, vec![0.5]).with_channel_mask(0x4);
+    let bytes = masked_mono.to_wav_bytes().unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+    assert_eq!(
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        0x4
+    );
+    assert_eq!(AudioClip::from_wav_bytes(&bytes).unwrap().channel_mask, 0x4);
+    let plain = AudioClip::from_mono("plain", 8_000, vec![0.5]);
+    let bytes = plain.to_wav_bytes().unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1);
+
+    let path =
+        std::env::temp_dir().join(format!("runity_audio_f32_test_{}.wav", std::process::id()));
+    surround.save_wav_with(WavEncoding::Float32, &path).unwrap();
+    let loaded = AudioClip::load_wav(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!((loaded.channels, loaded.channel_mask), (6, 0x3F));
+    assert!((loaded.sample(0, 2) - 0.3).abs() < 1e-6);
+
+    // Invalid channels and zero sample rates still fail through the core encoder.
+    let mut bad = AudioClip::from_mono("bad", 8_000, vec![0.0]);
+    bad.channels = 33;
+    assert!(bad.to_wav_bytes().is_err());
+    let mut zero_rate = AudioClip::from_mono("rate", 8_000, vec![0.0]);
+    zero_rate.sample_rate = 0;
+    assert!(zero_rate.to_wav_bytes().is_err());
+
+    // 64-bit IEEE float WAV input decodes and sanitizes samples.
+    let data: Vec<u8> = [0.25_f64, -0.5, 2.0, f64::NAN]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let sample_rate = 8_000u32;
+    let block_align = 16u16;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&3u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&64u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let decoded = AudioClip::from_wav_bytes(&wav).unwrap();
+    assert_eq!((decoded.channels, decoded.frames()), (2, 2));
+    assert!((decoded.sample(0, 0) - 0.25).abs() < 1e-6);
+    assert!((decoded.sample(0, 1) - -0.5).abs() < 1e-6);
+    assert!((decoded.sample(1, 0) - 1.0).abs() < 1e-6);
+    assert_eq!(decoded.sample(1, 1), 0.0);
 }

@@ -237,6 +237,22 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         self.mixer.channels.clamp(1, 2)
     }
 
+    /// Returns the downmix options used for masked mono and stereo folds.
+    pub fn downmix_options(&self) -> ::audio::DownmixOptions {
+        self.mixer.downmix_options()
+    }
+
+    /// Replaces the downmix options used by later mixes and offline renders.
+    pub fn set_downmix_options(&mut self, options: ::audio::DownmixOptions) {
+        self.mixer.set_downmix_options(options);
+    }
+
+    /// Sets the downmix options and returns the engine.
+    pub fn with_downmix_options(mut self, options: ::audio::DownmixOptions) -> Self {
+        self.set_downmix_options(options);
+        self
+    }
+
     /// Drains and returns the interleaved samples rendered since the last drain.
     pub fn take_buffer(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.buffer)
@@ -420,7 +436,8 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             }
         }
 
-        let mut offline = SceneAudioEngine::new(sr, channels);
+        let mut offline =
+            SceneAudioEngine::new(sr, channels).with_downmix_options(self.downmix_options());
         let mut remaining = total_frames;
         while remaining > 0 {
             let chunk = remaining.min(1024);

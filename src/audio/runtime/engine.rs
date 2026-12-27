@@ -6,6 +6,8 @@ use std::path::Path;
 use crate::core::{Entity, Scene};
 use crate::math::Vec3;
 
+use ::audio::DownmixOptions;
+
 use crate::audio::clip::AudioClip;
 use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
 
@@ -55,6 +57,8 @@ pub struct AudioEngine {
     pub mixer: AudioMixer,
     /// Final linear gain applied after the Master bus.
     pub master_volume: f32,
+    /// Per-speaker gains and low-frequency mix-in level for masked mono/stereo folds.
+    pub downmix: DownmixOptions,
     buffer: Vec<f32>,
     /// Active one-shot voices; finished voices are removed as they are mixed.
     pub one_shots: Vec<OneShot>,
@@ -84,6 +88,7 @@ impl AudioEngine {
             channels: 2,
             mixer: AudioMixer::new(),
             master_volume: 1.0,
+            downmix: DownmixOptions::default(),
             buffer: Vec::new(),
             one_shots: Vec::new(),
             filter_state: MixerRuntime::default(),
@@ -104,6 +109,24 @@ impl AudioEngine {
     pub fn with_channels(mut self, channels: u16) -> Self {
         self.channels = channels.clamp(1, 8);
         self
+    }
+
+    /// Sets the downmix options used for masked multichannel folds and returns the engine.
+    ///
+    /// The options are sanitized so negative or non-finite gains become `0.0`.
+    pub fn with_downmix_options(mut self, options: DownmixOptions) -> Self {
+        self.downmix = options.sanitized();
+        self
+    }
+
+    /// Replaces the downmix options used by later mixes.
+    pub fn set_downmix_options(&mut self, options: DownmixOptions) {
+        self.downmix = options.sanitized();
+    }
+
+    /// Returns the downmix options used for masked folds.
+    pub fn downmix_options(&self) -> DownmixOptions {
+        self.downmix
     }
 
     /// Queues a non-spatial one-shot on the Master bus.
@@ -359,6 +382,7 @@ impl AudioEngine {
                 spatial_blend: src.spatial_blend,
                 min_distance: src.min_distance,
                 max_distance: src.max_distance,
+                downmix: self.downmix,
             };
             let buf = bus_buffers
                 .entry(bus_name)
@@ -401,6 +425,7 @@ impl AudioEngine {
                 spatial_blend: shot.spatial_blend,
                 min_distance: shot.min_distance,
                 max_distance: shot.max_distance,
+                downmix: self.downmix,
             };
             let buf = bus_buffers
                 .entry(bus_name)
@@ -484,6 +509,7 @@ impl AudioEngine {
             channels: self.channels,
             mixer: self.mixer.clone(),
             master_volume: self.master_volume,
+            downmix: self.downmix,
             buffer: Vec::new(),
             one_shots: self.one_shots.clone(),
             filter_state: MixerRuntime::default(),

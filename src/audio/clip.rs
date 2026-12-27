@@ -343,65 +343,100 @@ impl AudioClip {
         out
     }
 
-    /// Mixes two clips by summing samples in time. The result uses the higher sample rate
-    /// and channel count; each input is resampled with linear interpolation.
+    /// Mixes two clips by summing samples in time with default downmix options. The result uses
+    /// the higher sample rate and channel count; each input is resampled with linear
+    /// interpolation.
     pub fn mix(&self, other: &AudioClip) -> AudioClip {
         mix_clips(&[self.clone(), other.clone()])
     }
 
-    /// Encodes the clip as a 16-bit PCM WAV file.
-    pub fn to_wav_bytes(&self) -> Result<Vec<u8>, String> {
-        if self.sample_rate == 0 || self.sample_rate > 384_000 {
-            return Err(format!("invalid WAV sample rate: {}", self.sample_rate));
-        }
-        if self.channels == 0 || self.channels > 8 {
-            return Err(format!("unsupported WAV channel count: {}", self.channels));
-        }
-        let channels = self.channels as u16;
-        let frames = self.frames();
-        let data_bytes = frames
-            .checked_mul(channels as usize)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| "audio data is too large for a WAV file".to_string())?;
-        if data_bytes > u32::MAX as usize - 64 {
-            return Err("audio data is too large for a WAV file".to_string());
-        }
-        let mut out = Vec::with_capacity(44 + data_bytes);
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
-        out.extend_from_slice(b"WAVE");
-        out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&channels.to_le_bytes());
-        out.extend_from_slice(&self.sample_rate.to_le_bytes());
-        let block_align = channels * 2;
-        out.extend_from_slice(&(self.sample_rate * block_align as u32).to_le_bytes());
-        out.extend_from_slice(&block_align.to_le_bytes());
-        out.extend_from_slice(&16u16.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-        for i in 0..frames * channels as usize {
-            let s = self.samples.get(i).copied().unwrap_or(0.0);
-            let s = if s.is_finite() {
-                s.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let v = (s * i16::MAX as f32).round() as i16;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Ok(out)
+    /// Renders this clip into an explicit target channel layout with default downmix options.
+    ///
+    /// The clip name is kept. Mono and stereo targets fold through the shared core
+    /// `DownmixPlan`; wider targets map speaker bits when both masks are valid or copy channels
+    /// by index, as described by `::audio::AudioClip::downmix_to`.
+    pub fn downmix_to(&self, channels: u16, channel_mask: u32) -> AudioClip {
+        self.downmix_to_with_options(channels, channel_mask, ::audio::DownmixOptions::default())
     }
 
-    /// Writes the clip to `path` as a 16-bit PCM WAV file.
+    /// Renders this clip into an explicit target channel layout with per-speaker gains and
+    /// low-frequency mix-in options for masked mono and stereo folds.
+    pub fn downmix_to_with_options(
+        &self,
+        channels: u16,
+        channel_mask: u32,
+        options: ::audio::DownmixOptions,
+    ) -> AudioClip {
+        let folded = self
+            .to_core()
+            .downmix_to_with_options(channels, channel_mask, options);
+        Self::from_core(self.name.clone(), &folded)
+    }
+
+    /// Renders this clip to mono with the front-center mask (`0x4`) and default downmix
+    /// options. Shorthand for `downmix_to(1, 0x4)`.
+    pub fn to_mono(&self) -> AudioClip {
+        self.downmix_to(1, 0x4)
+    }
+
+    /// Renders this clip to mono with the front-center mask (`0x4`) and explicit downmix
+    /// options. Shorthand for `downmix_to_with_options(1, 0x4, options)`.
+    pub fn to_mono_with_options(&self, options: ::audio::DownmixOptions) -> AudioClip {
+        self.downmix_to_with_options(1, 0x4, options)
+    }
+
+    /// Renders this clip to stereo with the front-left/front-right mask (`0x3`) and default
+    /// downmix options. Shorthand for `downmix_to(2, 0x3)`.
+    pub fn to_stereo(&self) -> AudioClip {
+        self.downmix_to(2, 0x3)
+    }
+
+    /// Renders this clip to stereo with the front-left/front-right mask (`0x3`) and explicit
+    /// downmix options. Shorthand for `downmix_to_with_options(2, 0x3, options)`.
+    pub fn to_stereo_with_options(&self, options: ::audio::DownmixOptions) -> AudioClip {
+        self.downmix_to_with_options(2, 0x3, options)
+    }
+
+    /// Encodes the clip as a 16-bit PCM WAV file. Shorthand for
+    /// [`AudioClip::to_wav_bytes_with`] with `WavEncoding::Pcm16`.
+    pub fn to_wav_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_wav_bytes_with(::audio::WavEncoding::Pcm16)
+    }
+
+    /// Encodes the clip with the requested core WAV encoding.
+    ///
+    /// Supports 8-bit, 16-bit, 24-bit and 32-bit PCM and 32-bit IEEE float, 1 to 32 channels,
+    /// and WAVE_FORMAT_EXTENSIBLE output carrying this clip's channel mask for multichannel
+    /// clips or clips with a channel mask. Invalid sample rates, channel counts or masks
+    /// return an error.
+    pub fn to_wav_bytes_with(&self, encoding: ::audio::WavEncoding) -> Result<Vec<u8>, String> {
+        if self.channels == 0 {
+            return Err("unsupported WAV channel count: 0".to_string());
+        }
+        self.to_core()
+            .to_wav_bytes_with(encoding)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Writes the clip to `path` as a 16-bit PCM WAV file. Shorthand for
+    /// [`AudioClip::save_wav_with`] with `WavEncoding::Pcm16`.
     pub fn save_wav(&self, path: impl AsRef<Path>) -> Result<(), String> {
-        let bytes = self.to_wav_bytes()?;
+        self.save_wav_with(::audio::WavEncoding::Pcm16, path)
+    }
+
+    /// Encodes the clip with the requested core WAV encoding and writes it to `path`.
+    pub fn save_wav_with(
+        &self,
+        encoding: ::audio::WavEncoding,
+        path: impl AsRef<Path>,
+    ) -> Result<(), String> {
+        let bytes = self.to_wav_bytes_with(encoding)?;
         fs::write(path.as_ref(), bytes).map_err(|e| format!("failed to write WAV: {e}"))
     }
 
-    /// Decodes a WAV file from bytes. Supports uncompressed PCM (8/16/24/32-bit) and
-    /// 32-bit IEEE float, mono or multi-channel. Malformed or truncated files return errors.
+    /// Decodes a WAV file from bytes. Supports uncompressed PCM (8/16/24/32-bit) and 32-bit
+    /// or 64-bit IEEE float, mono or multi-channel, including WAVE_FORMAT_EXTENSIBLE headers
+    /// with speaker masks. Malformed or truncated files return errors.
     pub fn from_wav_bytes(bytes: &[u8]) -> Result<AudioClip, String> {
         if bytes.len() < 12 {
             return Err("WAV data is too short".to_string());
@@ -488,6 +523,7 @@ impl AudioClip {
             (1, 24) => 3,
             (1, 32) => 4,
             (3, 32) => 4,
+            (3, 64) => 8,
             _ => {
                 return Err(format!(
                     "unsupported WAV encoding (format {format}, {bits}-bit)"
@@ -527,6 +563,15 @@ impl AudioClip {
                         let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                         if v.is_finite() {
                             v.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    (3, 64) => {
+                        let v =
+                            f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                        if v.is_finite() {
+                            v.clamp(-1.0, 1.0) as f32
                         } else {
                             0.0
                         }
@@ -638,7 +683,8 @@ pub fn adsr_envelope(
     sustain
 }
 
-/// Route for one source clip inside [`mix_clips`].
+/// Route for one source clip inside [`mix_clips`], [`mix_clips_to`] and their options
+/// variants.
 #[derive(Clone, Debug)]
 enum ClipRoute {
     /// Fold interpolated frames through the shared speaker-mask plan.
@@ -647,28 +693,37 @@ enum ClipRoute {
     Mono,
     /// Place each source channel into the output lane with the same speaker bit.
     Lanes(Vec<Option<usize>>),
-    /// Copy each output channel from the matching source channel, clamping extra channels.
-    Clamp,
+    /// Copy by channel index: duplicate the last channel into extra outputs, or drop extra
+    /// source channels.
+    Positional,
 }
 
 impl ClipRoute {
-    fn new(clip: &AudioClip, src_ch: usize, dst_ch: usize, dst_mask: u32) -> Self {
+    fn new(
+        clip: &AudioClip,
+        src_ch: usize,
+        dst_ch: usize,
+        dst_mask: u32,
+        options: ::audio::DownmixOptions,
+    ) -> Self {
         let src_mask = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
             clip.channel_mask
         } else {
             0
         };
         if dst_ch <= 2 {
-            ClipRoute::Fold(::audio::DownmixPlan::new(src_mask, src_ch))
+            ClipRoute::Fold(::audio::DownmixPlan::with_options(
+                src_mask, src_ch, options,
+            ))
+        } else if src_mask != 0 && dst_mask != 0 {
+            match ::audio::speaker_lane_map(src_mask, dst_mask, clip.channels) {
+                Some(lanes) => ClipRoute::Lanes(lanes),
+                None => ClipRoute::Positional,
+            }
         } else if src_ch == 1 {
             ClipRoute::Mono
-        } else if src_ch < dst_ch {
-            match speaker_layout(src_mask, dst_mask, src_ch) {
-                Some(lanes) => ClipRoute::Lanes(lanes),
-                None => ClipRoute::Clamp,
-            }
         } else {
-            ClipRoute::Clamp
+            ClipRoute::Positional
         }
     }
 
@@ -692,7 +747,7 @@ impl ClipRoute {
                     }
                 }
             }
-            ClipRoute::Clamp => {
+            ClipRoute::Positional => {
                 let last = frame.len().saturating_sub(1);
                 for (channel, slot) in dst.iter_mut().enumerate() {
                     *slot += frame[channel.min(last)];
@@ -702,34 +757,88 @@ impl ClipRoute {
     }
 }
 
-/// Mixes any number of clips by summing them in time. Output format is the maximum sample
-/// rate and channel count among the inputs. Returns an empty clip for an empty list.
+/// Mixes any number of clips by summing them in time with default downmix options. Output
+/// format is the maximum sample rate and channel count among the inputs. Returns an empty
+/// clip for an empty list.
 ///
 /// Mono and stereo results fold each clip through the shared
 /// [`DownmixPlan`](::audio::DownmixPlan) built from its channel mask, so masked layouts fold
 /// like the core mixer and the built-in engine. The result keeps the widest input channel
-/// count, so a wider clip is not downmixed to stereo here; use the core mixer or the built-in
-/// engine for that.
+/// count, so a wider clip is not downmixed to stereo here; use [`mix_clips_to`] or
+/// [`AudioClip::to_stereo`] for an explicit target format.
 ///
-/// Wider results map narrower clips into the widest layout: a mono clip copies to every output
-/// channel, and when both the clip and the result carry valid WAVE speaker masks each source
-/// speaker lands on the output channel with the same speaker bit and source speakers missing
-/// from the result layout are dropped (clips with no shared speakers contribute silence).
-/// Without matching masks, wider clips clamp extra output channels to the last source channel.
-/// Source positions interpolate between neighboring frames and clamp to the last frame at the
-/// clip end. The result keeps a channel mask only when every clip with the widest channel
-/// count carries the same valid non-zero mask and the layout is unambiguous: stereo keeps only
-/// the front-left/front-right mask (`0x3`), and other folded stereo layouts clear the mask to
-/// `0`.
+/// Wider results map clips into the widest layout: when both the clip and the result carry
+/// valid WAVE speaker masks each source speaker lands on the output channel with the same
+/// speaker bit and source speakers missing from the result layout are dropped (clips with no
+/// shared speakers contribute silence); a mono clip without a matched mask copies to every
+/// output channel. Without matching masks, narrower stereo clips clamp extra output channels
+/// to the last source channel. Source positions interpolate between neighboring frames and
+/// clamp to the last frame at the clip end. The result keeps a channel mask only when every
+/// clip with the widest channel count carries the same valid non-zero mask and the layout is
+/// unambiguous: stereo keeps only the front-left/front-right mask (`0x3`), and other folded
+/// stereo layouts clear the mask to `0`.
 pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
+    mix_clips_with_options(clips, ::audio::DownmixOptions::default())
+}
+
+/// Mixes clips like [`mix_clips`] with explicit per-speaker gains and low-frequency mix-in
+/// level for masked mono and stereo folds.
+pub fn mix_clips_with_options(clips: &[AudioClip], options: ::audio::DownmixOptions) -> AudioClip {
+    mix_clips_internal(clips, None, options)
+}
+
+/// Mixes any number of clips into an explicit target channel layout with default downmix
+/// options.
+///
+/// The result uses the maximum input sample rate and `channels` clamped to `1..=32`.
+/// `channel_mask` is kept when [`is_valid_channel_mask`](::audio::is_valid_channel_mask)
+/// accepts it for `channels`; an invalid mask becomes `0`. Mono and stereo targets fold every
+/// clip through the shared [`DownmixPlan`](::audio::DownmixPlan). Wider targets map speakers
+/// between layouts by matching speaker bits when both masks are valid, dropping source
+/// speakers the target lacks; otherwise channels copy by index, mono copies to every channel,
+/// extra output channels duplicate the last source channel, and extra source channels are
+/// dropped. Frames interpolate between neighboring source frames and clamp to the last frame
+/// at the clip end. Returns an empty clip in the target format for an empty list.
+pub fn mix_clips_to(clips: &[AudioClip], channels: u16, channel_mask: u32) -> AudioClip {
+    mix_clips_to_with_options(
+        clips,
+        channels,
+        channel_mask,
+        ::audio::DownmixOptions::default(),
+    )
+}
+
+/// Mixes clips into an explicit target channel layout like [`mix_clips_to`] with explicit
+/// per-speaker gains and low-frequency mix-in level for masked mono and stereo folds.
+pub fn mix_clips_to_with_options(
+    clips: &[AudioClip],
+    channels: u16,
+    channel_mask: u32,
+    options: ::audio::DownmixOptions,
+) -> AudioClip {
+    let channels = channels.clamp(1, 32);
+    let channel_mask = if ::audio::is_valid_channel_mask(channel_mask, channels) {
+        channel_mask
+    } else {
+        0
+    };
+    mix_clips_internal(clips, Some((channels, channel_mask)), options)
+}
+
+fn mix_clips_internal(
+    clips: &[AudioClip],
+    target: Option<(u16, u32)>,
+    options: ::audio::DownmixOptions,
+) -> AudioClip {
     let valid: Vec<&AudioClip> = clips.iter().collect();
     let Some(first) = valid.first() else {
+        let (channels, channel_mask) = target.unwrap_or((1, 0));
         return AudioClip {
             name: "Mix".to_string(),
             sample_rate: 44_100,
-            channels: 1,
+            channels,
             samples: Vec::new(),
-            channel_mask: 0,
+            channel_mask,
         };
     };
     let sample_rate = valid
@@ -738,8 +847,13 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         .max()
         .unwrap_or(first.sample_rate)
         .max(1);
-    let channels = valid.iter().map(|c| c.channels.max(1)).max().unwrap_or(1);
-    let channel_mask = shared_channel_mask(&valid, channels);
+    let (channels, channel_mask) = match target {
+        Some(target) => target,
+        None => {
+            let widest = valid.iter().map(|c| c.channels.max(1)).max().unwrap_or(1);
+            (widest, shared_channel_mask(&valid, widest))
+        }
+    };
     let duration = valid.iter().map(|c| c.duration()).fold(0.0_f32, f32::max);
     let frames = duration_frames(duration, sample_rate);
     let mut samples = vec![0.0_f32; frames * channels as usize];
@@ -749,7 +863,7 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         }
         let src_frames = clip.frames();
         let src_ch = clip.channels.max(1) as usize;
-        let route = ClipRoute::new(clip, src_ch, channels as usize, channel_mask);
+        let route = ClipRoute::new(clip, src_ch, channels as usize, channel_mask, options);
         let mut frame = Vec::with_capacity(src_ch);
         for frame_index in 0..frames {
             let t = frame_index as f32 / sample_rate as f32;
@@ -808,30 +922,6 @@ fn shared_channel_mask(clips: &[&AudioClip], channels: u16) -> u32 {
     } else {
         0
     }
-}
-
-/// Maps each source channel index to the output channel with the same speaker bit.
-///
-/// Returns `None` when either mask is unspecified. Source speakers missing from the output
-/// layout map to `None` and are dropped from the mix.
-fn speaker_layout(src_mask: u32, dst_mask: u32, src_channels: usize) -> Option<Vec<Option<usize>>> {
-    if src_mask == 0 || dst_mask == 0 {
-        return None;
-    }
-    let mut layout = Vec::with_capacity(src_channels);
-    for bit in 0..18u32 {
-        if src_mask & (1 << bit) == 0 {
-            continue;
-        }
-        let dest = if dst_mask & (1 << bit) != 0 {
-            let lower = dst_mask & ((1 << bit) - 1);
-            Some(lower.count_ones() as usize)
-        } else {
-            None
-        };
-        layout.push(dest);
-    }
-    (layout.len() == src_channels).then_some(layout)
 }
 
 #[allow(dead_code)]
