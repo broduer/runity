@@ -22,6 +22,9 @@ pub struct Scene {
     pub objects: BTreeMap<Entity, GameObject>,
     /// Root objects (objects without a parent) in hierarchy order.
     pub roots: Vec<Entity>,
+    /// Optional name of the audio downmix preset selected for this scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_downmix_preset: Option<String>,
     next_id: Entity,
 }
 
@@ -38,6 +41,7 @@ impl Scene {
             name: name.into(),
             objects: BTreeMap::new(),
             roots: Vec::new(),
+            audio_downmix_preset: None,
             next_id: 1,
         }
     }
@@ -767,6 +771,22 @@ impl Scene {
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
         }
+    }
+
+    /// Sets the scene's named audio downmix preset; a blank name clears it.
+    pub fn set_audio_downmix_preset(&mut self, name: impl Into<String>) {
+        let name = name.into().trim().to_string();
+        self.audio_downmix_preset = (!name.is_empty()).then_some(name);
+    }
+
+    /// Clears the scene's named audio downmix preset.
+    pub fn clear_audio_downmix_preset(&mut self) {
+        self.audio_downmix_preset = None;
+    }
+
+    /// Returns the scene's named audio downmix preset, if one is set.
+    pub fn audio_downmix_preset(&self) -> Option<&str> {
+        self.audio_downmix_preset.as_deref()
     }
 
     /// Serializes the scene to pretty-printed JSON. Errors are returned as strings.

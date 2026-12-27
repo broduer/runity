@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use runity::audio::{
     AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource, CoreAudioClip,
-    CoreAudioEngine, CoreAudioSource, CoreWavStream, DownmixOptions, NullAudioEngine,
-    SceneAudioBackend, SceneAudioEngine,
+    CoreAudioEngine, CoreAudioSource, CoreWavStream, CrossoverFilter, DownmixOptions,
+    NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
 use runity::ecs::{
@@ -1908,7 +1908,13 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
         .with_center_gain(0.5)
         .with_surround_gain(0.5)
         .with_lfe_crossover_hz(200.0)
-        .with_lfe_delay_ms(2.0);
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_delay_ms(2.0)
+        .with_bass_redirect(180.0, 0.6)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(4, 1.0)
+        .with_speaker_delay_ms(3, 1.0);
     let expected = clip.to_stereo_with_options(options);
     let expected_samples = &expected.samples;
     assert_eq!(expected_samples.len(), 8);
@@ -1997,7 +2003,13 @@ fn bass_management_options() -> DownmixOptions {
         .with_lfe_gain(0.5)
         .with_surround_gain(0.5)
         .with_lfe_crossover_hz(200.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
         .with_lfe_delay_ms(2.0)
+        .with_bass_redirect(180.0, 0.6)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(4, 1.0)
+        .with_speaker_delay_ms(3, 1.0)
 }
 
 #[test]

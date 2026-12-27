@@ -328,6 +328,78 @@ impl Engine {
         self.scene_audio.set_downmix_options(options);
     }
 
+    /// Returns the named downmix presets known to the audio backend.
+    pub fn audio_downmix_presets(&self) -> &crate::audio::DownmixPresetLibrary {
+        self.audio.downmix_presets()
+    }
+
+    /// Replaces the named downmix presets on both audio backends.
+    pub fn set_audio_downmix_presets(&mut self, presets: crate::audio::DownmixPresetLibrary) {
+        self.audio.set_downmix_presets(presets.clone());
+        self.scene_audio.set_downmix_presets(presets);
+    }
+
+    /// Defines or replaces a named downmix preset on both audio backends and returns the
+    /// previous options, if any.
+    pub fn define_audio_downmix_preset(
+        &mut self,
+        name: impl Into<String>,
+        options: crate::audio::DownmixOptions,
+    ) -> Option<crate::audio::DownmixOptions> {
+        let name = name.into();
+        let previous = self.audio.define_downmix_preset(name.clone(), options);
+        self.scene_audio.define_downmix_preset(name, options);
+        previous
+    }
+
+    /// Applies a named downmix preset to both audio backends, returning `true` when it exists.
+    pub fn use_audio_downmix_preset(&mut self, name: &str) -> bool {
+        let Some(options) = self.audio.downmix_presets().get(name) else {
+            return false;
+        };
+        self.set_audio_downmix_options(options);
+        true
+    }
+
+    /// Saves the audio downmix presets to `path` as versioned JSON.
+    pub fn save_audio_downmix_presets(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        self.audio.save_downmix_presets(path)
+    }
+
+    /// Loads audio downmix presets from `path` and installs them on both backends.
+    pub fn load_audio_downmix_presets(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let presets = crate::audio::DownmixPresetLibrary::load(path)?;
+        self.set_audio_downmix_presets(presets);
+        Ok(())
+    }
+
+    /// Applies the scene's named downmix preset when one is set, returning `true` when it was
+    /// found and applied.
+    pub fn apply_scene_audio_downmix_preset(&mut self) -> bool {
+        match self.scene.audio_downmix_preset.clone() {
+            Some(name) => self.use_audio_downmix_preset(&name),
+            None => false,
+        }
+    }
+
+    /// Applies the project settings' named downmix preset when one is set, returning `true`
+    /// when it was found and applied.
+    pub fn apply_project_audio_downmix_preset(
+        &mut self,
+        settings: &crate::assets::ProjectSettings,
+    ) -> bool {
+        match settings.audio_downmix_preset() {
+            Some(name) => self.use_audio_downmix_preset(name),
+            None => false,
+        }
+    }
+
     /// Creates an engine with an empty scene named "Scene" and default services.
     pub fn new() -> Self {
         Self::with_scene(Scene::new("Scene"))

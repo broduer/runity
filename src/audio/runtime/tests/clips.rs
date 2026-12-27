@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::audio::{
-    mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options, DownmixOptions,
-    WavEncoding,
+    mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options, CrossoverFilter,
+    DownmixOptions, WavEncoding,
 };
 
 #[test]
@@ -685,4 +685,168 @@ fn runity_clip_downmix_and_wav_format_wrappers() {
     assert!((ext_decoded.sample(0, 0) - 0.1).abs() < 1e-6);
     assert!((ext_decoded.sample(0, 1) - -0.2).abs() < 1e-6);
     assert!((ext_decoded.sample(0, 2) - 0.3).abs() < 1e-6);
+}
+
+#[test]
+fn mix_clips_apply_bass_redirection_linkwitz_riley_and_speaker_delays() {
+    let mut samples = Vec::new();
+    for (index, &lfe) in [0.2f32, 0.4, 0.0, 0.6].iter().enumerate() {
+        let tone = 0.2 + index as f32 * 0.05;
+        samples.extend_from_slice(&[tone, 0.0, 0.0, lfe, 0.1, 0.0]);
+    }
+    let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_delay_ms(1.0)
+        .with_bass_redirect(180.0, 0.7)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(4, 2.0)
+        .with_speaker_delay_ms(3, 1.0);
+    let expected = clip.to_stereo_with_options(options);
+    assert!(expected.samples.iter().any(|sample| sample.abs() > 0.01));
+    let mixed = mix_clips_to_with_options(&[clip.clone()], 2, 0x3, options);
+    assert_eq!(mixed.channels, 2);
+    assert_eq!(mixed.channel_mask, expected.channel_mask);
+    for (a, b) in mixed.samples.iter().zip(&expected.samples) {
+        assert!((a - b).abs() < 1e-5, "target stereo {a} vs expected {b}");
+    }
+    let expected_mono = clip.to_mono_with_options(options);
+    let mixed_mono = mix_clips_to_with_options(&[clip.clone()], 1, 0x4, options);
+    for (a, b) in mixed_mono.samples.iter().zip(&expected_mono.samples) {
+        assert!((a - b).abs() < 1e-5, "target mono {a} vs expected {b}");
+    }
+    // A stereo-width result keeps stereo and folds with the new options directly.
+    let stereo_input = AudioClip::new("stereo", 1_000, 2, vec![0.4, 0.1, 0.2, 0.0, 0.0, 0.3])
+        .with_channel_mask(0x3);
+    let stereo_expected = stereo_input.to_stereo_with_options(options);
+    let stereo_mixed = mix_clips_with_options(&[stereo_input], options);
+    assert_eq!((stereo_mixed.channels, stereo_mixed.channel_mask), (2, 0x3));
+    for (a, b) in stereo_mixed.samples.iter().zip(&stereo_expected.samples) {
+        assert!((a - b).abs() < 1e-5, "stereo mix_clips {a} vs expected {b}");
+    }
+    // A wider result keeps its 5.1 layout and mask; use mix_clips_to for a folded target.
+    let plain = mix_clips_with_options(&[clip], DownmixOptions::default());
+    assert_eq!((plain.channels, plain.channel_mask), (6, 0x3F));
+}
+
+#[test]
+fn downmix_presets_apply_to_engines_scenes_and_projects() {
+    use crate::assets::{load_downmix_presets, save_downmix_presets, ProjectSettings};
+    use crate::audio::{AudioEngine, DownmixPresetLibrary, SceneAudioEngine};
+    use crate::core::Scene;
+    use crate::engine::Engine;
+
+    let custom = DownmixOptions::new()
+        .with_lfe_gain(0.75)
+        .with_bass_redirect(120.0, 0.5)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2);
+    let clean = custom.sanitized();
+    let mut engine = AudioEngine::new(1_000);
+    assert!(engine.downmix_presets().contains("Bass Managed Stereo"));
+    assert_eq!(engine.define_downmix_preset("Room", custom), None);
+    assert_eq!(engine.downmix_presets().get("Room"), Some(clean));
+    assert!(engine.downmix_presets().contains("Cinema"));
+    assert!(engine.use_downmix_preset("Room"));
+    assert_eq!(engine.downmix_options(), clean);
+    assert!(!engine.use_downmix_preset("Missing"));
+
+    let dir = std::env::temp_dir().join(format!("runity_audio_presets_{}", std::process::id()));
+    let path = dir.join("presets/downmix.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    save_downmix_presets(engine.downmix_presets(), &path).unwrap();
+    let loaded = load_downmix_presets(&path).unwrap();
+    assert_eq!(loaded.get("Room"), Some(clean));
+    assert!(loaded.contains("Cinema"));
+    let mut fresh = AudioEngine::new(1_000);
+    fresh.load_downmix_presets(&path).unwrap();
+    assert!(fresh.use_downmix_preset("Room"));
+    assert_eq!(fresh.downmix_options(), clean);
+    let again = dir.join("presets/again.json");
+    fresh.save_downmix_presets(&again).unwrap();
+    assert_eq!(
+        DownmixPresetLibrary::load(&again).unwrap().get("Room"),
+        Some(clean)
+    );
+
+    let mut scene_engine = SceneAudioEngine::new(1_000, 2);
+    assert!(scene_engine.use_downmix_preset("Cinema"));
+    assert_eq!(
+        scene_engine.downmix_options(),
+        scene_engine.downmix_presets().get("Cinema").unwrap()
+    );
+    let scene_options = DownmixOptions::new()
+        .with_lfe_gain(0.4)
+        .with_bass_redirect(100.0, 0.3);
+    assert_eq!(
+        scene_engine.define_downmix_preset("Scene", scene_options),
+        None
+    );
+    assert!(scene_engine.use_downmix_preset("Scene"));
+    assert_eq!(scene_engine.downmix_options(), scene_options.sanitized());
+    scene_engine
+        .save_downmix_presets(dir.join("scene-presets.json"))
+        .unwrap();
+    let mut scene_fresh = SceneAudioEngine::new(1_000, 2);
+    scene_fresh
+        .load_downmix_presets(dir.join("scene-presets.json"))
+        .unwrap();
+    assert!(scene_fresh.use_downmix_preset("Scene"));
+    assert_eq!(scene_fresh.downmix_options(), scene_options.sanitized());
+
+    // Top-level Engine shares presets across both backends and applies scene/project names.
+    let mut game = Engine::new();
+    assert_eq!(game.define_audio_downmix_preset("Room", custom), None);
+    assert!(game.use_audio_downmix_preset("Room"));
+    assert_eq!(game.audio.downmix_options(), clean);
+    assert_eq!(game.scene_audio.downmix_options(), clean);
+    assert!(!game.use_audio_downmix_preset("Missing"));
+
+    let mut scene = Scene::new("preset-scene");
+    assert_eq!(scene.audio_downmix_preset(), None);
+    assert!(!scene.to_json().unwrap().contains("audio_downmix_preset"));
+    scene.set_audio_downmix_preset(" Room ");
+    assert_eq!(scene.audio_downmix_preset(), Some("Room"));
+    let scene_json = scene.to_json().unwrap();
+    assert!(scene_json.contains("\"audio_downmix_preset\": \"Room\""));
+    let restored = Scene::from_json(&scene_json).unwrap();
+    assert_eq!(restored.audio_downmix_preset(), Some("Room"));
+    game.scene = restored;
+    game.set_audio_downmix_options(DownmixOptions::default());
+    assert!(game.apply_scene_audio_downmix_preset());
+    assert_eq!(game.audio_downmix_options(), clean);
+    game.scene.clear_audio_downmix_preset();
+    assert_eq!(game.scene.audio_downmix_preset(), None);
+    assert!(!game.apply_scene_audio_downmix_preset());
+
+    let mut settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert_eq!(settings.audio_downmix_preset(), None);
+    assert!(!settings.to_json().unwrap().contains("audio_downmix_preset"));
+    settings.set_audio_downmix_preset(" Room ");
+    assert_eq!(settings.audio_downmix_preset(), Some("Room"));
+    let settings_path = dir.join("ProjectSettings.json");
+    settings.save(&settings_path).unwrap();
+    let loaded_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(loaded_settings.audio_downmix_preset(), Some("Room"));
+    game.set_audio_downmix_options(DownmixOptions::default());
+    assert!(game.apply_project_audio_downmix_preset(&loaded_settings));
+    assert_eq!(game.audio_downmix_options(), clean);
+    settings.set_audio_downmix_preset("   ");
+    assert_eq!(settings.audio_downmix_preset(), None);
+    assert!(!game.apply_project_audio_downmix_preset(&settings));
+
+    game.save_audio_downmix_presets(dir.join("game-presets.json"))
+        .unwrap();
+    let mut other_game = Engine::new();
+    other_game
+        .load_audio_downmix_presets(dir.join("game-presets.json"))
+        .unwrap();
+    assert!(other_game.use_audio_downmix_preset("Room"));
+    assert_eq!(other_game.audio_downmix_options(), clean);
+    assert!(other_game.scene_audio.use_downmix_preset("Room"));
+    assert_eq!(other_game.scene_audio.downmix_options(), clean);
+    let _ = std::fs::remove_dir_all(&dir);
 }

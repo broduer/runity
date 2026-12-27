@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::audio::DownmixPresetLibrary;
 use crate::core::{Prefab, Scene};
 
 use super::obj::{resolve_prefab_assets, resolve_scene_assets};
@@ -52,6 +53,20 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     resolve_scene_assets(&mut scene, path)?;
     crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
     Ok(scene)
+}
+
+/// Serializes named audio downmix presets to versioned JSON at `path`, creating parent
+/// folders. Scene and project settings can store the name of a saved preset.
+pub fn save_downmix_presets(
+    presets: &DownmixPresetLibrary,
+    path: impl AsRef<Path>,
+) -> AssetResult<()> {
+    presets.save(path)
+}
+
+/// Loads named audio downmix presets from the JSON file at `path`.
+pub fn load_downmix_presets(path: impl AsRef<Path>) -> AssetResult<DownmixPresetLibrary> {
+    DownmixPresetLibrary::load(path)
 }
 
 /// Serializes `prefab` to JSON and writes it to `path`, creating parent folders.

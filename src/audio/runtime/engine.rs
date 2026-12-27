@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::core::{Entity, Scene};
 use crate::math::Vec3;
 
-use ::audio::DownmixOptions;
+use ::audio::{DownmixOptions, DownmixPresetLibrary};
 
 use crate::audio::clip::AudioClip;
 use crate::audio::mixer::{process_bus, AudioMixer, MixerRuntime};
@@ -65,6 +65,7 @@ pub struct AudioEngine {
     /// Active one-shot voices; finished voices are removed as they are mixed.
     pub one_shots: Vec<OneShot>,
     filter_state: MixerRuntime,
+    downmix_presets: DownmixPresetLibrary,
     downmix_states: BTreeMap<u64, DownmixVoiceState>,
     one_shot_states: Vec<Option<DownmixVoiceState>>,
     /// World-space position of the listener used by the most recent [`AudioEngine::mix`] call,
@@ -96,6 +97,7 @@ impl AudioEngine {
             buffer: Vec::new(),
             one_shots: Vec::new(),
             filter_state: MixerRuntime::default(),
+            downmix_presets: DownmixPresetLibrary::with_builtins(),
             downmix_states: BTreeMap::new(),
             one_shot_states: Vec::new(),
             last_listener: None,
@@ -133,6 +135,50 @@ impl AudioEngine {
     /// Returns the downmix options used for masked folds.
     pub fn downmix_options(&self) -> DownmixOptions {
         self.downmix
+    }
+
+    /// Returns the named downmix presets known to this engine.
+    pub fn downmix_presets(&self) -> &DownmixPresetLibrary {
+        &self.downmix_presets
+    }
+
+    /// Mutably borrows the named downmix presets.
+    pub fn downmix_presets_mut(&mut self) -> &mut DownmixPresetLibrary {
+        &mut self.downmix_presets
+    }
+
+    /// Replaces the named downmix preset library.
+    pub fn set_downmix_presets(&mut self, presets: DownmixPresetLibrary) {
+        self.downmix_presets = presets;
+    }
+
+    /// Adds or replaces a named downmix preset and returns the previous options, if any.
+    pub fn define_downmix_preset(
+        &mut self,
+        name: impl Into<String>,
+        options: DownmixOptions,
+    ) -> Option<DownmixOptions> {
+        self.downmix_presets.insert(name, options)
+    }
+
+    /// Applies a named downmix preset to this engine, returning `true` when it exists.
+    pub fn use_downmix_preset(&mut self, name: &str) -> bool {
+        let Some(options) = self.downmix_presets.get(name) else {
+            return false;
+        };
+        self.set_downmix_options(options);
+        true
+    }
+
+    /// Saves the named downmix presets to `path` as versioned JSON.
+    pub fn save_downmix_presets(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.downmix_presets.save(path)
+    }
+
+    /// Loads named downmix presets from `path` and replaces the engine library.
+    pub fn load_downmix_presets(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.downmix_presets = DownmixPresetLibrary::load(path)?;
+        Ok(())
     }
 
     /// Queues a non-spatial one-shot on the Master bus.
@@ -547,6 +593,7 @@ impl AudioEngine {
             buffer: Vec::new(),
             one_shots: self.one_shots.clone(),
             filter_state: MixerRuntime::default(),
+            downmix_presets: self.downmix_presets.clone(),
             downmix_states: BTreeMap::new(),
             one_shot_states: Vec::new(),
             last_listener: None,

@@ -356,8 +356,9 @@ impl AudioClip {
         self.downmix_to_with_options(channels, channel_mask, ::audio::DownmixOptions::default())
     }
 
-    /// Renders this clip into an explicit target channel layout with per-speaker gains and
-    /// low-frequency mix-in options for masked mono and stereo folds.
+    /// Renders this clip into an explicit target channel layout with speaker gains, delays,
+    /// bass redirection, crossover shape and low-frequency mix-in options for masked mono and
+    /// stereo folds.
     pub fn downmix_to_with_options(
         &self,
         channels: u16,
@@ -713,8 +714,10 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
     mix_clips_with_options(clips, ::audio::DownmixOptions::default())
 }
 
-/// Mixes clips like [`mix_clips`] with explicit per-speaker gains and low-frequency mix-in
-/// level for masked mono and stereo folds.
+/// Mixes clips like [`mix_clips`] with explicit downmix options (gains, per-speaker delays,
+/// bass redirection, crossover shape, LFE crossover and delay) for masked mono and stereo
+/// folds. A result wider than stereo keeps its layout and does not fold; use [`mix_clips_to_with_options`]
+/// or a narrower input mix for bass management.
 pub fn mix_clips_with_options(clips: &[AudioClip], options: ::audio::DownmixOptions) -> AudioClip {
     mix_clips_internal(clips, None, options)
 }
@@ -741,7 +744,7 @@ pub fn mix_clips_to(clips: &[AudioClip], channels: u16, channel_mask: u32) -> Au
 }
 
 /// Mixes clips into an explicit target channel layout like [`mix_clips_to`] with explicit
-/// per-speaker gains and low-frequency mix-in level for masked mono and stereo folds.
+/// downmix options for masked mono and stereo folds.
 pub fn mix_clips_to_with_options(
     clips: &[AudioClip],
     channels: u16,

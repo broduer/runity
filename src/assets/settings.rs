@@ -20,6 +20,9 @@ pub struct ProjectSettings {
     pub template: String,
     /// Runity version string that wrote the file.
     pub engine_version: String,
+    /// Name of the downmix preset selected for this project, or empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audio_downmix_preset: String,
 }
 
 impl Default for ProjectSettings {
@@ -30,6 +33,7 @@ impl Default for ProjectSettings {
             default_scene: DEFAULT_SCENE_PATH.to_string(),
             template: "3d".to_string(),
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            audio_downmix_preset: String::new(),
         }
     }
 }
@@ -44,6 +48,21 @@ impl ProjectSettings {
         };
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// Sets the selected project downmix preset name; blank names clear the selection.
+    pub fn set_audio_downmix_preset(&mut self, name: impl Into<String>) {
+        self.audio_downmix_preset = name.into().trim().to_string();
+    }
+
+    /// Returns the selected project downmix preset name, if one is set.
+    pub fn audio_downmix_preset(&self) -> Option<&str> {
+        let name = self.audio_downmix_preset.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
 
     /// Checks version, non-empty project name and template membership.

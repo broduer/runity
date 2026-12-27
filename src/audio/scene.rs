@@ -155,6 +155,7 @@ pub struct SceneAudioEngine<B: CoreAudioEngine = NullAudioEngine> {
     buffer: Vec<f32>,
     buffer_format: (u32, u16),
     clips: ClipCache,
+    downmix_presets: ::audio::DownmixPresetLibrary,
 }
 
 impl Default for SceneAudioEngine {
@@ -177,6 +178,7 @@ impl SceneAudioEngine<NullAudioEngine> {
             backend: NullAudioEngine::new(),
             buffer: Vec::new(),
             clips: ClipCache::default(),
+            downmix_presets: ::audio::DownmixPresetLibrary::with_builtins(),
         }
     }
 }
@@ -193,6 +195,7 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             buffer: self.buffer,
             buffer_format: self.buffer_format,
             clips: self.clips,
+            downmix_presets: self.downmix_presets,
         }
     }
 
@@ -242,6 +245,50 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     pub fn with_downmix_options(mut self, options: ::audio::DownmixOptions) -> Self {
         self.set_downmix_options(options);
         self
+    }
+
+    /// Returns the named downmix presets known to this engine.
+    pub fn downmix_presets(&self) -> &::audio::DownmixPresetLibrary {
+        &self.downmix_presets
+    }
+
+    /// Mutably borrows the named downmix presets.
+    pub fn downmix_presets_mut(&mut self) -> &mut ::audio::DownmixPresetLibrary {
+        &mut self.downmix_presets
+    }
+
+    /// Replaces the named downmix preset library.
+    pub fn set_downmix_presets(&mut self, presets: ::audio::DownmixPresetLibrary) {
+        self.downmix_presets = presets;
+    }
+
+    /// Adds or replaces a named downmix preset and returns the previous options, if any.
+    pub fn define_downmix_preset(
+        &mut self,
+        name: impl Into<String>,
+        options: ::audio::DownmixOptions,
+    ) -> Option<::audio::DownmixOptions> {
+        self.downmix_presets.insert(name, options)
+    }
+
+    /// Applies a named downmix preset to this engine, returning `true` when it exists.
+    pub fn use_downmix_preset(&mut self, name: &str) -> bool {
+        let Some(options) = self.downmix_presets.get(name) else {
+            return false;
+        };
+        self.set_downmix_options(options);
+        true
+    }
+
+    /// Saves the named downmix presets to `path` as versioned JSON.
+    pub fn save_downmix_presets(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.downmix_presets.save(path)
+    }
+
+    /// Loads named downmix presets from `path` and replaces the engine library.
+    pub fn load_downmix_presets(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.downmix_presets = ::audio::DownmixPresetLibrary::load(path)?;
+        Ok(())
     }
 
     /// Drains and returns the interleaved samples rendered since the last drain.
