@@ -2,7 +2,7 @@
 //! attenuation and stereo panning.
 
 use crate::clip::AudioClip;
-use crate::mask::{DownmixOptions, DownmixPlan};
+use crate::mask::{DownmixOptions, DownmixProcessor};
 use crate::source::{AudioSource, PlayState};
 use crate::spatial::{spatial_gains, SpatialListener};
 use crate::stream::WavStream;
@@ -23,9 +23,12 @@ use crate::stream::WavStream;
 /// speakers falls back to the overall average, and clips without a mask (or with an invalid
 /// mask) use positional averaging: all channels for mono output, or even channels for the left
 /// output and odd channels for the right output. [`AudioMixer::with_downmix_options`] and
-/// [`AudioMixer::set_downmix_options`] adjust per-speaker gains and the low-frequency mix-in
-/// level for masked folds. Sources can hold either an in-memory clip or a [`WavStream`];
-/// streaming sources decode only the frames the mixer requests.
+/// [`AudioMixer::set_downmix_options`] adjust per-speaker gains, bit trims, the low-frequency
+/// mix-in level, low-frequency low-pass crossover and delay for masked folds. The mixer keeps
+/// per-voice low-frequency filter and delay state across calls while the source index, media
+/// identity, sample rate, options and expected playback cursor match. Sources can hold either
+/// an in-memory clip or a [`WavStream`]; streaming sources decode only the frames the mixer
+/// requests.
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
@@ -39,8 +42,9 @@ pub struct AudioMixer {
     pub sample_rate: u32,
     /// Output channel count (`1` = mono, `2` = stereo).
     pub channels: u16,
-    /// Speaker gains and low-frequency mix-in level for masked folds.
+    /// Speaker gains, bit trims and low-frequency handling for masked folds.
     pub downmix: DownmixOptions,
+    voice_states: Vec<Option<VoiceDownmixState>>,
 }
 
 impl Default for AudioMixer {
@@ -58,6 +62,7 @@ impl AudioMixer {
             sample_rate: sample_rate.max(1),
             channels: channels.clamp(1, 2),
             downmix: DownmixOptions::default(),
+            voice_states: Vec::new(),
         }
     }
 
@@ -163,7 +168,16 @@ impl AudioMixer {
         let channels = self.channels as usize;
         let frames = output.len() / channels;
         output.fill(0.0);
-        for source in sources.iter_mut() {
+        if self.voice_states.len() != sources.len() {
+            self.voice_states.resize_with(sources.len(), || None);
+        }
+        let output_rate = self.sample_rate;
+        let options = self.downmix;
+        for (index, source) in sources.iter_mut().enumerate() {
+            if source.play_state == PlayState::Stopped {
+                self.voice_states[index] = None;
+                continue;
+            }
             if source.play_state != PlayState::Playing {
                 continue;
             }
@@ -175,9 +189,10 @@ impl AudioMixer {
                     output,
                     frames,
                     channels,
-                    self.sample_rate,
+                    output_rate,
                     listener,
-                    self.downmix,
+                    options,
+                    &mut self.voice_states[index],
                 );
             } else if let Some(stream) = source.cloned_stream() {
                 mix_source(
@@ -186,10 +201,13 @@ impl AudioMixer {
                     output,
                     frames,
                     channels,
-                    self.sample_rate,
+                    output_rate,
                     listener,
-                    self.downmix,
+                    options,
+                    &mut self.voice_states[index],
                 );
+            } else {
+                self.voice_states[index] = None;
             }
         }
         for sample in output.iter_mut() {
@@ -210,6 +228,38 @@ pub fn mix_sources(
     frames: usize,
 ) -> Vec<f32> {
     AudioMixer::new(sample_rate, channels).mix(sources, frames)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MediaKey {
+    Clip {
+        ptr: usize,
+        len: usize,
+        sample_rate: u32,
+        channels: u16,
+        channel_mask: u32,
+    },
+    Stream {
+        id: usize,
+        sample_rate: u32,
+        channels: u16,
+        frames: usize,
+        channel_mask: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct VoiceDownmixState {
+    media: MediaKey,
+    sample_rate: u32,
+    output_channels: usize,
+    options: DownmixOptions,
+    expected_cursor: f64,
+    processor: DownmixProcessor,
+}
+
+fn cursor_matches(expected: f64, actual: f64) -> bool {
+    (expected - actual).abs() <= 1e-5 * (1.0 + expected.abs().max(actual.abs()))
 }
 
 enum SourceMedia<'a> {
@@ -246,6 +296,25 @@ impl SourceMedia<'_> {
         }
     }
 
+    fn identity(&self) -> MediaKey {
+        match self {
+            Self::Clip(clip) => MediaKey::Clip {
+                ptr: clip.samples.as_ptr() as usize,
+                len: clip.samples.len(),
+                sample_rate: clip.sample_rate,
+                channels: clip.channels,
+                channel_mask: clip.channel_mask,
+            },
+            Self::Stream(stream) => MediaKey::Stream {
+                id: stream.identity_id(),
+                sample_rate: stream.sample_rate(),
+                channels: stream.channels(),
+                frames: stream.frames(),
+                channel_mask: stream.channel_mask().unwrap_or(0),
+            },
+        }
+    }
+
     fn load_frame(&self, frame: usize, out: &mut Vec<f32>) {
         let channels = self.channels();
         out.clear();
@@ -272,14 +341,16 @@ fn mix_source(
     output_rate: u32,
     listener: Option<SpatialListener>,
     options: DownmixOptions,
+    state: &mut Option<VoiceDownmixState>,
 ) {
     let media_frames = media.frames();
     let media_rate = media.sample_rate();
-    let downmix = DownmixPlan::with_options(media.channel_mask(), media.channels(), options);
     if media_frames == 0 || media_rate == 0 {
         source.stop();
+        *state = None;
         return;
     }
+    let media_key = media.identity();
     let (left_gain, right_gain, center_gain) = spatial_gains(
         source.volume,
         source.position,
@@ -299,14 +370,29 @@ fn mix_source(
     if source.looping {
         cursor = cursor.rem_euclid(media_frames_f);
     }
+    let options = options.sanitized();
+    let mut processor = match state.take() {
+        Some(existing)
+            if existing.media == media_key
+                && existing.sample_rate == output_rate
+                && existing.output_channels == output_channels
+                && existing.options == options
+                && cursor_matches(existing.expected_cursor, cursor) =>
+        {
+            existing.processor
+        }
+        _ => DownmixProcessor::new(media.channel_mask(), media.channels(), output_rate, options),
+    };
     let mut frame_a = Vec::new();
     let mut frame_b = Vec::new();
+    let mut folded = [0.0f32; 2];
 
     for output_frame in 0..output_frames {
         if source.looping {
             cursor = cursor.rem_euclid(media_frames_f);
         } else if cursor >= media_frames_f {
             source.stop();
+            *state = None;
             return;
         }
         let base = cursor.floor();
@@ -321,15 +407,13 @@ fn mix_source(
         let needs_next = fraction > 0.0;
         if needs_next {
             media.load_frame(frame1, &mut frame_b);
+            for (a, b) in frame_a.iter_mut().zip(frame_b.iter()) {
+                *a += (*b - *a) * fraction;
+            }
         }
+        processor.fold_frame(&frame_a, output_channels, &mut folded);
         for channel in 0..output_channels {
-            let sample = if needs_next {
-                let a = downmix.sample(&frame_a, channel, output_channels);
-                let b = downmix.sample(&frame_b, channel, output_channels);
-                a + (b - a) * fraction
-            } else {
-                downmix.sample(&frame_a, channel, output_channels)
-            };
+            let sample = folded[channel.min(1)];
             let sample = if sample.is_finite() { sample } else { 0.0 };
             let gain = if output_channels >= 2 {
                 match channel {
@@ -348,10 +432,19 @@ fn mix_source(
             source.set_cursor_frames(cursor);
         } else if cursor >= media_frames_f {
             source.stop();
+            *state = None;
             return;
         } else {
             source.set_cursor_frames(cursor);
         }
     }
     source.set_cursor_frames(cursor);
+    *state = Some(VoiceDownmixState {
+        media: media_key,
+        sample_rate: output_rate,
+        output_channels,
+        options,
+        expected_cursor: cursor,
+        processor,
+    });
 }

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use audio::{
     decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, speaker_lane_map, write_wav,
     write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, DownmixOptions,
-    DownmixPlan, NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream,
+    DownmixPlan, DownmixProcessor, NullAudioEngine, PlayState, SpatialListener, WavEncoding,
+    WavStream,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -1862,6 +1863,7 @@ fn downmix_options_apply_speaker_gains_and_lfe() {
             right_gain: 0.0,
             center_gain: 0.0,
             lfe_gain: 0.0,
+            ..DownmixOptions::default()
         }
     );
     let sanitized_plan = DownmixPlan::with_options(0x3F, 6, bad);
@@ -1881,6 +1883,187 @@ fn downmix_options_apply_speaker_gains_and_lfe() {
     assert!(approx(lfe_only.sample(&[0.9], 0, 2), 0.9));
     assert!(approx(lfe_only.sample(&[0.9], 1, 2), 0.9));
     assert!(approx(lfe_only.sample(&[0.9], 0, 1), 0.9));
+}
+
+#[test]
+fn downmix_speaker_bit_gains_scale_front_surround_and_back() {
+    // 7.1 channel order: FL, FR, FC, LFE, BL, BR, SL, SR.
+    let frame = [1.0f32, 1.0, 1.0, 0.8, 1.0, 1.0, 1.0, 1.0];
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_front_gain(1.0)
+        .with_surround_gain(0.5)
+        .with_back_gain(0.25);
+    assert_eq!(options.speaker_gains[0], 1.0);
+    assert_eq!(options.speaker_gains[4], 0.25);
+    assert_eq!(options.speaker_gains[9], 0.5);
+    assert_eq!(options.speaker_gains[10], 0.5);
+
+    // Front stays 1.0, back uses 0.25 and side uses 0.5; each stereo side also includes the
+    // center speaker, and LFE averages 0.8 * 0.5 mix level.
+    let lfe_mix = 0.4;
+    let side = (1.0 + 0.25 + 0.5 + 1.0) / 4.0 + lfe_mix;
+    let mono = (3.0 + 2.0 * 0.25 + 2.0 * 0.5) / 7.0 + lfe_mix;
+    let plan = DownmixPlan::with_options(0x63F, 8, options);
+    let actual_left = plan.sample(&frame, 0, 2);
+    let actual_mono = plan.sample(&frame, 0, 1);
+    assert!(
+        approx(actual_left, side),
+        "left {actual_left} expected {side}"
+    );
+    assert!(approx(plan.sample(&frame, 1, 2), side));
+    assert!(
+        approx(actual_mono, mono),
+        "mono {actual_mono} expected {mono}"
+    );
+
+    // The stateful processor uses the same gains when filter and delay are bypassed.
+    let mut processor = DownmixProcessor::new(0x63F, 8, 8_000, options);
+    let mut folded = [0.0f32; 2];
+    processor.fold_frame(&frame, 2, &mut folded);
+    assert!(approx(folded[0], side));
+    assert!(approx(folded[1], side));
+
+    // Per-bit overrides beat the group helpers; the LFE bit trim scales the LFE signal.
+    let tuned = options.with_speaker_gain(3, 0.5).with_speaker_gain(4, 1.0);
+    let left = (1.0 + 1.0 + 0.5 + 1.0) / 4.0 + 0.5 * (0.8 * 0.5);
+    let right = (1.0 + 0.25 + 0.5 + 1.0) / 4.0 + 0.5 * (0.8 * 0.5);
+    let plan = DownmixPlan::with_options(0x63F, 8, tuned);
+    assert!(approx(plan.sample(&frame, 0, 2), left));
+    assert!(approx(plan.sample(&frame, 1, 2), right));
+
+    // A front group trim affects front speakers only.
+    let front = options.with_front_gain(0.5);
+    let plan = DownmixPlan::with_options(0x63F, 8, front);
+    let expected_left = (0.5 + 0.25 + 0.5 + 0.5) / 4.0 + lfe_mix;
+    assert!(approx(plan.sample(&frame, 0, 2), expected_left));
+
+    // Invalid trims sanitize to zero, out-of-range bits are ignored, delay clamps to 500 ms.
+    let bad = DownmixOptions::new()
+        .with_speaker_gain(0, -1.0)
+        .with_speaker_gain(1, f32::NAN)
+        .with_lfe_crossover_hz(f32::INFINITY)
+        .with_lfe_delay_ms(900.0)
+        .with_speaker_gain(18, 0.5);
+    let clean = bad.sanitized();
+    assert_eq!(clean.speaker_gains[0], 0.0);
+    assert_eq!(clean.speaker_gains[1], 0.0);
+    assert_eq!(clean.speaker_gains[2], 1.0);
+    assert_eq!(clean.lfe_crossover_hz, 0.0);
+    assert_eq!(clean.lfe_delay_ms, 500.0);
+    assert_eq!(
+        DownmixOptions::new().with_speaker_gain(18, 0.5),
+        DownmixOptions::default()
+    );
+}
+
+#[test]
+fn lfe_lowpass_delay_and_chunk_consistency() {
+    let lfe_input = [0.8f32, 0.0, 0.8, 0.0];
+    let mut samples = Vec::new();
+    for value in lfe_input {
+        samples.extend_from_slice(&[0.0, 0.0, 0.0, value, 0.0, 0.0]);
+    }
+    let clip = AudioClip::new(samples, 1_000, 6).with_channel_mask(0x3F);
+    let cutoff = 250.0f32;
+    let options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_lfe_crossover_hz(cutoff)
+        .with_lfe_delay_ms(1.0);
+    let alpha = (-std::f64::consts::TAU * cutoff as f64 / 1_000.0).exp() as f32;
+    let mut lowpass = 0.0f32;
+    let mut filtered = Vec::new();
+    for input in lfe_input {
+        lowpass = (1.0 - alpha) * input + alpha * lowpass;
+        filtered.push(lowpass);
+    }
+    // One-pole low-pass first, then a one-frame delay.
+    let expected = [0.0, filtered[0], filtered[1], filtered[2]];
+
+    let stereo = clip.to_stereo_with_options(options);
+    let mono = clip.to_mono_with_options(options);
+    for frame in 0..4 {
+        for channel in 0..2 {
+            assert!(
+                (stereo.sample(frame, channel) - expected[frame]).abs() < 1e-5,
+                "stereo frame {frame} channel {channel}"
+            );
+        }
+        assert!((mono.sample(frame, 0) - expected[frame]).abs() < 1e-5);
+    }
+    assert!(filtered[0] > 0.0 && filtered[0] < 0.8);
+    assert!(filtered[1] < filtered[0]);
+
+    // Stateful processor matches, persists across frames, and reset clears filter and delay.
+    let mut processor = DownmixProcessor::new(0x3F, 6, 1_000, options);
+    assert_eq!(processor.options(), options);
+    assert!(processor.matches(0x3F, 6, 1_000, options));
+    assert!(!processor.matches(0x3F, 6, 1_000, options.with_lfe_delay_ms(2.0)));
+    assert!(!processor.matches(0x3F, 8, 1_000, options));
+    let frame = [0.0, 0.0, 0.0, 0.8, 0.0, 0.0];
+    let mut out = [1.0f32; 2];
+    processor.fold_frame(&frame, 2, &mut out);
+    assert_eq!(out, [0.0, 0.0], "first delayed frame is silent");
+    processor.fold_frame(&[0.0; 6], 2, &mut out);
+    assert!((out[0] - filtered[0]).abs() < 1e-5);
+    processor.reset();
+    processor.fold_frame(&frame, 2, &mut out);
+    assert_eq!(out, [0.0, 0.0], "reset clears filter and delay history");
+
+    // Positional folds ignore options, including filter and delay.
+    let plain = AudioClip::new(vec![0.2, 0.4, 0.6, 0.8], 1_000, 4);
+    let positional = plain.downmix_to_with_options(2, 0x3, options);
+    assert_eq!(positional.samples, plain.to_stereo().samples);
+
+    // The mixer keeps filter and delay state across calls and matches one long mix.
+    let mut single_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut single_source = AudioSource::new(clip.clone());
+    single_source.play();
+    let single = single_mixer.mix(std::slice::from_mut(&mut single_source), 4);
+    assert_eq!(single.len(), 8);
+    for frame in 0..4 {
+        for channel in 0..2 {
+            let mixed = single[frame * 2 + channel];
+            let bounced = stereo.sample(frame, channel);
+            assert!(
+                (mixed - bounced).abs() < 1e-5,
+                "mixer frame {frame} channel {channel}: {mixed} vs {bounced}"
+            );
+        }
+    }
+    let mut chunk_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut chunk_source = AudioSource::new(clip.clone());
+    chunk_source.play();
+    let mut chunked = chunk_mixer.mix(std::slice::from_mut(&mut chunk_source), 2);
+    chunked.extend_from_slice(&chunk_mixer.mix(std::slice::from_mut(&mut chunk_source), 2));
+    assert_eq!(chunked.len(), single.len());
+    for (a, b) in single.iter().zip(&chunked) {
+        assert!((a - b).abs() < 1e-5, "chunked mix {a} vs {b}");
+    }
+
+    // Stopping and replaying resets the filter and delay state.
+    let mut restart_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut restart_source = AudioSource::new(clip.clone());
+    restart_source.play();
+    let first = restart_mixer.mix(std::slice::from_mut(&mut restart_source), 2);
+    assert!((first[2] - filtered[0]).abs() < 1e-5);
+    restart_source.stop();
+    restart_source.play();
+    let restarted = restart_mixer.mix(std::slice::from_mut(&mut restart_source), 2);
+    for (a, b) in first.iter().zip(&restarted) {
+        assert!((a - b).abs() < 1e-5, "restarted mix {a} vs {b}");
+    }
+
+    // Streaming sources share the same stateful fold.
+    let bytes = encode_wav(&clip).unwrap();
+    let stream = WavStream::from_wav_bytes(&bytes).unwrap();
+    let mut stream_mixer = AudioMixer::new(1_000, 2).with_downmix_options(options);
+    let mut stream_source = AudioSource::from_stream(stream);
+    stream_source.play();
+    let streamed = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 4);
+    for (a, b) in single.iter().zip(&streamed) {
+        assert!((a - b).abs() < 1e-4, "streamed mix {a} vs {b}");
+    }
 }
 
 #[test]
@@ -2105,4 +2288,53 @@ fn wav_encode_and_decode_share_the_sample_rate_limit() {
     assert!(decode_wav(&patched).is_err());
     let zero = AudioClip::new(vec![0.0], 0, 1);
     assert!(encode_wav(&zero).is_err());
+}
+
+#[test]
+fn wav_writer_encodes_64_bit_float_and_round_trips() {
+    let clip = AudioClip::mono(vec![-1.0, -0.5, 0.25, 1.0], 16_000);
+    let bytes = encode_wav_with(&clip, WavEncoding::Float64).unwrap();
+    assert_eq!(WavEncoding::Float64.bits_per_sample(), 64);
+    assert_eq!(WavEncoding::Float64.bytes_per_sample(), 8);
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 3);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 64);
+    assert_eq!(bytes.len(), 44 + 32);
+    assert_eq!(&bytes[44..52], &(-1.0f64).to_le_bytes());
+    assert_eq!(&bytes[52..60], &(-0.5f64).to_le_bytes());
+    let decoded = decode_wav(&bytes).unwrap();
+    for (actual, expected) in decoded.samples.iter().zip(&clip.samples) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+
+    // Non-finite samples sanitize to zero before widening.
+    let bad = AudioClip::mono(
+        vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+        16_000,
+    );
+    let decoded = decode_wav(&encode_wav_with(&bad, WavEncoding::Float64).unwrap()).unwrap();
+    for (actual, expected) in decoded.samples.iter().zip([0.0, 0.0, 0.0, 0.5]) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+
+    // Multichannel extensible output writes 64-bit valid bits and the float subformat.
+    let surround =
+        AudioClip::new(vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5], 8_000, 6).with_channel_mask(0x3F);
+    let bytes = encode_wav_with(&surround, WavEncoding::Float64).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 64);
+    assert_eq!(u16::from_le_bytes([bytes[38], bytes[39]]), 64);
+    assert_eq!(
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        0x3F
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+        3
+    );
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channels, 6);
+    assert_eq!(decoded.channel_mask(), Some(0x3F));
+    for (actual, expected) in decoded.samples.iter().zip(&surround.samples) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
 }

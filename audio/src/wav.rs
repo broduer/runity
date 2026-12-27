@@ -46,8 +46,8 @@ impl std::error::Error for WavError {}
 /// 16-byte `fmt` chunk; multichannel clips and clips with a non-zero channel mask use
 /// WAVE_FORMAT_EXTENSIBLE with the clip's channel mask and `valid_bits` equal to the container
 /// bits. PCM samples are clamped to `-1.0..=1.0` and non-finite values become `0.0` before
-/// conversion; 8-bit PCM is unsigned, wider PCM is signed little-endian, and 32-bit float is
-/// IEEE 754.
+/// conversion; 8-bit PCM is unsigned, wider PCM is signed little-endian, and 32-bit and
+/// 64-bit float are IEEE 754.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum WavEncoding {
     /// 8-bit unsigned PCM samples.
@@ -61,6 +61,9 @@ pub enum WavEncoding {
     Pcm32,
     /// 32-bit IEEE float samples.
     Float32,
+    /// 64-bit IEEE float samples. Inputs are widened from the clamped, sanitized `f32` clip
+    /// sample, and the decoder narrows and clamps them back to `f32`.
+    Float64,
 }
 
 impl WavEncoding {
@@ -71,6 +74,7 @@ impl WavEncoding {
             Self::Pcm16 => 16,
             Self::Pcm24 => 24,
             Self::Pcm32 | Self::Float32 => 32,
+            Self::Float64 => 64,
         }
     }
 
@@ -82,7 +86,7 @@ impl WavEncoding {
     fn format_tag(self) -> u16 {
         match self {
             Self::Pcm8 | Self::Pcm16 | Self::Pcm24 | Self::Pcm32 => 1,
-            Self::Float32 => 3,
+            Self::Float32 | Self::Float64 => 3,
         }
     }
 }
@@ -545,6 +549,9 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
             }
             WavEncoding::Float32 => {
                 bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            WavEncoding::Float64 => {
+                bytes.extend_from_slice(&(sample as f64).to_le_bytes());
             }
         }
     }

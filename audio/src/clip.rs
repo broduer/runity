@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::mask::{is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixPlan};
+use crate::mask::{is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixProcessor};
 use crate::wav::{self, WavEncoding, WavError};
 
 /// A shared handle to an [`AudioClip`].
@@ -242,8 +242,9 @@ impl AudioClip {
     ///
     /// `channels` clamps to `1..=32` and `channel_mask` is kept only when
     /// [`is_valid_channel_mask`] accepts it for `channels`; an invalid mask becomes `0`.
-    /// Mono and stereo targets fold frames through [`DownmixPlan`] built from the source mask,
-    /// so wide masked clips render to mono or stereo with speaker routing. Wider targets map
+    /// Mono and stereo targets fold frames through [`DownmixProcessor`] built from the source
+    /// mask and sample rate, so wide masked clips render to mono or stereo with speaker routing
+    /// and low-frequency filter and delay controls. Wider targets map
     /// source speakers to target lanes by matching speaker bits when both masks are valid,
     /// dropping source speakers the target layout lacks. Without two valid masks, wider
     /// targets copy channels by index, duplicate a mono source to every channel, duplicate the
@@ -257,8 +258,9 @@ impl AudioClip {
     /// Renders this clip into an explicit target channel layout with the given
     /// [`DownmixOptions`].
     ///
-    /// Routing and validation match [`AudioClip::downmix_to`]; the options apply to masked
-    /// mono and stereo folds and are ignored for wider targets and positional folds.
+    /// Routing and validation match [`AudioClip::downmix_to`]; the options, including
+    /// per-speaker trims and the low-frequency crossover and delay, apply to masked mono and
+    /// stereo folds and are ignored for wider targets and positional folds.
     pub fn downmix_to_with_options(
         &self,
         channels: u16,
@@ -288,17 +290,27 @@ impl AudioClip {
         } else {
             0
         };
+        let mut fold = if dst_ch <= 2 {
+            Some(DownmixProcessor::new(
+                src_mask,
+                src_ch,
+                self.sample_rate,
+                options,
+            ))
+        } else {
+            None
+        };
         let route = if dst_ch <= 2 {
-            DownmixRoute::Fold(DownmixPlan::with_options(src_mask, src_ch, options))
+            None
         } else if src_mask != 0 && channel_mask != 0 {
             match speaker_lane_map(src_mask, channel_mask, self.channels) {
-                Some(lanes) => DownmixRoute::Lanes(lanes),
-                None => DownmixRoute::Positional,
+                Some(lanes) => Some(DownmixRoute::Lanes(lanes)),
+                None => Some(DownmixRoute::Positional),
             }
         } else if src_ch == 1 {
-            DownmixRoute::Mono
+            Some(DownmixRoute::Mono)
         } else {
-            DownmixRoute::Positional
+            Some(DownmixRoute::Positional)
         };
         let mut frame = vec![0.0f32; src_ch];
         for frame_index in 0..src_frames {
@@ -307,25 +319,28 @@ impl AudioClip {
                 *slot = sanitize_sample(self.samples[src_base + source]);
             }
             let dst = &mut samples[frame_index * dst_ch..(frame_index + 1) * dst_ch];
-            match &route {
-                DownmixRoute::Fold(plan) => {
-                    for (channel, slot) in dst.iter_mut().enumerate() {
-                        *slot = sanitize_sample(plan.sample(&frame, channel, dst_ch));
-                    }
+            if let Some(processor) = fold.as_mut() {
+                let mut folded = [0.0f32; 2];
+                processor.fold_frame(&frame, dst_ch, &mut folded);
+                for (channel, slot) in dst.iter_mut().enumerate() {
+                    *slot = sanitize_sample(folded[channel.min(1)]);
                 }
-                DownmixRoute::Mono => {
+                continue;
+            }
+            match route.as_ref() {
+                Some(DownmixRoute::Mono) => {
                     for slot in dst.iter_mut() {
                         *slot = frame[0];
                     }
                 }
-                DownmixRoute::Lanes(lanes) => {
+                Some(DownmixRoute::Lanes(lanes)) => {
                     for (source, dest) in lanes.iter().enumerate() {
                         if let Some(dest) = *dest {
                             dst[dest] = frame[source];
                         }
                     }
                 }
-                DownmixRoute::Positional => {
+                _ => {
                     for (channel, slot) in dst.iter_mut().enumerate() {
                         *slot = frame[channel.min(src_ch - 1)];
                     }
@@ -367,7 +382,6 @@ impl AudioClip {
 
 /// Frame routing used by [`AudioClip::downmix_to_with_options`].
 enum DownmixRoute {
-    Fold(DownmixPlan),
     Mono,
     Lanes(Vec<Option<usize>>),
     Positional,

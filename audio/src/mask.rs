@@ -55,13 +55,26 @@ pub fn speaker_lane_map(
     (lanes.len() == channels as usize).then_some(lanes)
 }
 
+/// WAVE speaker bits in the front group: front left, front right, front center, front left of
+/// center, front right of center and the top front speakers.
+const FRONT_SPEAKER_BITS: [u32; 8] = [0, 1, 2, 6, 7, 12, 13, 14];
+/// WAVE speaker bits in the side group: side left and side right.
+const SIDE_SPEAKER_BITS: [u32; 2] = [9, 10];
+/// WAVE speaker bits in the back group: back left, back right, back center and the top back
+/// speakers.
+const BACK_SPEAKER_BITS: [u32; 6] = [4, 5, 8, 15, 16, 17];
+
 /// Per-speaker gains and low-frequency handling used when a masked clip folds to stereo or
 /// mono.
 ///
-/// Gains scale speaker categories before the equal-weight fold, so the divisor stays the number
-/// of folded channels. The defaults match the plain fold: left, right and center speakers use
-/// gain `1.0`, and low-frequency channels are omitted (`lfe_gain` is `0.0`). Options apply to
-/// masked folds only; positional folds for clips without a valid mask ignore them.
+/// Gains scale speakers before the equal-weight fold, so the divisor stays the number of folded
+/// channels. Each speaker bit uses its category gain (`left_gain`, `right_gain`, `center_gain`
+/// or `lfe_gain`) multiplied by its per-speaker trim from `speaker_gains`. The defaults match
+/// the plain fold: category gains `1.0`, all speaker trims `1.0`, low-frequency channels
+/// omitted (`lfe_gain` is `0.0`), filter bypassed and no delay. Options apply to masked folds
+/// only; positional folds for clips without a valid mask ignore them. `DownmixPlan::sample` is
+/// stateless and applies only gains and the low-frequency level; use [`DownmixProcessor`] for
+/// the low-frequency low-pass filter and delay.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DownmixOptions {
     /// Gain applied to left-position speakers before the fold. Default `1.0`.
@@ -73,6 +86,18 @@ pub struct DownmixOptions {
     /// Level of the low-frequency average added equally to stereo and mono folds. Default
     /// `0.0`, which omits low-frequency channels.
     pub lfe_gain: f32,
+    /// Per-speaker gain trims indexed by WAVE speaker bit (`0..18`, in the bit order listed by
+    /// [`is_valid_channel_mask`]). Every entry defaults to `1.0`. The effective gain for a
+    /// speaker is its category gain multiplied by this trim; the low-frequency bit multiplies
+    /// the low-frequency signal before averaging, and `lfe_gain` remains the mix-in level.
+    pub speaker_gains: [f32; 18],
+    /// Low-frequency low-pass crossover frequency in Hz. `0.0` bypasses the filter. A positive
+    /// value below half the processor sample rate enables a one-pole low-pass filter on the
+    /// low-frequency average before mix-in. Default `0.0`.
+    pub lfe_crossover_hz: f32,
+    /// Delay of the low-frequency mix-in in milliseconds. `0.0` adds no delay. Sanitizing
+    /// clamps it to `0.0..=500.0`. Default `0.0`.
+    pub lfe_delay_ms: f32,
 }
 
 impl Default for DownmixOptions {
@@ -82,13 +107,16 @@ impl Default for DownmixOptions {
             right_gain: 1.0,
             center_gain: 1.0,
             lfe_gain: 0.0,
+            speaker_gains: [1.0; 18],
+            lfe_crossover_hz: 0.0,
+            lfe_delay_ms: 0.0,
         }
     }
 }
 
 impl DownmixOptions {
-    /// Creates the default options: unity left, right and center gains and no low-frequency
-    /// mix-in.
+    /// Creates the default options: unity category gains and speaker trims, no low-frequency
+    /// mix-in, filter bypassed and no delay.
     pub fn new() -> Self {
         Self::default()
     }
@@ -117,8 +145,64 @@ impl DownmixOptions {
         self
     }
 
-    /// Returns a copy with finite non-negative gains; negative or non-finite gains become
-    /// `0.0`.
+    /// Sets one speaker-bit trim (`0..18`, in the bit order listed by
+    /// [`is_valid_channel_mask`]). Bits above `17` are ignored.
+    pub fn with_speaker_gain(mut self, bit: u32, gain: f32) -> Self {
+        if (bit as usize) < self.speaker_gains.len() {
+            self.speaker_gains[bit as usize] = gain;
+        }
+        self
+    }
+
+    /// Sets the trim for every front speaker bit: front left, front right, front center, front
+    /// left of center, front right of center and the top front speakers.
+    pub fn with_front_gain(mut self, gain: f32) -> Self {
+        for bit in FRONT_SPEAKER_BITS {
+            self.speaker_gains[bit as usize] = gain;
+        }
+        self
+    }
+
+    /// Sets the trim for every surround speaker bit: side left, side right, back left, back
+    /// right, back center and the top back speakers.
+    pub fn with_surround_gain(mut self, gain: f32) -> Self {
+        self = self.with_side_gain(gain).with_back_gain(gain);
+        self
+    }
+
+    /// Sets the trim for the side speakers: side left and side right.
+    pub fn with_side_gain(mut self, gain: f32) -> Self {
+        for bit in SIDE_SPEAKER_BITS {
+            self.speaker_gains[bit as usize] = gain;
+        }
+        self
+    }
+
+    /// Sets the trim for the back speakers: back left, back right, back center and the top
+    /// back speakers.
+    pub fn with_back_gain(mut self, gain: f32) -> Self {
+        for bit in BACK_SPEAKER_BITS {
+            self.speaker_gains[bit as usize] = gain;
+        }
+        self
+    }
+
+    /// Sets the low-frequency low-pass crossover in Hz (`0.0` bypasses the filter).
+    pub fn with_lfe_crossover_hz(mut self, cutoff_hz: f32) -> Self {
+        self.lfe_crossover_hz = cutoff_hz;
+        self
+    }
+
+    /// Sets the low-frequency mix-in delay in milliseconds (`0.0` adds no delay; sanitized to
+    /// `0.0..=500.0`).
+    pub fn with_lfe_delay_ms(mut self, delay_ms: f32) -> Self {
+        self.lfe_delay_ms = delay_ms;
+        self
+    }
+
+    /// Returns a copy with finite non-negative gains and trims, negative or non-finite
+    /// crossover set to `0.0`, and delay clamped to `0.0..=500.0` ms. Negative or non-finite
+    /// gains and trims become `0.0`.
     pub fn sanitized(self) -> Self {
         fn gain(value: f32) -> f32 {
             if value.is_finite() {
@@ -127,11 +211,28 @@ impl DownmixOptions {
                 0.0
             }
         }
+        let mut speaker_gains = [1.0f32; 18];
+        for (slot, &value) in speaker_gains.iter_mut().zip(self.speaker_gains.iter()) {
+            *slot = gain(value);
+        }
+        let lfe_crossover_hz = if self.lfe_crossover_hz.is_finite() && self.lfe_crossover_hz > 0.0 {
+            self.lfe_crossover_hz
+        } else {
+            0.0
+        };
+        let lfe_delay_ms = if self.lfe_delay_ms.is_finite() {
+            self.lfe_delay_ms.clamp(0.0, 500.0)
+        } else {
+            0.0
+        };
         Self {
             left_gain: gain(self.left_gain),
             right_gain: gain(self.right_gain),
             center_gain: gain(self.center_gain),
             lfe_gain: gain(self.lfe_gain),
+            speaker_gains,
+            lfe_crossover_hz,
+            lfe_delay_ms,
         }
     }
 }
@@ -169,8 +270,12 @@ pub(crate) fn speaker_side(bit: u32) -> Option<SpeakerSide> {
 /// non-zero mask, left-position speakers and center speakers feed the left output,
 /// right-position speakers and center speakers feed the right output, and low-frequency
 /// channels are omitted unless `lfe_gain` is above zero, in which case their average is added
-/// equally to both outputs. Mono output averages all non-low-frequency channels plus the
-/// low-frequency mix-in, and a side with no speakers falls back to the overall average. A
+/// equally to both outputs. Every speaker's category gain is multiplied by its per-speaker bit
+/// trim, and low-frequency speakers apply their bit trim to the low-frequency signal before
+/// averaging. `sample` is stateless: it does not apply `lfe_crossover_hz` or `lfe_delay_ms`;
+/// use [`DownmixProcessor`] when those time-domain controls are needed. Mono output averages
+/// all non-low-frequency channels plus the low-frequency mix-in, and a side with no speakers
+/// falls back to the overall average. A
 /// layout with only low-frequency channels keeps its average so it does not fall silent. With
 /// an unspecified or invalid mask, or a channel count above 32, the plan folds positionally and
 /// ignores the options: all channels average for mono output, and even channels feed the left
@@ -178,6 +283,7 @@ pub(crate) fn speaker_side(bit: u32) -> Option<SpeakerSide> {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DownmixPlan {
     sides: [SpeakerSide; MAX_DOWNMIX_CHANNELS],
+    bits: [u8; MAX_DOWNMIX_CHANNELS],
     channels: usize,
     masked: bool,
     options: DownmixOptions,
@@ -203,6 +309,7 @@ impl DownmixPlan {
         let options = options.sanitized();
         let mut plan = Self {
             sides: [SpeakerSide::Center; MAX_DOWNMIX_CHANNELS],
+            bits: [0; MAX_DOWNMIX_CHANNELS],
             channels,
             masked: false,
             options,
@@ -222,6 +329,7 @@ impl DownmixPlan {
                     return plan;
                 };
                 plan.sides[used] = side;
+                plan.bits[used] = bit as u8;
                 used += 1;
             }
         }
@@ -269,21 +377,22 @@ impl DownmixPlan {
         let mut lfe_sum = 0.0f32;
         let mut lfe_count = 0usize;
         for (index, &sample) in frame.iter().enumerate() {
+            let trim = options.speaker_gains[self.bits[index] as usize];
             match self.sides[index] {
                 SpeakerSide::Left => {
-                    left_sum += sample * options.left_gain;
+                    left_sum += sample * options.left_gain * trim;
                     left_count += 1;
                 }
                 SpeakerSide::Right => {
-                    right_sum += sample * options.right_gain;
+                    right_sum += sample * options.right_gain * trim;
                     right_count += 1;
                 }
                 SpeakerSide::Center => {
-                    center_sum += sample * options.center_gain;
+                    center_sum += sample * options.center_gain * trim;
                     center_count += 1;
                 }
                 SpeakerSide::LowFrequency => {
-                    lfe_sum += sample;
+                    lfe_sum += sample * trim;
                     lfe_count += 1;
                 }
             }
@@ -314,6 +423,214 @@ impl DownmixPlan {
         } else {
             full_average
         }
+    }
+}
+
+/// Stateful mono/stereo downmix processor for one voice.
+///
+/// Folds frames with the same speaker-mask routing and gains as [`DownmixPlan`], including the
+/// per-speaker bit trims, and adds the time-domain low-frequency controls from
+/// [`DownmixOptions`]: the low-frequency average passes through a one-pole low-pass filter
+/// (`lfe_crossover_hz`) and then a whole-frame delay (`lfe_delay_ms`) before the `lfe_gain`
+/// mix-in. Both use the processor sample rate. The filter coefficient is
+/// `alpha = exp(-2 * pi * cutoff / sample_rate)` with update `y = (1 - alpha) * x + alpha * y`;
+/// cutoffs at or above half the sample rate bypass the filter. Delay is rounded to the nearest
+/// frame. Filter and delay start silent; call [`DownmixProcessor::reset`] to clear them.
+/// Positional folds (unspecified or invalid masks) ignore options and do not use the time
+/// state. A layout with only low-frequency channels returns the processed low-frequency
+/// average so it does not fall silent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownmixProcessor {
+    plan: DownmixPlan,
+    source_mask: u32,
+    source_channels: usize,
+    sample_rate: u32,
+    alpha: f32,
+    lowpass: f32,
+    delay_line: Vec<f32>,
+    delay_index: usize,
+}
+
+impl DownmixProcessor {
+    /// Builds a processor for a WAVE `channel_mask`, `channels` source channels, `sample_rate`
+    /// in Hz and [`DownmixOptions`]. A zero sample rate is treated as `1`, and options are
+    /// sanitized.
+    pub fn new(
+        channel_mask: u32,
+        channels: usize,
+        sample_rate: u32,
+        options: DownmixOptions,
+    ) -> Self {
+        let options = options.sanitized();
+        let sample_rate = sample_rate.max(1);
+        let plan = DownmixPlan::with_options(channel_mask, channels, options);
+        let rate = sample_rate as f64;
+        let cutoff = options.lfe_crossover_hz as f64;
+        let alpha = if plan.is_masked() && cutoff > 0.0 && cutoff < rate * 0.5 {
+            (-std::f64::consts::TAU * cutoff / rate).exp() as f32
+        } else {
+            0.0
+        };
+        let delay_samples = if plan.is_masked() && options.lfe_delay_ms > 0.0 {
+            (options.lfe_delay_ms as f64 * rate / 1000.0).round() as usize
+        } else {
+            0
+        };
+        Self {
+            plan,
+            source_mask: channel_mask,
+            source_channels: channels,
+            sample_rate,
+            alpha,
+            lowpass: 0.0,
+            delay_line: vec![0.0; delay_samples],
+            delay_index: 0,
+        }
+    }
+
+    /// Returns the sanitized options used by this processor.
+    pub fn options(&self) -> DownmixOptions {
+        self.plan.options()
+    }
+
+    /// Returns `true` when this processor can continue for the given source layout, sample
+    /// rate and options without resetting its filter and delay history.
+    pub fn matches(
+        &self,
+        channel_mask: u32,
+        channels: usize,
+        sample_rate: u32,
+        options: DownmixOptions,
+    ) -> bool {
+        self.source_mask == channel_mask
+            && self.source_channels == channels
+            && self.sample_rate == sample_rate.max(1)
+            && self.plan.options() == options.sanitized()
+    }
+
+    /// Clears the low-pass filter state and fills the delay line with silence.
+    pub fn reset(&mut self) {
+        self.lowpass = 0.0;
+        self.delay_line.fill(0.0);
+        self.delay_index = 0;
+    }
+
+    /// Folds one interleaved source frame into `output`.
+    ///
+    /// `output_channels` of `1` or less writes mono to every entry; `2` or more writes the
+    /// stereo left mix to channel `0` and the stereo right mix to channel `1` and any higher
+    /// index. Writes at most `output_channels.min(output.len())` entries. A frame whose length
+    /// differs from the planned channel count, or a positional plan, uses positional folding
+    /// and ignores options and time state. Call once per frame to keep filter and delay
+    /// history.
+    pub fn fold_frame(&mut self, frame: &[f32], output_channels: usize, output: &mut [f32]) {
+        let count = output_channels.min(output.len());
+        if count == 0 {
+            return;
+        }
+        if !self.plan.masked || frame.len() != self.plan.channels {
+            for (channel, slot) in output.iter_mut().take(count).enumerate() {
+                *slot = self.plan.sample(frame, channel, output_channels);
+            }
+            return;
+        }
+        let options = self.plan.options();
+        let mut left_sum = 0.0f32;
+        let mut left_count = 0usize;
+        let mut right_sum = 0.0f32;
+        let mut right_count = 0usize;
+        let mut center_sum = 0.0f32;
+        let mut center_count = 0usize;
+        let mut lfe_sum = 0.0f32;
+        let mut lfe_count = 0usize;
+        for (index, &sample) in frame.iter().enumerate() {
+            let trim = options.speaker_gains[self.plan.bits[index] as usize];
+            match self.plan.sides[index] {
+                SpeakerSide::Left => {
+                    left_sum += sample * options.left_gain * trim;
+                    left_count += 1;
+                }
+                SpeakerSide::Right => {
+                    right_sum += sample * options.right_gain * trim;
+                    right_count += 1;
+                }
+                SpeakerSide::Center => {
+                    center_sum += sample * options.center_gain * trim;
+                    center_count += 1;
+                }
+                SpeakerSide::LowFrequency => {
+                    lfe_sum += sample * trim;
+                    lfe_count += 1;
+                }
+            }
+        }
+        let non_lfe_sum = left_sum + right_sum + center_sum;
+        let non_lfe_count = left_count + right_count + center_count;
+        let lfe_average = if lfe_count > 0 {
+            lfe_sum / lfe_count as f32
+        } else {
+            0.0
+        };
+        let processed_lfe = if lfe_count > 0 {
+            self.process_lfe(lfe_average)
+        } else {
+            0.0
+        };
+        if non_lfe_count == 0 {
+            for slot in output.iter_mut().take(count) {
+                *slot = processed_lfe;
+            }
+            return;
+        }
+        let lfe_mix = options.lfe_gain * processed_lfe;
+        let full_average = non_lfe_sum / non_lfe_count as f32 + lfe_mix;
+        let (left_value, right_value) = if output_channels <= 1 {
+            (full_average, full_average)
+        } else {
+            let left = if left_count + center_count > 0 {
+                (left_sum + center_sum) / (left_count + center_count) as f32 + lfe_mix
+            } else {
+                full_average
+            };
+            let right = if right_count + center_count > 0 {
+                (right_sum + center_sum) / (right_count + center_count) as f32 + lfe_mix
+            } else {
+                full_average
+            };
+            (left, right)
+        };
+        for (channel, slot) in output.iter_mut().take(count).enumerate() {
+            *slot = if channel == 0 {
+                left_value
+            } else {
+                right_value
+            };
+        }
+    }
+
+    fn process_lfe(&mut self, sample: f32) -> f32 {
+        let input = if sample.is_finite() { sample } else { 0.0 };
+        let filtered = if self.alpha > 0.0 {
+            self.lowpass = (1.0 - self.alpha) * input + self.alpha * self.lowpass;
+            self.lowpass
+        } else {
+            input
+        };
+        if self.delay_line.is_empty() {
+            return filtered;
+        }
+        let delayed = self.delay_line[self.delay_index];
+        self.delay_line[self.delay_index] = filtered;
+        self.delay_index += 1;
+        if self.delay_index == self.delay_line.len() {
+            self.delay_index = 0;
+        }
+        delayed
+    }
+
+    /// Returns `true` when the plan routes channels by speaker mask.
+    pub fn is_masked(&self) -> bool {
+        self.plan.is_masked()
     }
 }
 

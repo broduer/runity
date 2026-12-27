@@ -112,14 +112,16 @@ fn main() {
     assert!((folded[0] - (0.1 + 0.3 + 0.4) / 3.0).abs() < 1e-4);
     assert!((folded[1] - (0.2 + 0.3 + 0.5) / 3.0).abs() < 1e-4);
 
-    // WAVE output supports 8/16/24/32-bit PCM, 32-bit float and multichannel extensible
-    // headers with the channel mask preserved and the same stereo fold after decoding.
+    // WAVE output supports 8/16/24/32-bit PCM, 32-bit and 64-bit float and multichannel
+    // extensible headers with the channel mask preserved and the same stereo fold after
+    // decoding.
     for (encoding, tolerance) in [
         (WavEncoding::Pcm8, 0.01),
         (WavEncoding::Pcm16, 1e-4),
         (WavEncoding::Pcm24, 1e-4),
         (WavEncoding::Pcm32, 1e-4),
         (WavEncoding::Float32, 1e-4),
+        (WavEncoding::Float64, 1e-4),
     ] {
         let bytes = surround.to_wav_bytes_with(encoding).expect("encode WAV");
         let decoded = AudioClip::from_wav_bytes(&bytes).expect("decode WAV");
@@ -153,6 +155,29 @@ fn main() {
     );
     assert!((bass[0] - ((0.1 + 0.15 + 0.4) / 3.0 + 0.45)).abs() < 1e-4);
     assert!((bass[1] - ((0.2 + 0.15 + 0.5) / 3.0 + 0.45)).abs() < 1e-4);
+
+    // Per-speaker bit trims and LFE crossover/delay on a 7.1 layout with a pulsed LFE frame.
+    let mut wide_bass = Vec::new();
+    for lfe in [0.8f32, 0.0, 0.8, 0.0] {
+        wide_bass.extend_from_slice(&[1.0, 1.0, 1.0, lfe, 1.0, 1.0, 1.0, 1.0]);
+    }
+    let wide_clip = AudioClip::new(wide_bass, 1_000, 8).with_channel_mask(0x63F);
+    let wide_options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_front_gain(1.0)
+        .with_surround_gain(0.5)
+        .with_back_gain(0.25)
+        .with_lfe_crossover_hz(250.0)
+        .with_lfe_delay_ms(1.0);
+    let wide_stereo = wide_clip.to_stereo_with_options(wide_options);
+    println!(
+        "bass management: trimmed 7.1 -> left frame0={:.3}, frame1={:.3}, frame2={:.3}",
+        wide_stereo.sample(0, 0),
+        wide_stereo.sample(1, 0),
+        wide_stereo.sample(2, 0),
+    );
+    assert!((wide_stereo.sample(0, 0) - (1.0 + 0.25 + 0.5 + 1.0) / 4.0).abs() < 1e-4);
+    assert!(wide_stereo.sample(1, 0) > wide_stereo.sample(0, 0));
 
     // Explicit target bounces render masked clips into a chosen layout.
     let stereo_bounce = surround.to_stereo();

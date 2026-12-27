@@ -306,6 +306,11 @@ impl WavStream {
         Arc::strong_count(&self.inner)
     }
 
+    /// Stable identity of the shared stream storage, used to keep per-voice filter state.
+    pub(crate) fn identity_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     /// Decodes up to `frames` frames starting at `start_frame` into interleaved samples.
     ///
     /// The result is clamped to the end of the stream. Out-of-range starts and zero-length
