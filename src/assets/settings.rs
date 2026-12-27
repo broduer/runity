@@ -158,11 +158,21 @@ impl ProjectSettings {
     /// replacing the runtime linked cache without reopening the project.
     ///
     /// Returns `true` when a linked library file was loaded. Returns `false` when no linked
-    /// library was needed (no selected preset, embedded selection or no link). Returns an
-    /// error when these settings have no saved source path or the linked file cannot be read;
-    /// on error the previous linked cache stays unchanged.
+    /// library was needed (no selected preset, embedded selection or no link), clearing any
+    /// stale linked cache even when these settings have no saved source path. Returns an error
+    /// when a linked library is needed but these settings have no saved source path or the
+    /// linked file cannot be read; on error the previous linked cache stays unchanged.
     pub fn refresh_linked_audio_downmix_presets(&mut self) -> AssetResult<bool> {
+        let needs_link = super::linked_downmix_needed(
+            Some(self.audio_downmix_preset.as_str()),
+            &self.audio_downmix_presets,
+            self.audio_downmix_preset_file.as_deref(),
+        );
         let Some(source_file) = self.source_file.clone() else {
+            if !needs_link {
+                self.audio_downmix_linked_presets = DownmixPresetLibrary::new();
+                return Ok(false);
+            }
             return Err(
                 "cannot refresh linked downmix presets: project settings have no source file path"
                     .to_string(),

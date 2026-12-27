@@ -221,6 +221,50 @@ pub enum Primitive {
     Plane,
 }
 
+/// Summary of linked assets and presets refreshed by
+/// [`Engine::refresh_all_linked_assets`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedAssetRefreshReport {
+    /// `true` when the scene's linked downmix preset library was reloaded (and its selected
+    /// preset was re-applied).
+    pub scene_presets_reloaded: bool,
+    /// `true` when the project settings' linked downmix preset library was reloaded (and its
+    /// selected preset was re-applied).
+    pub project_presets_reloaded: bool,
+    /// Number of external mesh references reloaded from disk.
+    pub external_meshes_reloaded: usize,
+    /// Number of external animation clip references reloaded from disk.
+    pub animation_clips_reloaded: usize,
+    /// Errors from categories that failed. Categories refresh independently, so an error in one
+    /// category does not stop the others; a failed category keeps its previous state.
+    pub errors: Vec<String>,
+}
+
+impl LinkedAssetRefreshReport {
+    /// Returns `true` when nothing was reloaded and no error occurred.
+    pub fn is_empty(&self) -> bool {
+        !self.scene_presets_reloaded
+            && !self.project_presets_reloaded
+            && self.external_meshes_reloaded == 0
+            && self.animation_clips_reloaded == 0
+            && self.errors.is_empty()
+    }
+
+    /// Returns `true` when every attempted refresh succeeded.
+    pub fn is_complete(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Total number of reloaded items: each reloaded preset library counts as one, plus the
+    /// number of reloaded mesh and animation clip references.
+    pub fn total_reloaded(&self) -> usize {
+        usize::from(self.scene_presets_reloaded)
+            + usize::from(self.project_presets_reloaded)
+            + self.external_meshes_reloaded
+            + self.animation_clips_reloaded
+    }
+}
+
 /// The main engine object. It owns the active [`Scene`] and all runtime services.
 pub struct Engine {
     /// The active scene that owns all entities and components.
@@ -548,6 +592,42 @@ impl Engine {
             }
         }
         Ok(loaded)
+    }
+
+    /// Refreshes every linked asset and preset loaded in the scene, plus project settings when
+    /// supplied, without reopening the scene or project files.
+    ///
+    /// Reloads the scene's linked downmix preset library and re-applies its selected preset,
+    /// reloads external meshes and external animation clips, and when `settings` is `Some`
+    /// reloads the settings' linked preset library and re-applies its selected preset. Each
+    /// category runs independently: a missing or invalid file is recorded in
+    /// [`LinkedAssetRefreshReport::errors`] while the other categories still refresh, and a
+    /// failed category keeps its previous state. The returned report lists what was reloaded
+    /// and any errors.
+    pub fn refresh_all_linked_assets(
+        &mut self,
+        settings: Option<&mut crate::assets::ProjectSettings>,
+    ) -> LinkedAssetRefreshReport {
+        let mut report = LinkedAssetRefreshReport::default();
+        match self.refresh_scene_audio_downmix_preset() {
+            Ok(reloaded) => report.scene_presets_reloaded = reloaded,
+            Err(error) => report.errors.push(error),
+        }
+        match self.scene.refresh_external_meshes() {
+            Ok(count) => report.external_meshes_reloaded = count,
+            Err(error) => report.errors.push(error),
+        }
+        match self.scene.refresh_external_animation_clips() {
+            Ok(count) => report.animation_clips_reloaded = count,
+            Err(error) => report.errors.push(error),
+        }
+        if let Some(settings) = settings {
+            match self.refresh_project_audio_downmix_preset(settings) {
+                Ok(reloaded) => report.project_presets_reloaded = reloaded,
+                Err(error) => report.errors.push(error),
+            }
+        }
+        report
     }
 
     /// Applies the project settings' named downmix preset when one is set, returning `true`

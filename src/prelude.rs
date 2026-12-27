@@ -40,7 +40,7 @@ pub use crate::ecs::{
     STAGE_INIT, STAGE_LATE_UPDATE, STAGE_UPDATE,
 };
 pub use crate::editor::{Editor, EditorMode};
-pub use crate::engine::{Behaviour, Engine, Primitive};
+pub use crate::engine::{Behaviour, Engine, LinkedAssetRefreshReport, Primitive};
 pub use crate::math::{Color, Mat4, Quat, Rect, Rng, Vec2, Vec3, Vec4};
 pub use crate::networking::{
     NetworkIdentity, NetworkManager, NetworkRole, NetworkRuntime, NetworkTransform,
