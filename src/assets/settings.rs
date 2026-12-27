@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,10 @@ use super::record::AssetResult;
 use super::{DEFAULT_SCENE_PATH, PROJECT_SETTINGS_VERSION, PROJECT_TEMPLATES};
 
 /// Project-level settings saved as a JSON file next to the asset catalog.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Equality compares the saved settings fields only; runtime-only linked preset data and
+/// the source path saved on load do not affect equality.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
     /// Format version; must equal [`PROJECT_SETTINGS_VERSION`].
@@ -39,6 +42,23 @@ pub struct ProjectSettings {
     /// Runtime-only: linked definitions are not saved back into embedded project presets.
     #[serde(skip)]
     pub(crate) audio_downmix_linked_presets: DownmixPresetLibrary,
+    /// Path of the project settings file this value was loaded from, used by
+    /// [`ProjectSettings::refresh_linked_audio_downmix_presets`]. Runtime-only.
+    #[serde(skip)]
+    pub(crate) source_file: Option<PathBuf>,
+}
+
+impl PartialEq for ProjectSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.project_name == other.project_name
+            && self.default_scene == other.default_scene
+            && self.template == other.template
+            && self.engine_version == other.engine_version
+            && self.audio_downmix_preset == other.audio_downmix_preset
+            && self.audio_downmix_preset_file == other.audio_downmix_preset_file
+            && self.audio_downmix_presets == other.audio_downmix_presets
+    }
 }
 
 impl Default for ProjectSettings {
@@ -53,6 +73,7 @@ impl Default for ProjectSettings {
             audio_downmix_preset_file: None,
             audio_downmix_presets: DownmixPresetLibrary::new(),
             audio_downmix_linked_presets: DownmixPresetLibrary::new(),
+            source_file: None,
         }
     }
 }
@@ -124,12 +145,43 @@ impl ProjectSettings {
         &self.audio_downmix_presets
     }
 
-    /// Returns downmix preset definitions resolved from the linked preset file on load.
+    /// Returns downmix preset definitions resolved from the linked preset file on load or on
+    /// [`ProjectSettings::refresh_linked_audio_downmix_presets`].
     ///
     /// Linked definitions are runtime-only and are not serialized back into the settings,
     /// so a later save keeps the link and the next load refreshes from the shared file.
     pub fn audio_downmix_linked_presets(&self) -> &DownmixPresetLibrary {
         &self.audio_downmix_linked_presets
+    }
+
+    /// Reloads the linked downmix preset file from the settings file path saved on load,
+    /// replacing the runtime linked cache without reopening the project.
+    ///
+    /// Returns `true` when a linked library file was loaded. Returns `false` when no linked
+    /// library was needed (no selected preset, embedded selection or no link). Returns an
+    /// error when these settings have no saved source path or the linked file cannot be read;
+    /// on error the previous linked cache stays unchanged.
+    pub fn refresh_linked_audio_downmix_presets(&mut self) -> AssetResult<bool> {
+        let Some(source_file) = self.source_file.clone() else {
+            return Err(
+                "cannot refresh linked downmix presets: project settings have no source file path"
+                    .to_string(),
+            );
+        };
+        self.refresh_linked_audio_downmix_presets_from(source_file)
+    }
+
+    /// Reloads the linked downmix preset file relative to `source_file` and remembers that
+    /// path for later refreshes. Returns `true` when a linked library file was loaded; on
+    /// error the previous linked cache stays unchanged.
+    pub fn refresh_linked_audio_downmix_presets_from(
+        &mut self,
+        source_file: impl AsRef<Path>,
+    ) -> AssetResult<bool> {
+        let source_file = source_file.as_ref();
+        let loaded = super::files::resolve_project_downmix_presets(self, source_file)?;
+        self.source_file = Some(source_file.to_path_buf());
+        Ok(loaded)
     }
 
     /// Returns embedded definitions plus linked definitions resolved on load; embedded
@@ -236,6 +288,7 @@ impl ProjectSettings {
             .map_err(|e| format!("failed to read project settings '{}': {e}", path.display()))?;
         let mut settings = Self::from_json(&text)?;
         super::files::resolve_project_downmix_presets(&mut settings, path)?;
+        settings.source_file = Some(path.to_path_buf());
         Ok(settings)
     }
 }

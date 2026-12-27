@@ -54,25 +54,27 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     resolve_scene_downmix_presets(&mut scene, path)?;
     resolve_scene_assets(&mut scene, path)?;
     crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
+    scene.source_file = Some(path.to_path_buf());
     Ok(scene)
 }
 
-fn resolve_linked_downmix_presets(
+/// Loads the linked library for a selection when it is needed. Returns an empty library and
+/// `false` when there is no selection, the selection is embedded, or no link is set. Errors
+/// leave the caller's existing cache untouched because nothing is assigned on failure.
+fn load_linked_downmix_presets(
     selected: Option<&str>,
     embedded: &DownmixPresetLibrary,
-    linked: &mut DownmixPresetLibrary,
     linked_file: Option<&str>,
     source_file: &Path,
-) -> AssetResult<()> {
-    *linked = DownmixPresetLibrary::new();
+) -> AssetResult<(DownmixPresetLibrary, bool)> {
     let Some(selected) = selected.map(str::trim).filter(|name| !name.is_empty()) else {
-        return Ok(());
+        return Ok((DownmixPresetLibrary::new(), false));
     };
     if embedded.get(selected).is_some() {
-        return Ok(());
+        return Ok((DownmixPresetLibrary::new(), false));
     }
     let Some(linked_file) = linked_file.map(str::trim).filter(|path| !path.is_empty()) else {
-        return Ok(());
+        return Ok((DownmixPresetLibrary::new(), false));
     };
     let path = resolve_asset_path(source_file, linked_file)?;
     let library = DownmixPresetLibrary::load(&path).map_err(|error| {
@@ -81,50 +83,48 @@ fn resolve_linked_downmix_presets(
             path.display()
         )
     })?;
-    *linked = library;
-    Ok(())
+    Ok((library, true))
 }
 
-/// Resolves the scene's linked downmix preset library on load when the selected preset has no
-/// embedded definition. Linked definitions are cached at runtime only, so saving the scene
-/// keeps the link and embedded definitions win when both exist. Missing selection or link
-/// fields leave the scene with an empty cache so name-only legacy files still load.
+/// Resolves the scene's linked downmix preset library when the selected preset has no
+/// embedded definition. Returns `true` when a linked library file was loaded and `false`
+/// when no linked library was needed (no selection, embedded selection or no link). Linked
+/// definitions are cached at runtime only, so saving the scene keeps the link and embedded
+/// definitions win when both exist. Missing selection or link fields leave the scene with an
+/// empty cache so name-only legacy files still load. On error the previous cache is kept.
 pub(crate) fn resolve_scene_downmix_presets(
     scene: &mut Scene,
     source_file: impl AsRef<Path>,
-) -> AssetResult<()> {
+) -> AssetResult<bool> {
     let selected = scene.audio_downmix_preset.clone();
     let linked_file = scene.audio_downmix_preset_file.clone();
-    let mut linked = DownmixPresetLibrary::new();
-    resolve_linked_downmix_presets(
+    let (linked, loaded) = load_linked_downmix_presets(
         selected.as_deref(),
         &scene.audio_downmix_presets,
-        &mut linked,
         linked_file.as_deref(),
         source_file.as_ref(),
     )?;
     scene.audio_downmix_linked_presets = linked;
-    Ok(())
+    Ok(loaded)
 }
 
-/// Resolves the settings' linked downmix preset library on load when the selected preset has no
-/// embedded definition, using the same runtime cache and legacy rules as scene loading.
+/// Resolves the settings' linked downmix preset library, using the same runtime cache and
+/// legacy rules as scene loading. Returns `true` when a linked library file was loaded and
+/// leaves the previous cache unchanged on error.
 pub(crate) fn resolve_project_downmix_presets(
     settings: &mut ProjectSettings,
     source_file: impl AsRef<Path>,
-) -> AssetResult<()> {
+) -> AssetResult<bool> {
     let selected = settings.audio_downmix_preset().map(str::to_string);
     let linked_file = settings.audio_downmix_preset_file().map(str::to_string);
-    let mut linked = DownmixPresetLibrary::new();
-    resolve_linked_downmix_presets(
+    let (linked, loaded) = load_linked_downmix_presets(
         selected.as_deref(),
         &settings.audio_downmix_presets,
-        &mut linked,
         linked_file.as_deref(),
         source_file.as_ref(),
     )?;
     settings.audio_downmix_linked_presets = linked;
-    Ok(())
+    Ok(loaded)
 }
 
 /// Serializes named audio downmix presets to versioned JSON at `path`, creating parent

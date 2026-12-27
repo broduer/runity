@@ -1,7 +1,7 @@
 //! Scene graph: owns GameObjects, hierarchy links and world-space transform queries.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,10 @@ pub struct Scene {
     /// Runtime-only: linked definitions are not saved back into embedded scene presets.
     #[serde(skip)]
     pub(crate) audio_downmix_linked_presets: DownmixPresetLibrary,
+    /// Path of the scene file this value was loaded from, used by
+    /// [`Scene::refresh_linked_audio_downmix_presets`]. Runtime-only.
+    #[serde(skip)]
+    pub(crate) source_file: Option<PathBuf>,
     next_id: Entity,
 }
 
@@ -59,6 +63,7 @@ impl Scene {
             audio_downmix_preset_file: None,
             audio_downmix_presets: DownmixPresetLibrary::new(),
             audio_downmix_linked_presets: DownmixPresetLibrary::new(),
+            source_file: None,
             next_id: 1,
         }
     }
@@ -846,12 +851,42 @@ impl Scene {
         &self.audio_downmix_presets
     }
 
-    /// Returns downmix preset definitions resolved from the linked preset file on load.
+    /// Returns downmix preset definitions resolved from the linked preset file on load or on
+    /// [`Scene::refresh_linked_audio_downmix_presets`].
     ///
     /// Linked definitions are runtime-only and are not serialized back into the scene, so a
     /// later save keeps the link and the next load refreshes from the shared file.
     pub fn audio_downmix_linked_presets(&self) -> &DownmixPresetLibrary {
         &self.audio_downmix_linked_presets
+    }
+
+    /// Reloads the linked downmix preset file from the scene file path saved on load,
+    /// replacing the runtime linked cache without reopening the scene.
+    ///
+    /// Returns `true` when a linked library file was loaded. Returns `false` when no linked
+    /// library was needed (no selected preset, embedded selection or no link). Returns an
+    /// error when this scene has no saved source path or the linked file cannot be read; on
+    /// error the previous linked cache stays unchanged.
+    pub fn refresh_linked_audio_downmix_presets(&mut self) -> Result<bool, String> {
+        let Some(source_file) = self.source_file.clone() else {
+            return Err(
+                "cannot refresh linked downmix presets: scene has no source file path".to_string(),
+            );
+        };
+        self.refresh_linked_audio_downmix_presets_from(source_file)
+    }
+
+    /// Reloads the linked downmix preset file relative to `source_file` and remembers that
+    /// path for later refreshes. Returns `true` when a linked library file was loaded; on
+    /// error the previous linked cache stays unchanged.
+    pub fn refresh_linked_audio_downmix_presets_from(
+        &mut self,
+        source_file: impl AsRef<Path>,
+    ) -> Result<bool, String> {
+        let source_file = source_file.as_ref();
+        let loaded = crate::assets::resolve_scene_downmix_presets(self, source_file)?;
+        self.source_file = Some(source_file.to_path_buf());
+        Ok(loaded)
     }
 
     /// Returns embedded definitions plus linked definitions resolved on load; embedded
@@ -933,6 +968,7 @@ impl Scene {
         crate::assets::resolve_scene_downmix_presets(&mut scene, path)?;
         crate::assets::resolve_scene_assets(&mut scene, path)?;
         crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
+        scene.source_file = Some(path.to_path_buf());
         Ok(scene)
     }
 

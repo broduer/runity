@@ -324,7 +324,7 @@ impl Engine {
     /// Sets downmix options on both audio backends so switching to another
     /// [`SceneAudioBackend`] keeps the same speaker gains and LFE mix-in level.
     pub fn set_audio_downmix_options(&mut self, options: crate::audio::DownmixOptions) {
-        self.audio.set_downmix_options(options);
+        self.audio.set_downmix_options(options.clone());
         self.scene_audio.set_downmix_options(options);
     }
 
@@ -347,7 +347,9 @@ impl Engine {
         options: crate::audio::DownmixOptions,
     ) -> Option<crate::audio::DownmixOptions> {
         let name = name.into();
-        let previous = self.audio.define_downmix_preset(name.clone(), options);
+        let previous = self
+            .audio
+            .define_downmix_preset(name.clone(), options.clone());
         self.scene_audio.define_downmix_preset(name, options);
         previous
     }
@@ -369,7 +371,7 @@ impl Engine {
         let Some(options) = self.audio_preset_options(name) else {
             return false;
         };
-        self.define_audio_downmix_preset(name, options);
+        self.define_audio_downmix_preset(name, options.clone());
         self.set_audio_downmix_options(options);
         true
     }
@@ -415,8 +417,9 @@ impl Engine {
         else {
             return false;
         };
-        self.define_audio_downmix_preset(name, options);
-        self.scene.define_audio_downmix_preset(name, options);
+        self.define_audio_downmix_preset(name, options.clone());
+        self.scene
+            .define_audio_downmix_preset(name, options.clone());
         self.scene.set_audio_downmix_preset(name);
         self.set_audio_downmix_options(options);
         true
@@ -442,8 +445,8 @@ impl Engine {
         else {
             return false;
         };
-        self.define_audio_downmix_preset(name, options);
-        settings.define_audio_downmix_preset(name, options);
+        self.define_audio_downmix_preset(name, options.clone());
+        settings.define_audio_downmix_preset(name, options.clone());
         settings.set_audio_downmix_preset(name);
         self.set_audio_downmix_options(options);
         true
@@ -476,9 +479,38 @@ impl Engine {
         else {
             return false;
         };
-        self.define_audio_downmix_preset(&name, options);
+        self.define_audio_downmix_preset(&name, options.clone());
         self.set_audio_downmix_options(options);
         true
+    }
+
+    /// Reloads the scene's linked downmix preset file from its saved source path without
+    /// reopening the scene, then applies the scene's selected preset again.
+    ///
+    /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
+    /// library was needed (no selection, embedded selection or no link). Returns an error
+    /// when the scene has no source path or the linked file cannot be read; on error the
+    /// previous linked cache and backend options stay unchanged.
+    pub fn refresh_scene_audio_downmix_preset(&mut self) -> Result<bool, String> {
+        let loaded = self.scene.refresh_linked_audio_downmix_presets()?;
+        self.apply_scene_audio_downmix_preset();
+        Ok(loaded)
+    }
+
+    /// Reloads the project settings' linked downmix preset file from their saved source path
+    /// without reopening the project, then applies the selected preset again.
+    ///
+    /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
+    /// library was needed (no selection, embedded selection or no link). Returns an error
+    /// when the settings have no source path or the linked file cannot be read; on error the
+    /// previous linked cache and backend options stay unchanged.
+    pub fn refresh_project_audio_downmix_preset(
+        &mut self,
+        settings: &mut crate::assets::ProjectSettings,
+    ) -> Result<bool, String> {
+        let loaded = settings.refresh_linked_audio_downmix_presets()?;
+        self.apply_project_audio_downmix_preset(settings);
+        Ok(loaded)
     }
 
     /// Applies the project settings' named downmix preset when one is set, returning `true`
@@ -503,7 +535,7 @@ impl Engine {
         else {
             return false;
         };
-        self.define_audio_downmix_preset(&name, options);
+        self.define_audio_downmix_preset(&name, options.clone());
         self.set_audio_downmix_options(options);
         true
     }
