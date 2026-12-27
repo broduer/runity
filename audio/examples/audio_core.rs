@@ -2,7 +2,7 @@
 
 use audio::{
     AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine, PlayState, SpatialListener,
-    WavStream,
+    WavEncoding, WavStream,
 };
 
 fn main() {
@@ -101,7 +101,7 @@ fn main() {
     // FR, FC and BR, and the low-frequency channel is omitted.
     let surround =
         AudioClip::new(vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5], sample_rate, 6).with_channel_mask(0x3F);
-    let mut surround_source = AudioSource::new(surround);
+    let mut surround_source = AudioSource::new(surround.clone());
     surround_source.play();
     let mut surround_mixer = AudioMixer::new(sample_rate, 2);
     let folded = surround_mixer.mix(std::slice::from_mut(&mut surround_source), 1);
@@ -111,6 +111,27 @@ fn main() {
     );
     assert!((folded[0] - (0.1 + 0.3 + 0.4) / 3.0).abs() < 1e-4);
     assert!((folded[1] - (0.2 + 0.3 + 0.5) / 3.0).abs() < 1e-4);
+
+    // WAVE output supports 24-bit PCM, 32-bit float and multichannel extensible headers with
+    // the channel mask preserved and the same stereo fold after decoding.
+    for encoding in [WavEncoding::Pcm16, WavEncoding::Pcm24, WavEncoding::Float32] {
+        let bytes = surround.to_wav_bytes_with(encoding).expect("encode WAV");
+        let decoded = AudioClip::from_wav_bytes(&bytes).expect("decode WAV");
+        println!(
+            "encode: {encoding:?} -> {} bytes, {} channels, mask=0x{:X}",
+            bytes.len(),
+            decoded.channels,
+            decoded.channel_mask().unwrap_or(0)
+        );
+        assert_eq!(decoded.channels, 6);
+        assert_eq!(decoded.channel_mask(), Some(0x3F));
+        let mut decoded_source = AudioSource::new(decoded);
+        decoded_source.play();
+        let mut decoded_mixer = AudioMixer::new(sample_rate, 2);
+        let round = decoded_mixer.mix(std::slice::from_mut(&mut decoded_source), 1);
+        assert!((round[0] - folded[0]).abs() < 1e-4);
+        assert!((round[1] - folded[1]).abs() < 1e-4);
+    }
 
     let mut spatial = AudioSource::new(AudioClip::mono(vec![0.5; 4], sample_rate))
         .with_position([6.0, 0.0, 0.0])
