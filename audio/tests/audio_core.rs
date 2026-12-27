@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use audio::{
-    decode_wav, encode_wav, load_wav, mix_sources, write_wav, AudioClip, AudioEngine, AudioMixer,
-    AudioSource, ClipHandle, NullAudioEngine, PlayState, SpatialListener, WavStream,
+    decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, write_wav, write_wav_with,
+    AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, DownmixPlan, NullAudioEngine,
+    PlayState, SpatialListener, WavEncoding, WavStream,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -330,7 +331,9 @@ fn wav_writer_round_trips_and_writes_files() {
     assert_eq!(loaded.channels, 1);
     assert_eq!(loaded.frames(), 4);
 
-    assert!(encode_wav(&AudioClip::new(vec![0.0; 6], 8_000, 3)).is_err());
+    let surround = encode_wav(&AudioClip::new(vec![0.0; 6], 8_000, 3)).unwrap();
+    assert_eq!(decode_wav(&surround).unwrap().channels, 3);
+    assert!(encode_wav(&AudioClip::new(vec![0.0; 33], 8_000, 33)).is_err());
     assert!(encode_wav(&AudioClip::mono(vec![0.0], 0)).is_err());
 }
 
@@ -1565,4 +1568,239 @@ fn wav_extensible_channel_mask_metadata_drives_downmix() {
     source.play();
     let output = stereo.mix(std::slice::from_mut(&mut source), 1);
     assert_samples(&output, &[0.2, 0.3]);
+}
+
+#[test]
+fn downmix_plan_routes_masked_and_positional_frames() {
+    let plan = DownmixPlan::new(6, 0x3F);
+    assert!(plan.is_masked());
+    let frame = [0.1, 0.2, 0.3, 0.9, 0.4, 0.5];
+    let left = (0.1 + 0.3 + 0.4) / 3.0;
+    let right = (0.2 + 0.3 + 0.5) / 3.0;
+    assert!(approx(plan.sample(&frame, 0, 2), left));
+    assert!(approx(plan.sample(&frame, 1, 2), right));
+    assert!(approx(plan.sample(&frame, 0, 1), 0.3));
+    assert_eq!(plan.sample(&[], 0, 2), 0.0);
+
+    // A frame that does not match the planned channel count folds positionally.
+    assert!(approx(plan.sample(&[0.2, 0.4], 0, 2), 0.2));
+    assert!(approx(plan.sample(&[0.2, 0.4], 1, 2), 0.4));
+
+    let invalid = DownmixPlan::new(2, 0x7);
+    assert!(!invalid.is_masked());
+    assert!(approx(invalid.sample(&[0.25, -0.5], 0, 1), -0.125));
+    let quad = DownmixPlan::new(4, 0);
+    assert!(!quad.is_masked());
+    assert!(approx(quad.sample(&[0.1, 0.2, 0.3, 0.4], 0, 2), 0.2));
+    assert!(approx(quad.sample(&[0.1, 0.2, 0.3, 0.4], 1, 2), 0.3));
+    assert!(approx(quad.sample(&[0.1, 0.2, 0.3, 0.4], 0, 1), 0.25));
+
+    let copy = plan;
+    assert_eq!(copy, plan);
+}
+
+#[test]
+fn wav_writer_encodes_24_bit_pcm_and_round_trips() {
+    let clip = AudioClip::mono(vec![-1.0, -0.5, 0.0, 0.25, 1.0], 8_000);
+    let bytes = encode_wav_with(&clip, WavEncoding::Pcm24).unwrap();
+    assert_eq!(WavEncoding::Pcm24.bits_per_sample(), 24);
+    assert_eq!(WavEncoding::Pcm24.bytes_per_sample(), 3);
+    // Plain mono fmt chunk, then 3 bytes per sample.
+    assert_eq!(
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        36 + 5 * 3
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        16
+    );
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 24);
+    assert_eq!(bytes.len(), 44 + 15);
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.frames(), 5);
+    for (actual, expected) in decoded.samples.iter().zip(&clip.samples) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    // 24-bit little-endian signed three-byte samples.
+    let mono_bytes =
+        encode_wav_with(&AudioClip::mono(vec![-1.0, 1.0], 8_000), WavEncoding::Pcm24).unwrap();
+    assert_eq!(&mono_bytes[44..47], &[0x00, 0x00, 0x80]);
+    assert_eq!(&mono_bytes[47..50], &[0xFF, 0xFF, 0x7F]);
+
+    let stereo = AudioClip::stereo(vec![0.5, -0.5, -0.25, 0.75], 22_050);
+    let path =
+        std::env::temp_dir().join(format!("audio_core_wav24_test_{}.wav", std::process::id()));
+    write_wav_with(&stereo, WavEncoding::Pcm24, &path).unwrap();
+    let loaded = load_wav(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded.channels, 2);
+    assert_eq!(loaded.frames(), 2);
+    for (actual, expected) in loaded.samples.iter().zip(&stereo.samples) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "got {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn wav_writer_encodes_32_bit_float_and_round_trips() {
+    let mut raw = AudioClip::stereo(vec![0.0, 0.0, 0.0, 0.0], 16_000);
+    raw.samples[0] = 2.5;
+    raw.samples[1] = f32::NAN;
+    raw.samples[2] = f32::INFINITY;
+    raw.samples[3] = -0.5;
+    let bytes = encode_wav_with(&raw, WavEncoding::Float32).unwrap();
+    assert_eq!(WavEncoding::Float32.bits_per_sample(), 32);
+    assert_eq!(WavEncoding::Float32.bytes_per_sample(), 4);
+    assert_eq!(
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        16
+    );
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 3);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 32);
+    assert_eq!(bytes.len(), 44 + 16);
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channels, 2);
+    assert_samples(&decoded.samples, &[1.0, 0.0, 0.0, -0.5]);
+
+    // Finite samples round trip as exact IEEE float words.
+    let clip = AudioClip::stereo(vec![0.25, -0.75, 1.0, -1.0], 16_000);
+    let bytes = clip.to_wav_bytes_with(WavEncoding::Float32).unwrap();
+    let first = f32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+    assert_eq!(first, 0.25);
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.samples, clip.samples);
+
+    let path =
+        std::env::temp_dir().join(format!("audio_core_wavf_test_{}.wav", std::process::id()));
+    write_wav_with(&clip, WavEncoding::Float32, &path).unwrap();
+    let loaded = load_wav(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded.samples, clip.samples);
+    assert_eq!(WavEncoding::default(), WavEncoding::Pcm16);
+}
+
+#[test]
+fn wav_writer_encodes_multichannel_extensible_with_channel_mask() {
+    let surround = AudioClip::new(
+        vec![
+            0.1, 0.2, 0.3, 0.9, 0.4, 0.5, -0.1, -0.2, -0.3, -0.9, -0.4, -0.5,
+        ],
+        8_000,
+        6,
+    )
+    .with_channel_mask(0x3F);
+    let bytes = encode_wav(&surround).unwrap();
+    // 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk with the 5.1 mask and PCM subformat.
+    assert_eq!(
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        40
+    );
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+    assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 6);
+    assert_eq!(u16::from_le_bytes([bytes[32], bytes[33]]), 12);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 16);
+    assert_eq!(u16::from_le_bytes([bytes[36], bytes[37]]), 22);
+    assert_eq!(u16::from_le_bytes([bytes[38], bytes[39]]), 16);
+    assert_eq!(
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        0x3F
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+        1
+    );
+    assert_eq!(
+        &bytes[48..60],
+        &[0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+    );
+    assert_eq!(&bytes[60..64], b"data");
+    assert_eq!(bytes.len(), 60 + 8 + 12 * 2);
+
+    // Every encoding round trips the 5.1 layout and folds like the original clip.
+    for (encoding, tag, tolerance) in [
+        (WavEncoding::Pcm16, 1u32, 1e-4),
+        (WavEncoding::Pcm24, 1, 1e-6),
+        (WavEncoding::Float32, 3, 1e-6),
+    ] {
+        let bytes = encode_wav_with(&surround, encoding).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+        assert_eq!(
+            u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+            0x3F
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+            tag
+        );
+        let decoded = decode_wav(&bytes).unwrap();
+        assert_eq!(decoded.channels, 6);
+        assert_eq!(decoded.channel_mask(), Some(0x3F));
+        for (actual, expected) in decoded.samples.iter().zip(&surround.samples) {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "got {actual}, expected {expected}"
+            );
+        }
+        let mut expected_source = AudioSource::new(surround.clone());
+        expected_source.play();
+        let mut expected_mixer = AudioMixer::new(8_000, 2);
+        let expected = expected_mixer.mix(std::slice::from_mut(&mut expected_source), 2);
+        let mut source = AudioSource::new(decoded);
+        source.play();
+        let mut mixer = AudioMixer::new(8_000, 2);
+        let folded = mixer.mix(std::slice::from_mut(&mut source), 2);
+        assert_samples(&folded, &expected);
+    }
+
+    // Multichannel without a mask writes extensible with mask 0; the layout stays unspecified.
+    let plain = AudioClip::new(vec![0.1, 0.2, 0.3, 0.4], 8_000, 4);
+    let bytes = encode_wav_with(&plain, WavEncoding::Float32).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+    assert_eq!(
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+        3
+    );
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channels, 4);
+    assert_eq!(decoded.channel_mask(), None);
+    assert_samples(&decoded.samples, &[0.1, 0.2, 0.3, 0.4]);
+
+    // Mono and stereo clips with a mask use extensible so the mask survives the round trip.
+    let stereo_masked = AudioClip::stereo(vec![0.5, -0.5], 8_000).with_channel_mask(0x3);
+    let bytes = stereo_masked.to_wav_bytes().unwrap();
+    assert_eq!(
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        40
+    );
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channel_mask(), Some(0x3));
+    assert_samples(&decoded.samples, &[0.5, -0.5]);
+    let mono_masked = AudioClip::mono(vec![0.25], 8_000).with_channel_mask(0x4);
+    let decoded = decode_wav(&mono_masked.to_wav_bytes_with(WavEncoding::Pcm24).unwrap()).unwrap();
+    assert_eq!(decoded.channel_mask(), Some(0x4));
+    assert!((decoded.sample(0, 0) - 0.25).abs() < 1e-6);
+
+    // Invalid masks, partial frames and rates outside the supported range fail cleanly.
+    let mut bad_mask = AudioClip::new(vec![0.0, 0.0], 8_000, 2);
+    bad_mask.channel_mask = 0x7;
+    assert!(encode_wav(&bad_mask).is_err());
+    let mut partial = AudioClip::new(vec![0.0, 0.0], 8_000, 2);
+    partial.samples.push(0.5);
+    assert!(encode_wav(&partial).is_err());
+    assert!(encode_wav(&AudioClip::new(vec![0.0; 33], 8_000, 33)).is_err());
+    assert!(encode_wav_with(&AudioClip::mono(vec![0.0], 8_000), WavEncoding::Pcm24).is_ok());
+    assert!(encode_wav_with(&AudioClip::mono(vec![0.0], 0), WavEncoding::Float32).is_err());
 }

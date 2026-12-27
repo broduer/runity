@@ -1,6 +1,7 @@
 //! Audio runtime tests.
 
 use super::*;
+use crate::audio::mix_clips;
 
 #[test]
 fn tone_generators_have_expected_bounds_and_shape() {
@@ -220,4 +221,115 @@ fn mix_sums_clips_in_time() {
     assert_eq!(combined.channels, 2);
     assert!((combined.sample(10, 0) - (0.05 + 0.25)).abs() < 1e-3);
     assert!((combined.sample(11, 1) - (-0.25 + 0.25)).abs() < 1e-3);
+}
+
+#[test]
+fn mix_clips_folds_masked_stereo_and_keeps_mask_metadata() {
+    // A single masked multichannel clip keeps its channel count and mask.
+    let front = AudioClip::new("front", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    let mixed = mix_clips(&[front]);
+    assert_eq!(mixed.channels, 3);
+    assert_eq!(mixed.channel_mask, 0xB);
+    assert_eq!(mixed.frames(), 1);
+
+    // A masked stereo clip with a non-front layout folds to stereo and clears the mask so the
+    // result is not mislabeled (FC + LFE becomes equal left/right, LFE dropped).
+    let center_lfe = AudioClip::new("center-lfe", 8_000, 2, vec![0.5, 0.9]).with_channel_mask(0xC);
+    let folded = mix_clips(&[center_lfe.clone()]);
+    assert_eq!(folded.channels, 2);
+    assert_eq!(folded.channel_mask, 0);
+    assert!((folded.sample(0, 0) - 0.5).abs() < 1e-4);
+    assert!((folded.sample(0, 1) - 0.5).abs() < 1e-4);
+
+    // The core mixer produces the same stereo fold for the original masked clip.
+    let mut source = crate::audio::CoreAudioSource::new(center_lfe.to_core());
+    source.play();
+    let mut mixer = crate::audio::CoreAudioMixer::new(8_000, 2);
+    let output = mixer.mix(std::slice::from_mut(&mut source), 1);
+    assert!((output[0] - 0.5).abs() < 1e-4);
+    assert!((output[1] - 0.5).abs() < 1e-4);
+
+    // Standard stereo masks survive a mono and stereo mix; mixed masks clear.
+    let stereo = AudioClip::new("stereo", 8_000, 2, vec![0.25, -0.25]).with_channel_mask(0x3);
+    let mono = AudioClip::from_mono("mono", 8_000, vec![0.1]);
+    let mixed = mix_clips(&[mono, stereo.clone()]);
+    assert_eq!(mixed.channels, 2);
+    assert_eq!(mixed.channel_mask, 0x3);
+    assert!((mixed.sample(0, 0) - 0.35).abs() < 1e-4);
+    assert!((mixed.sample(0, 1) - -0.15).abs() < 1e-4);
+    let plain = AudioClip::new("plain", 8_000, 2, vec![0.0, 0.0]);
+    assert_eq!(mix_clips(&[plain, stereo]).channel_mask, 0);
+
+    // A mono-only mix keeps a consistent mono mask.
+    let center = AudioClip::from_mono("center", 8_000, vec![0.5]).with_channel_mask(0x4);
+    let mono_mix = mix_clips(&[center]);
+    assert_eq!(mono_mix.channels, 1);
+    assert_eq!(mono_mix.channel_mask, 0x4);
+    assert!((mono_mix.sample(0, 0) - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn mix_clips_maps_speaker_layouts_and_validates_widest_mask() {
+    let surround = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+        .with_channel_mask(0x3F);
+    // Mono duplicates to every channel; the widest clip's 5.1 mask is kept.
+    let mono = AudioClip::from_mono("mono", 8_000, vec![0.05]);
+    let mixed = mix_clips(&[surround.clone(), mono]);
+    assert_eq!(mixed.channels, 6);
+    assert_eq!(mixed.channel_mask, 0x3F);
+    for (ch, expected) in [0.15, 0.25, 0.35, 0.95, 0.45, 0.55].iter().enumerate() {
+        assert!(
+            (mixed.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Masked 2.1 (FL, FR, LFE) maps into the front left/right and LFE lanes.
+    let front = AudioClip::new("front", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    let silent = AudioClip::new("silent", 8_000, 6, vec![0.0; 6]).with_channel_mask(0x3F);
+    let mapped = mix_clips(&[silent.clone(), front]);
+    assert_eq!(mapped.channel_mask, 0x3F);
+    for (ch, expected) in [0.25, -0.5, 0.0, 0.9, 0.0, 0.0].iter().enumerate() {
+        assert!(
+            (mapped.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Masked stereo (FL, FR) maps into the front left/right lanes, not clamped onto FL.
+    let stereo = AudioClip::new("stereo", 8_000, 2, vec![0.2, -0.2]).with_channel_mask(0x3);
+    let mapped = mix_clips(&[silent.clone(), stereo]);
+    for (ch, expected) in [0.2, -0.2, 0.0, 0.0, 0.0, 0.0].iter().enumerate() {
+        assert!(
+            (mapped.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Quad (FL, FR, BL, BR) maps back left/right into lanes 4/5.
+    let quad = AudioClip::new("quad", 8_000, 4, vec![0.1, 0.2, 0.3, 0.4]).with_channel_mask(0x33);
+    let mapped = mix_clips(&[silent.clone(), quad]);
+    for (ch, expected) in [0.1, 0.2, 0.0, 0.0, 0.3, 0.4].iter().enumerate() {
+        assert!(
+            (mapped.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Without matching masks, narrower stereo clips clamp to the last source channel as before.
+    let plain_stereo = AudioClip::new("plain", 8_000, 2, vec![0.2, -0.2]);
+    let clamped = mix_clips(&[silent.clone(), plain_stereo]);
+    assert_eq!(clamped.channel_mask, 0x3F);
+    for (ch, expected) in [0.2, -0.2, -0.2, -0.2, -0.2, -0.2].iter().enumerate() {
+        assert!(
+            (clamped.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Conflicting or missing masks on the widest clips clear the result mask.
+    let side = AudioClip::new("side", 8_000, 6, vec![0.1; 6]).with_channel_mask(0x60F);
+    assert_eq!(mix_clips(&[surround.clone(), side]).channel_mask, 0);
+    let plain = AudioClip::new("plain", 8_000, 6, vec![0.0; 6]);
+    assert_eq!(mix_clips(&[plain, surround]).channel_mask, 0);
 }

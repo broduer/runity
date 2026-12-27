@@ -640,6 +640,17 @@ pub fn adsr_envelope(
 
 /// Mixes any number of clips by summing them in time. Output format is the maximum sample
 /// rate and channel count among the inputs. Returns an empty clip for an empty list.
+///
+/// Mono and stereo results fold each clip through the shared
+/// [`DownmixPlan`](::audio::DownmixPlan) built from its channel mask, so masked layouts fold
+/// like the core mixer and the built-in engine. Wider results map narrower clips into the
+/// widest layout: a mono clip copies to every output channel, and when both the clip and the
+/// result carry WAVE speaker masks each source speaker lands on the output channel with the
+/// same speaker bit. Without matching masks, wider clips clamp extra output channels to the
+/// last source channel. The result keeps a channel mask only when every clip with the widest
+/// channel count carries the same valid non-zero mask and the layout is unambiguous: stereo
+/// keeps only the front-left/front-right mask (`0x3`), and other folded stereo layouts clear
+/// the mask to `0`.
 pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
     let valid: Vec<&AudioClip> = clips.iter().collect();
     let Some(first) = valid.first() else {
@@ -658,6 +669,7 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         .unwrap_or(first.sample_rate)
         .max(1);
     let channels = valid.iter().map(|c| c.channels.max(1)).max().unwrap_or(1);
+    let channel_mask = shared_channel_mask(&valid, channels);
     let duration = valid.iter().map(|c| c.duration()).fold(0.0_f32, f32::max);
     let frames = duration_frames(duration, sample_rate);
     let mut samples = vec![0.0_f32; frames * channels as usize];
@@ -666,17 +678,43 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
             continue;
         }
         let src_frames = clip.frames();
-        for frame in 0..frames {
-            let t = frame as f32 / sample_rate as f32;
+        let src_ch = clip.channels.max(1) as usize;
+        let src_mask = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
+            clip.channel_mask
+        } else {
+            0
+        };
+        let fold = (channels <= 2).then(|| ::audio::DownmixPlan::new(src_ch, src_mask));
+        let layout = if fold.is_none() && src_ch > 1 && src_ch < channels as usize {
+            speaker_layout(src_mask, channel_mask, src_ch)
+        } else {
+            None
+        };
+        let mut frame = Vec::new();
+        for frame_index in 0..frames {
+            let t = frame_index as f32 / sample_rate as f32;
             let src_pos = t * clip.sample_rate as f32;
             if src_pos >= src_frames as f32 {
                 continue;
             }
             let i0 = src_pos.floor() as usize;
             let frac = src_pos - i0 as f32;
-            let src_ch = clip.channels.max(1) as usize;
-            let dst_base = frame * channels as usize;
-            if src_ch == 1 {
+            let dst_base = frame_index * channels as usize;
+            if let Some(plan) = fold.as_ref() {
+                frame.clear();
+                for sc in 0..src_ch {
+                    let a = clip.samples[i0 * src_ch + sc];
+                    let b = if i0 + 1 < src_frames {
+                        clip.samples[(i0 + 1) * src_ch + sc]
+                    } else {
+                        0.0
+                    };
+                    frame.push(a + (b - a) * frac);
+                }
+                for ch in 0..channels as usize {
+                    samples[dst_base + ch] += plan.sample(&frame, ch, channels as usize);
+                }
+            } else if src_ch == 1 {
                 let a = clip.samples[i0];
                 let b = if i0 + 1 < src_frames {
                     clip.samples[i0 + 1]
@@ -686,6 +724,17 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
                 let v = a + (b - a) * frac;
                 for ch in 0..channels as usize {
                     samples[dst_base + ch] += v;
+                }
+            } else if let Some(layout) = layout.as_ref() {
+                for (sc, dest) in layout.iter().enumerate() {
+                    let Some(dest) = *dest else { continue };
+                    let a = clip.samples[i0 * src_ch + sc];
+                    let b = if i0 + 1 < src_frames {
+                        clip.samples[(i0 + 1) * src_ch + sc]
+                    } else {
+                        0.0
+                    };
+                    samples[dst_base + dest] += a + (b - a) * frac;
                 }
             } else {
                 for ch in 0..channels as usize {
@@ -713,8 +762,58 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         sample_rate,
         channels,
         samples,
-        channel_mask: 0,
+        channel_mask,
     }
+}
+
+fn shared_channel_mask(clips: &[&AudioClip], channels: u16) -> u32 {
+    let mut mask = 0u32;
+    let mut consistent = true;
+    for clip in clips.iter().filter(|clip| clip.channels.max(1) == channels) {
+        let valid = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
+            clip.channel_mask
+        } else {
+            0
+        };
+        if valid == 0 {
+            consistent = false;
+        } else if mask == 0 {
+            mask = valid;
+        } else if mask != valid {
+            consistent = false;
+        }
+    }
+    if consistent && !(channels == 2 && mask != 0 && mask != 0x3) {
+        mask
+    } else {
+        0
+    }
+}
+
+/// Maps each source channel index to the output channel with the same speaker bit.
+///
+/// Returns `None` when either mask is unspecified or no source speaker is present in the output
+/// layout.
+fn speaker_layout(src_mask: u32, dst_mask: u32, src_channels: usize) -> Option<Vec<Option<usize>>> {
+    if src_mask == 0 || dst_mask == 0 {
+        return None;
+    }
+    let mut layout = Vec::with_capacity(src_channels);
+    let mut matched = 0usize;
+    for bit in 0..18u32 {
+        if src_mask & (1 << bit) == 0 {
+            continue;
+        }
+        let dest = if dst_mask & (1 << bit) != 0 {
+            let lower = dst_mask & ((1 << bit) - 1);
+            matched += 1;
+            Some(lower.count_ones() as usize)
+        } else {
+            None
+        };
+        layout.push(dest);
+    }
+    (layout.len() == src_channels && matched > 0).then_some(layout)
 }
 
 #[allow(dead_code)]

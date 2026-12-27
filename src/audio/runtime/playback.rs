@@ -41,6 +41,11 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
     listener
 }
 
+/// Renders one channel of `clip` at `time_sec` without speaker-mask folding.
+///
+/// Mono clips copy to every output channel and wider clips clamp the output channel to the last
+/// source channel. Used for output formats with more than two channels, where the shared
+/// [`DownmixPlan`](::audio::DownmixPlan) does not define a fold.
 fn channel_sample(clip: &AudioClip, time_sec: f32, out_channel: usize, out_channels: usize) -> f32 {
     if clip.sample_rate == 0 || clip.frames() == 0 || !time_sec.is_finite() {
         return 0.0;
@@ -64,6 +69,11 @@ fn channel_sample(clip: &AudioClip, time_sec: f32, out_channel: usize, out_chann
 /// Renders a clip into `buffer` (interleaved, `out_channels`) and returns
 /// `(new_clip_time, finished)`. Spatial attenuation is linear between min and max distance,
 /// with stereo panning based on the listener's right vector.
+///
+/// Mono and stereo output fold source channels through the shared
+/// [`DownmixPlan`](::audio::DownmixPlan) built from the clip's channel mask, matching the core
+/// mixer. Wider output formats keep the clip's speaker order and clamp extra output channels
+/// to the last source channel.
 pub(super) fn render_clip_into(
     clip: &AudioClip,
     start_time: f32,
@@ -104,6 +114,10 @@ pub(super) fn render_clip_into(
     if params.looping && dur > 0.0 {
         start %= dur;
     }
+    let src_channels = clip.channels.max(1) as usize;
+    let downmix =
+        (out_channels <= 2).then(|| ::audio::DownmixPlan::new(src_channels, clip.channel_mask));
+    let mut frame = Vec::new();
     let mut finished = false;
     for n in 0..frames {
         let raw_t = start + n as f32 * pitch / sr;
@@ -113,16 +127,35 @@ pub(super) fn render_clip_into(
         }
         let t = if params.looping { raw_t % dur } else { raw_t };
         let base = n * out_channels;
-        for ch in 0..out_channels {
-            let gain = match ch {
-                0 => left_gain,
-                1 => right_gain,
-                _ => center_gain,
-            };
-            if gain > 0.0 {
-                let s = channel_sample(clip, t, ch, out_channels);
-                if let Some(slot) = buffer.get_mut(base + ch) {
-                    *slot += s * gain;
+        if let Some(plan) = downmix.as_ref() {
+            let frame_pos = t * clip.sample_rate as f32;
+            frame.clear();
+            frame.extend((0..src_channels).map(|ch| clip.sample_linear_at_frame(frame_pos, ch)));
+            for ch in 0..out_channels {
+                let gain = match ch {
+                    0 => left_gain,
+                    1 => right_gain,
+                    _ => center_gain,
+                };
+                if gain > 0.0 {
+                    let s = plan.sample(&frame, ch, out_channels);
+                    if let Some(slot) = buffer.get_mut(base + ch) {
+                        *slot += s * gain;
+                    }
+                }
+            }
+        } else {
+            for ch in 0..out_channels {
+                let gain = match ch {
+                    0 => left_gain,
+                    1 => right_gain,
+                    _ => center_gain,
+                };
+                if gain > 0.0 {
+                    let s = channel_sample(clip, t, ch, out_channels);
+                    if let Some(slot) = buffer.get_mut(base + ch) {
+                        *slot += s * gain;
+                    }
                 }
             }
         }

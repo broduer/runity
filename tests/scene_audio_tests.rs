@@ -1620,3 +1620,109 @@ fn engine_core_backend_applies_scene_spatial_mix() {
     assert_samples(&engine.scene_audio.take_buffer(), &[0.125, 0.375]);
     assert!(engine.audio.take_buffer().is_empty());
 }
+
+#[test]
+fn builtin_and_core_backends_fold_masked_clips_identically() {
+    // A 2.1 clip (FL, FR, LFE) drops LFE in stereo and averages FL/FR in mono.
+    let front = AudioClip::new("front", 8_000, 3, vec![0.25, -0.5, 0.9, 0.4, -0.1, 0.75])
+        .with_channel_mask(0xB);
+    for channels in [1u16, 2u16] {
+        let make = || {
+            let mut scene = Scene::new("front-parity");
+            let entity = scene.create_game_object("Front");
+            scene
+                .get_mut(entity)
+                .unwrap()
+                .add(AudioSource::new(front.clone()).with_looping(true));
+            (scene, entity)
+        };
+        let (mut builtin_scene, builtin_entity) = make();
+        let (mut core_scene, core_entity) = make();
+        let mut builtin = AudioEngine::new(8_000).with_channels(channels);
+        let mut core = SceneAudioEngine::new(8_000, channels);
+        assert_eq!(builtin.mix(&mut builtin_scene, 2.0 / 8_000.0), 2);
+        assert_eq!(core.mix(&mut core_scene, 2.0 / 8_000.0), 2);
+        let expected = builtin.take_buffer();
+        let actual = core.take_buffer();
+        if channels == 2 {
+            assert_samples(&expected, &[0.25, -0.5, 0.4, -0.1]);
+        } else {
+            assert_samples(&expected, &[-0.125, 0.15]);
+        }
+        assert_samples(&actual, &expected);
+        assert!(approx(
+            source(&builtin_scene, builtin_entity).time,
+            source(&core_scene, core_entity).time
+        ));
+    }
+
+    // Mix 5.1, 2.1 and unmasked quad clips with spatial panning and compare both backends.
+    let surround = AudioClip::new(
+        "surround",
+        8_000,
+        6,
+        vec![
+            0.1, 0.2, 0.3, 0.9, 0.4, 0.5, -0.1, -0.2, -0.3, -0.9, -0.4, -0.5,
+        ],
+    )
+    .with_channel_mask(0x3F);
+    let quad = AudioClip::new(
+        "quad",
+        8_000,
+        4,
+        vec![0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4],
+    );
+    for channels in [1u16, 2u16] {
+        let make = || {
+            let mut scene = Scene::new("masked-parity");
+            let listener = scene.create_game_object("Listener");
+            scene.get_mut(listener).unwrap().add(AudioListener::new());
+            let surround_entity = scene.create_game_object("Surround");
+            scene.get_mut(surround_entity).unwrap().add(
+                AudioSource::new(surround.clone())
+                    .with_volume(1.0)
+                    .with_looping(true),
+            );
+            let front_entity = scene.create_game_object("Front");
+            scene.get_mut(front_entity).unwrap().add(
+                AudioSource::new(front.clone())
+                    .with_volume(0.8)
+                    .with_looping(true),
+            );
+            let quad_entity = scene.create_game_object("Quad");
+            scene.set_position(quad_entity, Vec3::new(6.0, 0.0, 0.0));
+            scene.get_mut(quad_entity).unwrap().add(
+                AudioSource::new(quad.clone())
+                    .with_volume(1.0)
+                    .with_spatial(1.0, 1.0, 11.0)
+                    .with_looping(true),
+            );
+            (scene, [surround_entity, front_entity, quad_entity])
+        };
+        let (mut builtin_scene, builtin_entities) = make();
+        let (mut core_scene, core_entities) = make();
+        let mut builtin = AudioEngine::new(8_000).with_channels(channels);
+        let mut core = SceneAudioEngine::new(8_000, channels);
+        assert_eq!(builtin.mix(&mut builtin_scene, 4.0 / 8_000.0), 4);
+        assert_eq!(core.mix(&mut core_scene, 4.0 / 8_000.0), 4);
+        let expected = builtin.take_buffer();
+        let actual = core.take_buffer();
+        assert_eq!(actual.len(), 4 * channels as usize);
+        assert!(
+            expected.iter().any(|sample| sample.abs() > 1e-3),
+            "masked parity scene produces audible output"
+        );
+        assert_samples(&actual, &expected);
+        for (builtin_entity, core_entity) in builtin_entities.into_iter().zip(core_entities) {
+            let builtin_src = source(&builtin_scene, builtin_entity);
+            let core_src = source(&core_scene, core_entity);
+            assert_eq!(builtin_src.playing, core_src.playing);
+            assert!(
+                approx(builtin_src.time, core_src.time),
+                "time mismatch: builtin {} core {}",
+                builtin_src.time,
+                core_src.time
+            );
+        }
+    }
+}
