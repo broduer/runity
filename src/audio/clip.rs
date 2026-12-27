@@ -18,6 +18,10 @@ pub struct AudioClip {
     pub channels: u16,
     /// Interleaved samples in `-1.0..=1.0` (frames of `channels` values).
     pub samples: Vec<f32>,
+    /// WAVE speaker-position mask, or `0` when the layout is unspecified. The bits match
+    /// [`::audio::AudioClip::channel_mask`]; old scenes without this field load as `0`.
+    #[serde(default)]
+    pub channel_mask: u32,
 }
 
 /// Basic oscillator shapes used by [`AudioClip::tone`].
@@ -59,7 +63,22 @@ impl AudioClip {
             sample_rate,
             channels,
             samples,
+            channel_mask: 0,
         }
+    }
+
+    /// Sets the WAVE speaker-position mask and returns the clip.
+    ///
+    /// `mask == 0` clears the mask. A non-zero mask is kept only when it sets exactly one of
+    /// the 18 defined speaker bits per channel; any other mask clears it to `0`. See
+    /// [`::audio::AudioClip::channel_mask`] for the bit meanings.
+    pub fn with_channel_mask(mut self, mask: u32) -> Self {
+        self.channel_mask = if ::audio::is_valid_channel_mask(mask, self.channels) {
+            mask
+        } else {
+            0
+        };
+        self
     }
 
     /// Creates a silent mono clip.
@@ -70,6 +89,7 @@ impl AudioClip {
             sample_rate,
             channels: 1,
             samples: vec![0.0; frames],
+            channel_mask: 0,
         }
     }
 
@@ -192,6 +212,7 @@ impl AudioClip {
             sample_rate,
             channels: 1,
             samples,
+            channel_mask: 0,
         }
     }
 
@@ -299,6 +320,7 @@ impl AudioClip {
             sample_rate,
             channels: 1,
             samples,
+            channel_mask: 0,
         }
     }
 
@@ -396,7 +418,7 @@ impl AudioClip {
         }
         let limit = riff_size + 8;
         let mut pos = 12usize;
-        let mut fmt: Option<(u16, u16, u32, u16, u16)> = None;
+        let mut fmt: Option<(u16, u16, u32, u16, u16, u32)> = None;
         let mut data: Option<&[u8]> = None;
         while pos + 8 <= limit {
             let id = &bytes[pos..pos + 4];
@@ -426,11 +448,23 @@ impl AudioClip {
                 let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
                 let block_align = u16::from_le_bytes([chunk[12], chunk[13]]);
                 let bits = u16::from_le_bytes([chunk[14], chunk[15]]);
+                let mut channel_mask = 0u32;
                 if format == 0xFFFE && chunk.len() >= 26 {
                     // WAVE_FORMAT_EXTENSIBLE: the real format tag is the first two bytes of the subformat GUID.
                     format = u16::from_le_bytes([chunk[24], chunk[25]]);
+                    let mask = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+                    if ::audio::is_valid_channel_mask(mask, channels) {
+                        channel_mask = mask;
+                    }
                 }
-                fmt = Some((format, channels, sample_rate, bits, block_align));
+                fmt = Some((
+                    format,
+                    channels,
+                    sample_rate,
+                    bits,
+                    block_align,
+                    channel_mask,
+                ));
             } else if id == b"data" {
                 data = Some(chunk);
             }
@@ -439,7 +473,7 @@ impl AudioClip {
                 pos = limit; // odd final chunk without a pad byte
             }
         }
-        let (format, channels, sample_rate, bits, block_align) =
+        let (format, channels, sample_rate, bits, block_align, channel_mask) =
             fmt.ok_or_else(|| "WAV file has no fmt chunk".to_string())?;
         let data = data.ok_or_else(|| "WAV file has no data chunk".to_string())?;
         if channels == 0 || channels > 32 {
@@ -507,6 +541,7 @@ impl AudioClip {
             sample_rate,
             channels,
             samples,
+            channel_mask,
         })
     }
 
@@ -526,6 +561,7 @@ impl AudioClip {
     /// name.
     pub fn to_core(&self) -> ::audio::AudioClip {
         ::audio::AudioClip::new(self.samples.clone(), self.sample_rate, self.channels)
+            .with_channel_mask(self.channel_mask)
     }
 
     /// Creates a Runity clip from a clip of the standalone `audio` core crate.
@@ -533,6 +569,7 @@ impl AudioClip {
     /// Samples are copied and sanitized as in [`AudioClip::new`].
     pub fn from_core(name: impl Into<String>, clip: &::audio::AudioClip) -> Self {
         Self::new(name, clip.sample_rate, clip.channels, clip.samples.clone())
+            .with_channel_mask(clip.channel_mask)
     }
 }
 
@@ -611,6 +648,7 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
             sample_rate: 44_100,
             channels: 1,
             samples: Vec::new(),
+            channel_mask: 0,
         };
     };
     let sample_rate = valid
@@ -675,6 +713,7 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         sample_rate,
         channels,
         samples,
+        channel_mask: 0,
     }
 }
 

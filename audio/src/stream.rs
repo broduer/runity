@@ -262,6 +262,14 @@ impl WavStream {
         self.frames() == 0
     }
 
+    /// WAVE speaker-position mask, or `None` when the layout is unspecified.
+    ///
+    /// The bit meanings match [`AudioClip::channel_mask`](crate::AudioClip::channel_mask).
+    /// The mixer uses the mask for multichannel downmixing.
+    pub fn channel_mask(&self) -> Option<u32> {
+        (self.inner.header.channel_mask != 0).then_some(self.inner.header.channel_mask)
+    }
+
     /// Container bits per sample (8, 16, 24, 32 or 64).
     pub fn bits_per_sample(&self) -> u16 {
         self.inner.header.bits

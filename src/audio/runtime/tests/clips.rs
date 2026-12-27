@@ -113,6 +113,63 @@ fn wav_round_trip_and_malformed_rejection() {
     assert_eq!(decoded.frames(), stereo.frames());
 }
 
+#[test]
+fn wav_loader_reads_extensible_channel_mask() {
+    fn extensible_wav(mask: u32) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        fmt.extend_from_slice(&3u16.to_le_bytes()); // FL, FR, LFE
+        fmt.extend_from_slice(&8_000u32.to_le_bytes());
+        fmt.extend_from_slice(&(8_000u32 * 12).to_le_bytes());
+        fmt.extend_from_slice(&12u16.to_le_bytes());
+        fmt.extend_from_slice(&32u16.to_le_bytes());
+        fmt.extend_from_slice(&22u16.to_le_bytes());
+        fmt.extend_from_slice(&32u16.to_le_bytes());
+        fmt.extend_from_slice(&mask.to_le_bytes());
+        fmt.extend_from_slice(&3u32.to_le_bytes());
+        fmt.extend_from_slice(&[
+            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]);
+        let data = [0.5f32, -0.25, 0.9].map(f32::to_le_bytes).concat();
+        let mut chunk_body = Vec::new();
+        chunk_body.extend_from_slice(b"fmt ");
+        chunk_body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        chunk_body.extend_from_slice(&fmt);
+        chunk_body.extend_from_slice(b"data");
+        chunk_body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        chunk_body.extend_from_slice(&data);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((4 + chunk_body.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(&chunk_body);
+        bytes
+    }
+
+    let clip = AudioClip::from_wav_bytes(&extensible_wav(0xB)).unwrap();
+    assert_eq!(clip.channels, 3);
+    assert_eq!(clip.channel_mask, 0xB);
+    assert_eq!(clip.to_core().channel_mask(), Some(0xB));
+
+    // Invalid masks (wrong bit count or reserved bits) load as unspecified.
+    assert_eq!(
+        AudioClip::from_wav_bytes(&extensible_wav(0x3))
+            .unwrap()
+            .channel_mask,
+        0
+    );
+    assert_eq!(
+        AudioClip::from_wav_bytes(&extensible_wav(0x8000_0000))
+            .unwrap()
+            .channel_mask,
+        0
+    );
+
+    let masked = AudioClip::new("masked", 8_000, 3, vec![0.5, -0.25, 0.9]).with_channel_mask(0xB);
+    assert_eq!(masked.channel_mask, 0xB);
+    assert_eq!(masked.with_channel_mask(0xF).channel_mask, 0);
+}
+
 struct ImageHelper;
 impl ImageHelper {
     fn stereo_clip() -> AudioClip {

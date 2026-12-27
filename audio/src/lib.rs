@@ -1,7 +1,8 @@
 //! Deterministic, headless audio core for Runity.
 //!
-//! The crate provides an in-memory PCM clip buffer with WAV loading, a progressive
-//! [`WavStream`] WAV handle that decodes frames on demand, an [`AudioSource`] component, an
+//! The crate provides an in-memory PCM clip buffer with WAV loading and optional WAVE
+//! speaker-mask metadata, a progressive [`WavStream`] WAV handle that decodes frames on
+//! demand, an [`AudioSource`] component, an
 //! [`AudioEngine`] trait with a device-free [`NullAudioEngine`], and an offline [`AudioMixer`]
 //! that sums playing sources into one clipped output buffer, including spatial attenuation and
 //! stereo panning against an optional [`SpatialListener`].
@@ -36,4 +37,4 @@ pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
 pub use spatial::{spatial_gains, SpatialListener};
 pub use stream::WavStream;
-pub use wav::{decode_wav, encode_wav, load_wav, write_wav, WavError};
+pub use wav::{decode_wav, encode_wav, is_valid_channel_mask, load_wav, write_wav, WavError};

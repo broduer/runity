@@ -100,6 +100,17 @@ fn clip_conversion_roundtrips_core_clips() {
     assert_eq!(back.sample_rate, clip.sample_rate);
     assert_eq!(back.channels, clip.channels);
     assert_eq!(back.samples, clip.samples);
+    assert_eq!(back.channel_mask, 0);
+
+    // Speaker-mask metadata survives conversion in both directions.
+    let surround =
+        AudioClip::new("surround", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    assert_eq!(surround.channel_mask, 0xB);
+    let core = surround.to_core();
+    assert_eq!(core.channel_mask(), Some(0xB));
+    let back = AudioClip::from_core("copy", &core);
+    assert_eq!(back.channel_mask, 0xB);
+    assert_eq!(surround.with_channel_mask(0xF).channel_mask, 0);
 
     let default = SceneAudioEngine::default();
     assert_eq!(default.sample_rate(), 44_100);
@@ -107,6 +118,25 @@ fn clip_conversion_roundtrips_core_clips() {
     assert_eq!(default.buffered_frames(), 0);
     assert_eq!(default.backend().elapsed(), 0.0);
     assert_eq!(default.backend().updates(), 0);
+}
+
+#[test]
+fn scene_core_mix_uses_channel_mask_metadata() {
+    let mut scene = Scene::new("core-mask");
+    let entity = scene.create_game_object("Surround");
+    scene.get_mut(entity).unwrap().add(
+        AudioSource::new(
+            AudioClip::new("surround", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB),
+        )
+        .with_looping(true),
+    );
+    let mut stereo = SceneAudioEngine::new(8_000, 2);
+    assert_eq!(stereo.mix(&mut scene, 1.0 / 8_000.0), 1);
+    // 2.1 (FL, FR, LFE): low frequency is dropped, so FL and FR stay separate.
+    assert_samples(&stereo.take_buffer(), &[0.25, -0.5]);
+    let mut mono = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(mono.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&mono.take_buffer(), &[-0.125]);
 }
 
 #[test]

@@ -1449,3 +1449,120 @@ fn wav_file_stream_uses_bounded_read_ahead_for_long_clips() {
     drop(stream);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn wav_extensible_channel_mask_metadata_drives_downmix() {
+    assert!(audio::is_valid_channel_mask(0, 1));
+    assert!(audio::is_valid_channel_mask(0x3F, 6));
+    assert!(!audio::is_valid_channel_mask(0x3F, 5));
+    assert!(!audio::is_valid_channel_mask(0x0004_0000, 1));
+
+    // 5.1 WAVE_FORMAT_EXTENSIBLE IEEE float: FL, FR, FC, LFE, BL, BR.
+    let fmt = extensible_fmt_body(3, 6, 8_000, 32, 32, 0x3F);
+    let data = float_bytes(&[
+        0.1, 0.2, 0.3, 0.9, 0.4, 0.5, -0.1, -0.2, -0.3, -0.9, -0.4, -0.5,
+    ]);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.channels, 6);
+    assert_eq!(clip.channel_mask(), Some(0x3F));
+    assert_eq!(clip.channel_mask, 0x3F);
+
+    // Stereo: left averages FL, FC and BL; right averages FR, FC and BR; LFE is omitted.
+    let mut stereo_source = AudioSource::new(clip.clone());
+    stereo_source.play();
+    let mut stereo = AudioMixer::new(8_000, 2);
+    let output = stereo.mix(std::slice::from_mut(&mut stereo_source), 2);
+    let left = (0.1 + 0.3 + 0.4) / 3.0;
+    let right = (0.2 + 0.3 + 0.5) / 3.0;
+    assert_samples(&output, &[left, right, -left, -right]);
+
+    // Mono averages the five non-LFE channels.
+    let mut mono_source = AudioSource::new(clip);
+    mono_source.play();
+    let mut mono = AudioMixer::new(8_000, 1);
+    let output = mono.mix(std::slice::from_mut(&mut mono_source), 2);
+    assert_samples(&output, &[0.3, -0.3]);
+
+    // Streaming WAV carries the same mask and downmixes identically.
+    let stream = WavStream::from_wav_bytes(&wav).unwrap();
+    assert_eq!(stream.channel_mask(), Some(0x3F));
+    let mut stream_source = AudioSource::from_stream(stream.clone());
+    stream_source.play();
+    let mut stream_mixer = AudioMixer::new(8_000, 2);
+    let streamed = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 2);
+    assert_samples(&streamed, &[left, right, -left, -right]);
+    assert_eq!(stream.decoded_frames(), 2);
+
+    // 2.1 (FL, FR, LFE): the mask drops LFE. Positional averaging would fold LFE into left.
+    let fmt = extensible_fmt_body(3, 3, 8_000, 32, 32, 0xB);
+    let data = float_bytes(&[0.25, -0.5, 0.9]);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.channel_mask(), Some(0xB));
+    let mut masked_stereo = AudioSource::new(clip.clone());
+    masked_stereo.play();
+    assert_samples(
+        &stereo.mix(std::slice::from_mut(&mut masked_stereo), 1),
+        &[0.25, -0.5],
+    );
+    let mut masked_mono = AudioSource::new(clip);
+    masked_mono.play();
+    assert_samples(
+        &mono.mix(std::slice::from_mut(&mut masked_mono), 1),
+        &[-0.125],
+    );
+    let positional = AudioClip::new(vec![0.25, -0.5, 0.9], 8_000, 3);
+    assert_eq!(positional.channel_mask(), None);
+    let mut positional_stereo = AudioSource::new(positional);
+    positional_stereo.play();
+    let output = stereo.mix(std::slice::from_mut(&mut positional_stereo), 1);
+    assert_samples(&output, &[0.575, -0.5]);
+
+    // Center and single-side layouts feed both outputs; LFE-only falls back to its own level.
+    for (mask, value) in [(0x4, 0.4), (0x1, 0.3), (0x8, 0.6)] {
+        let clip = AudioClip::new(vec![value], 8_000, 1).with_channel_mask(mask);
+        assert_eq!(clip.channel_mask(), Some(mask));
+        let mut source = AudioSource::new(clip);
+        source.play();
+        let output = stereo.mix(std::slice::from_mut(&mut source), 1);
+        assert_samples(&output, &[value, value]);
+    }
+
+    // Invalid masks are cleared on clips and rejected by WAV parsing.
+    let bad = AudioClip::new(vec![0.1, 0.2], 8_000, 2).with_channel_mask(0x7);
+    assert_eq!(
+        bad.channel_mask(),
+        None,
+        "three speaker bits for two channels"
+    );
+    let reserved = AudioClip::new(vec![0.1], 8_000, 1).with_channel_mask(0x8000_0000);
+    assert_eq!(reserved.channel_mask(), None);
+    let cleared = AudioClip::new(vec![0.1, 0.2], 8_000, 2)
+        .with_channel_mask(0x3)
+        .with_channel_mask(0);
+    assert_eq!(cleared.channel_mask(), None);
+    assert_eq!(AudioClip::new(vec![0.1, 0.2], 8_000, 2).channel_mask, 0);
+
+    let fmt = extensible_fmt_body(3, 1, 8_000, 32, 32, 0x3);
+    let data = float_bytes(&[0.5]);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    assert!(decode_wav(&wav).is_err());
+    assert!(WavStream::from_wav_bytes(&wav).is_err());
+    let fmt = extensible_fmt_body(3, 1, 8_000, 32, 32, 0x8000_0000);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    assert!(decode_wav(&wav).is_err());
+
+    // A zero extensible mask means unspecified; positional downmix applies.
+    let fmt = extensible_fmt_body(3, 4, 8_000, 32, 32, 0);
+    let data = float_bytes(&[0.1, 0.2, 0.3, 0.4]);
+    let wav = riff_with_chunks(&[(b"fmt ", fmt.as_slice()), (b"data", data.as_slice())]);
+    let clip = decode_wav(&wav).unwrap();
+    assert_eq!(clip.channel_mask(), None);
+    let stream = WavStream::from_wav_bytes(&wav).unwrap();
+    assert_eq!(stream.channel_mask(), None);
+    let mut source = AudioSource::new(clip);
+    source.play();
+    let output = stereo.mix(std::slice::from_mut(&mut source), 1);
+    assert_samples(&output, &[0.2, 0.3]);
+}

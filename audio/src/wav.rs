@@ -9,6 +9,22 @@ use crate::clip::AudioClip;
 /// Maximum channel count accepted by the WAV decoder.
 const MAX_WAV_CHANNELS: u16 = 32;
 
+/// Speaker-position bits defined by WAVE_FORMAT_EXTENSIBLE (bits 0 through 17).
+const SPEAKER_MASK_BITS: u32 = 0x0003_FFFF;
+
+/// Returns `true` when `mask` is a usable speaker-position mask for `channels` channels.
+///
+/// A zero mask means "unspecified" and is always valid. A non-zero mask is valid when it
+/// sets no bit above the 18 defined speaker positions and sets exactly one bit per channel.
+/// The defined bits are `0` front left, `1` front right, `2` front center, `3` low frequency,
+/// `4` back left, `5` back right, `6` front left of center, `7` front right of center,
+/// `8` back center, `9` side left, `10` side right, `11` top center, `12` top front left,
+/// `13` top front center, `14` top front right, `15` top back left, `16` top back center and
+/// `17` top back right.
+pub fn is_valid_channel_mask(mask: u32, channels: u16) -> bool {
+    mask == 0 || (mask & !SPEAKER_MASK_BITS == 0 && mask.count_ones() == channels as u32)
+}
+
 /// Error returned when a WAV file is malformed or uses an unsupported format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WavError {
@@ -53,6 +69,7 @@ pub(crate) struct WavHeader {
     pub(crate) channels: u16,
     pub(crate) bits: u16,
     pub(crate) format: WavSampleFormat,
+    pub(crate) channel_mask: u32,
     pub(crate) frame_bytes: usize,
     pub(crate) frame_count: usize,
     pub(crate) data_start: usize,
@@ -108,7 +125,8 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
             ));
         }
     }
-    Ok(AudioClip::new(samples, header.sample_rate, header.channels))
+    Ok(AudioClip::new(samples, header.sample_rate, header.channels)
+        .with_channel_mask(header.channel_mask))
 }
 
 pub(crate) fn parse_riff_header(prefix: &[u8], total_len: usize) -> Result<usize, WavError> {
@@ -185,6 +203,7 @@ pub(crate) struct WavFormat {
     pub(crate) sample_rate: u32,
     pub(crate) bits: u16,
     pub(crate) format: WavSampleFormat,
+    pub(crate) channel_mask: u32,
 }
 
 impl WavFormat {
@@ -207,6 +226,7 @@ impl WavFormat {
             channels: self.channels,
             bits: self.bits,
             format: self.format,
+            channel_mask: self.channel_mask,
             frame_bytes,
             frame_count,
             data_start,
@@ -225,6 +245,7 @@ pub(crate) fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
     let byte_rate = fmt_read(read_u32(body, 8))?;
     let block_align = fmt_read(read_u16(body, 12))?;
     let bits = fmt_read(read_u16(body, 14))?;
+    let mut channel_mask = 0u32;
     if audio_format == 0xFFFE {
         if body.len() < 40 {
             return Err(WavError::new(
@@ -249,6 +270,13 @@ pub(crate) fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
                 "invalid valid bits {valid_bits} for a {bits}-bit container"
             )));
         }
+        let mask = fmt_read(read_u32(body, 20))?;
+        if !is_valid_channel_mask(mask, channels) {
+            return Err(WavError::new(format!(
+                "invalid channel mask 0x{mask:08X} for {channels} channels"
+            )));
+        }
+        channel_mask = mask;
         let subformat = fmt_read(read_u32(body, 24))?;
         if body.get(28..40) != Some(EXTENSIBLE_GUID_TAIL.as_slice()) {
             return Err(WavError::new(
@@ -319,6 +347,7 @@ pub(crate) fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
         sample_rate,
         bits,
         format,
+        channel_mask,
     })
 }
 

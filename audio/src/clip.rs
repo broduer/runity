@@ -72,6 +72,16 @@ pub struct AudioClip {
     /// Number of interleaved channels (`1` = mono, `2` = stereo; values above 2 are
     /// multichannel).
     pub channels: u16,
+    /// WAVE speaker-position mask, or `0` when the layout is unspecified.
+    ///
+    /// The bits are the WAVE_FORMAT_EXTENSIBLE speaker positions in ascending channel order:
+    /// `0` front left, `1` front right, `2` front center, `3` low frequency, `4` back left,
+    /// `5` back right, `6` front left of center, `7` front right of center, `8` back center,
+    /// `9` side left, `10` side right, `11` top center, `12` top front left, `13` top front
+    /// center, `14` top front right, `15` top back left, `16` top back center and `17` top
+    /// back right. Mixer downmixing uses the mask when it is non-zero; [`AudioClip::with_channel_mask`]
+    /// keeps only masks with exactly one bit per channel.
+    pub channel_mask: u32,
 }
 
 impl AudioClip {
@@ -91,7 +101,28 @@ impl AudioClip {
             samples,
             sample_rate,
             channels,
+            channel_mask: 0,
         }
+    }
+
+    /// Sets the WAVE speaker-position mask and returns the clip.
+    ///
+    /// `mask == 0` clears the mask. A non-zero mask is kept only when it sets exactly one of
+    /// the 18 defined speaker bits per channel; any other mask clears it to `0` (unspecified)
+    /// so the mixer falls back to positional channel averaging. See [`AudioClip::channel_mask`]
+    /// for the bit meanings.
+    pub fn with_channel_mask(mut self, mask: u32) -> Self {
+        self.channel_mask = if wav::is_valid_channel_mask(mask, self.channels) {
+            mask
+        } else {
+            0
+        };
+        self
+    }
+
+    /// Returns the WAVE speaker-position mask, or `None` when the layout is unspecified.
+    pub fn channel_mask(&self) -> Option<u32> {
+        (self.channel_mask != 0).then_some(self.channel_mask)
     }
 
     /// Creates a mono clip from interleaved single-channel samples.
@@ -111,6 +142,7 @@ impl AudioClip {
             samples: vec![0.0; frames.saturating_mul(channels as usize)],
             sample_rate,
             channels,
+            channel_mask: 0,
         }
     }
 
