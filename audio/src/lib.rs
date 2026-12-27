@@ -39,4 +39,7 @@ pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
 pub use spatial::{spatial_gains, SpatialListener};
 pub use stream::WavStream;
-pub use wav::{decode_wav, encode_wav, load_wav, write_wav, WavError};
+pub use wav::{
+    decode_wav, encode_wav, encode_wav_with, load_wav, write_wav, write_wav_with, WavEncoding,
+    WavError,
+};

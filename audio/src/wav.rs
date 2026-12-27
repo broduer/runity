@@ -37,6 +37,46 @@ impl fmt::Display for WavError {
 
 impl std::error::Error for WavError {}
 
+/// Sample encoding used when writing WAV data with [`encode_wav_with`] or [`write_wav_with`].
+///
+/// Encoders write 1 to 32 channels. Mono and stereo clips without a channel mask use a plain
+/// 16-byte `fmt` chunk; multichannel clips and clips with a non-zero channel mask use
+/// WAVE_FORMAT_EXTENSIBLE with the clip's channel mask and `valid_bits` equal to the container
+/// bits.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum WavEncoding {
+    /// 16-bit signed PCM samples. This is the default used by [`encode_wav`] and [`write_wav`].
+    #[default]
+    Pcm16,
+    /// 24-bit signed PCM samples.
+    Pcm24,
+    /// 32-bit IEEE float samples.
+    Float32,
+}
+
+impl WavEncoding {
+    /// Container bits per sample for this encoding.
+    pub fn bits_per_sample(self) -> u16 {
+        match self {
+            Self::Pcm16 => 16,
+            Self::Pcm24 => 24,
+            Self::Float32 => 32,
+        }
+    }
+
+    /// Bytes per sample for this encoding.
+    pub fn bytes_per_sample(self) -> usize {
+        self.bits_per_sample() as usize / 8
+    }
+
+    fn format_tag(self) -> u16 {
+        match self {
+            Self::Pcm16 | Self::Pcm24 => 1,
+            Self::Float32 => 3,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WavSampleFormat {
     Pcm8,
@@ -375,11 +415,24 @@ pub(crate) fn decode_sample(bytes: &[u8], format: WavSampleFormat) -> f32 {
 
 /// Encodes an [`AudioClip`] as a 16-bit PCM WAV byte buffer.
 ///
-/// Mono and stereo clips are supported. Samples are clamped to `-1.0..=1.0` before conversion.
+/// Shorthand for [`encode_wav_with`] with [`WavEncoding::Pcm16`]. Samples are clamped to
+/// `-1.0..=1.0` and non-finite values become `0.0` before conversion.
 pub fn encode_wav(clip: &AudioClip) -> Result<Vec<u8>, WavError> {
-    if clip.channels != 1 && clip.channels != 2 {
+    encode_wav_with(clip, WavEncoding::Pcm16)
+}
+
+/// Encodes an [`AudioClip`] as a WAV byte buffer with the requested sample `encoding`.
+///
+/// Clips with 1 to 32 channels and a non-zero sample rate are supported. Mono and stereo clips
+/// without a channel mask use a plain `fmt` chunk; multichannel clips and clips with a channel
+/// mask use WAVE_FORMAT_EXTENSIBLE with the clip's mask (or `0` when unspecified). Samples are
+/// clamped to `-1.0..=1.0` and non-finite values become `0.0` before conversion. Zero or
+/// over-32 channel counts, a zero sample rate, partial frames, an invalid channel mask and data
+/// too large for RIFF return a [`WavError`].
+pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8>, WavError> {
+    if clip.channels == 0 || clip.channels > MAX_WAV_CHANNELS {
         return Err(WavError::new(format!(
-            "cannot encode {} channels; expected mono or stereo",
+            "unsupported channel count {}; expected 1..={MAX_WAV_CHANNELS}",
             clip.channels
         )));
     }
@@ -391,30 +444,59 @@ pub fn encode_wav(clip: &AudioClip) -> Result<Vec<u8>, WavError> {
             "clip sample data is not a whole number of frames",
         ));
     }
+    if clip.channel_mask != 0 && !is_valid_channel_mask(clip.channel_mask, clip.channels) {
+        return Err(WavError::new(format!(
+            "invalid channel mask 0x{:08X} for {} channels",
+            clip.channel_mask, clip.channels
+        )));
+    }
+    let bytes_per_sample = encoding.bytes_per_sample();
     let data_len = clip
         .samples
         .len()
-        .checked_mul(2)
-        .filter(|len| *len <= u32::MAX as usize - 36)
+        .checked_mul(bytes_per_sample)
+        .filter(|len| *len <= u32::MAX as usize - 60)
         .ok_or_else(|| WavError::new("clip is too large for a WAV file"))?;
-    let block_align = clip.channels * 2;
+    let block_align = clip.channels * bytes_per_sample as u16;
     let byte_rate = clip
         .sample_rate
         .checked_mul(block_align as u32)
         .ok_or_else(|| WavError::new("clip byte rate overflows"))?;
+    let bits = encoding.bits_per_sample();
+    let extensible = clip.channels > 2 || clip.channel_mask != 0;
+    let fmt_body_len = if extensible { 40usize } else { 16usize };
+    let riff_size = if extensible {
+        60usize + data_len
+    } else {
+        36usize + data_len
+    };
 
-    let mut bytes = Vec::with_capacity(44 + data_len);
+    let mut bytes = Vec::with_capacity(28 + fmt_body_len + data_len);
     bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    bytes.extend_from_slice(&(riff_size as u32).to_le_bytes());
     bytes.extend_from_slice(b"WAVE");
     bytes.extend_from_slice(b"fmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&clip.channels.to_le_bytes());
-    bytes.extend_from_slice(&clip.sample_rate.to_le_bytes());
-    bytes.extend_from_slice(&byte_rate.to_le_bytes());
-    bytes.extend_from_slice(&block_align.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(&(fmt_body_len as u32).to_le_bytes());
+    if extensible {
+        bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes.extend_from_slice(&clip.channels.to_le_bytes());
+        bytes.extend_from_slice(&clip.sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(&clip.channel_mask.to_le_bytes());
+        bytes.extend_from_slice(&(encoding.format_tag() as u32).to_le_bytes());
+        bytes.extend_from_slice(&EXTENSIBLE_GUID_TAIL);
+    } else {
+        bytes.extend_from_slice(&encoding.format_tag().to_le_bytes());
+        bytes.extend_from_slice(&clip.channels.to_le_bytes());
+        bytes.extend_from_slice(&clip.sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+    }
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
     for &sample in &clip.samples {
@@ -423,8 +505,22 @@ pub fn encode_wav(clip: &AudioClip) -> Result<Vec<u8>, WavError> {
         } else {
             0.0
         };
-        let value = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-        bytes.extend_from_slice(&value.to_le_bytes());
+        match encoding {
+            WavEncoding::Pcm16 => {
+                let value = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            WavEncoding::Pcm24 => {
+                let value = (sample * 8_388_608.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                let raw = value.to_le_bytes();
+                bytes.extend_from_slice(&raw[..3]);
+            }
+            WavEncoding::Float32 => {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
     }
     Ok(bytes)
 }
@@ -438,9 +534,20 @@ pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip, WavError> {
 }
 
 /// Encodes `clip` and writes it to `path` as a 16-bit PCM WAV file.
+///
+/// Shorthand for [`write_wav_with`] with [`WavEncoding::Pcm16`].
 pub fn write_wav(clip: &AudioClip, path: impl AsRef<Path>) -> Result<(), WavError> {
+    write_wav_with(clip, WavEncoding::Pcm16, path)
+}
+
+/// Encodes `clip` with `encoding` and writes it to `path`.
+pub fn write_wav_with(
+    clip: &AudioClip,
+    encoding: WavEncoding,
+    path: impl AsRef<Path>,
+) -> Result<(), WavError> {
     let path = path.as_ref();
-    let bytes = encode_wav(clip)?;
+    let bytes = encode_wav_with(clip, encoding)?;
     fs::write(path, bytes)
         .map_err(|error| WavError::new(format!("failed to write {}: {error}", path.display())))
 }

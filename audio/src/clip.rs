@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::wav::{self, WavError};
+use crate::wav::{self, WavEncoding, WavError};
 
 /// A shared handle to an [`AudioClip`].
 ///
@@ -205,14 +205,36 @@ impl AudioClip {
 
     /// Encodes this clip as a 16-bit PCM WAV buffer.
     ///
-    /// Only mono and stereo clips with a non-zero sample rate can be encoded.
+    /// Shorthand for [`AudioClip::to_wav_bytes_with`] with [`WavEncoding::Pcm16`]. Clips with 1
+    /// to 32 channels are supported; multichannel clips and clips with a channel mask use
+    /// WAVE_FORMAT_EXTENSIBLE.
     pub fn to_wav_bytes(&self) -> Result<Vec<u8>, WavError> {
         wav::encode_wav(self)
     }
 
+    /// Encodes this clip as a WAV buffer with the requested sample `encoding`.
+    ///
+    /// Supports 16-bit and 24-bit PCM and 32-bit IEEE float, 1 to 32 channels, and
+    /// WAVE_FORMAT_EXTENSIBLE output with this clip's channel mask for multichannel clips or
+    /// clips with a channel mask.
+    pub fn to_wav_bytes_with(&self, encoding: WavEncoding) -> Result<Vec<u8>, WavError> {
+        wav::encode_wav_with(self, encoding)
+    }
+
     /// Writes this clip to `path` as a 16-bit PCM WAV file.
+    ///
+    /// Shorthand for [`AudioClip::write_wav_with`] with [`WavEncoding::Pcm16`].
     pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<(), WavError> {
         wav::write_wav(self, path)
+    }
+
+    /// Writes this clip to `path` with the requested sample `encoding`.
+    pub fn write_wav_with(
+        &self,
+        encoding: WavEncoding,
+        path: impl AsRef<Path>,
+    ) -> Result<(), WavError> {
+        wav::write_wav_with(self, encoding, path)
     }
 }
 
