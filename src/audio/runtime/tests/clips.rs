@@ -1088,3 +1088,118 @@ fn downmix_preset_definitions_embed_in_scenes_and_projects() {
     assert!(ProjectSettings::from_json(&bad_settings.to_string()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn embedded_presets_switch_from_loaded_scene_and_project_without_apply() {
+    use crate::assets::{load_scene, save_scene, ProjectSettings};
+    use crate::core::Scene;
+    use crate::engine::Engine;
+
+    let first = DownmixOptions::new()
+        .with_lfe_gain(0.2)
+        .with_bass_redirect(100.0, 0.3);
+    let second = DownmixOptions::new()
+        .with_lfe_gain(0.8)
+        .with_lfe_crossover_hz(150.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4);
+    let clean_first = first.sanitized();
+    let clean_second = second.sanitized();
+
+    let mut scene = Scene::new("preset-switch");
+    assert_eq!(
+        scene.set_audio_downmix_preset_with_options("First", first),
+        None
+    );
+    assert_eq!(scene.audio_downmix_preset(), Some("First"));
+    assert_eq!(
+        scene.set_audio_downmix_preset_with_options("Second", second),
+        None
+    );
+    assert_eq!(scene.audio_downmix_preset(), Some("Second"));
+    assert_eq!(
+        scene.audio_downmix_presets().get("Second"),
+        Some(clean_second)
+    );
+    // Replacing a definition returns the previous one; blank names leave selection unchanged.
+    assert_eq!(
+        scene.set_audio_downmix_preset_with_options("Second", first),
+        Some(clean_second)
+    );
+    assert_eq!(
+        scene.audio_downmix_presets().get("Second"),
+        Some(clean_first)
+    );
+    assert_eq!(
+        scene.set_audio_downmix_preset_with_options("   ", second),
+        None
+    );
+    assert_eq!(scene.audio_downmix_preset(), Some("Second"));
+    scene.define_audio_downmix_preset("Second", second);
+    scene.set_audio_downmix_preset("First");
+
+    let dir = std::env::temp_dir().join(format!(
+        "runity_embedded_presets_switch_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let scene_path = dir.join("scene.json");
+    save_scene(&scene, &scene_path).unwrap();
+    let restored = load_scene(&scene_path).unwrap();
+    let mut fresh = Engine::new();
+    assert!(!fresh.audio.downmix_presets().contains("First"));
+    fresh.scene = restored;
+
+    // A fresh engine can switch between embedded presets before calling apply_scene.
+    assert!(fresh.set_scene_audio_downmix_preset("Second"));
+    assert_eq!(fresh.audio_downmix_options(), clean_second);
+    assert_eq!(fresh.scene_audio.downmix_options(), clean_second);
+    assert_eq!(fresh.scene.audio_downmix_preset(), Some("Second"));
+    assert_eq!(
+        fresh.scene.audio_downmix_presets().get("Second"),
+        Some(clean_second)
+    );
+    assert!(fresh.set_scene_audio_downmix_preset("First"));
+    assert_eq!(fresh.audio_downmix_options(), clean_first);
+    assert_eq!(fresh.scene.audio_downmix_preset(), Some("First"));
+    // Generic preset selection also resolves embedded scene definitions.
+    assert!(fresh.use_audio_downmix_preset("Second"));
+    assert_eq!(fresh.audio_downmix_options(), clean_second);
+    assert_eq!(
+        fresh.audio.downmix_presets().get("Second"),
+        Some(clean_second)
+    );
+    assert!(!fresh.set_scene_audio_downmix_preset("Missing"));
+    assert_eq!(fresh.audio_downmix_options(), clean_second);
+
+    // Project settings behave the same when loaded into a fresh engine.
+    let mut settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert_eq!(
+        settings.set_audio_downmix_preset_with_options("First", first),
+        None
+    );
+    assert_eq!(
+        settings.set_audio_downmix_preset_with_options("Second", second),
+        None
+    );
+    assert_eq!(settings.audio_downmix_preset(), Some("Second"));
+    assert_eq!(
+        settings.set_audio_downmix_preset_with_options("", first),
+        None
+    );
+    assert_eq!(settings.audio_downmix_preset(), Some("Second"));
+    settings.set_audio_downmix_preset("First");
+    let settings_path = dir.join("ProjectSettings.json");
+    settings.save(&settings_path).unwrap();
+    let mut loaded = ProjectSettings::load(&settings_path).unwrap();
+    let mut fresh_project = Engine::new();
+    assert!(fresh_project.set_project_audio_downmix_preset(&mut loaded, "Second"));
+    assert_eq!(fresh_project.audio_downmix_options(), clean_second);
+    assert_eq!(fresh_project.scene_audio.downmix_options(), clean_second);
+    assert_eq!(loaded.audio_downmix_preset(), Some("Second"));
+    assert!(fresh_project.set_project_audio_downmix_preset(&mut loaded, "First"));
+    assert_eq!(fresh_project.audio_downmix_options(), clean_first);
+    assert_eq!(loaded.audio_downmix_preset(), Some("First"));
+    assert!(!fresh_project.set_project_audio_downmix_preset(&mut loaded, "Missing"));
+    assert_eq!(fresh_project.audio_downmix_options(), clean_first);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -53,7 +53,8 @@ fn sanitize_scene_cursor(time: f32) -> f32 {
 pub struct AudioEngine {
     /// Output sample rate in Hz.
     pub sample_rate: u32,
-    /// Output channels (1 = mono, 2 = stereo).
+    /// Output channels (1 = mono, 2 = stereo; wider layouts use `channel_mask`, with 6
+    /// channels defaulting to 5.1 and 8 channels defaulting to 7.1).
     pub channels: u16,
     /// Mixer holding the buses and effects used during rendering.
     pub mixer: AudioMixer,

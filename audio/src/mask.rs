@@ -87,20 +87,22 @@ pub enum CrossoverFilter {
     LinkwitzRiley4,
 }
 
-/// Per-speaker gains, delays and low-frequency handling used when a masked clip folds to
-/// stereo or mono.
+/// Per-speaker gains, delays and low-frequency handling used for masked downmixes to stereo
+/// or mono and for wide output masks with a low-frequency lane.
 ///
 /// Gains scale speakers before the equal-weight fold, so the divisor stays the number of folded
 /// channels. Each speaker bit uses its category gain (`left_gain`, `right_gain`, `center_gain`
 /// or `lfe_gain`) multiplied by its per-speaker trim from `speaker_gains`. The defaults match
 /// the plain fold: category gains `1.0`, all speaker trims `1.0`, low-frequency channels
 /// omitted (`lfe_gain` is `0.0`), filters bypassed, no delays and bass redirection off. Options
-/// apply to masked folds only; positional folds for clips without a valid mask ignore them.
-/// `DownmixPlan::sample` is stateless and applies only gains and the low-frequency level; use
-/// [`DownmixProcessor`] for the time-domain controls: per-speaker delays, bass redirection
-/// (including the default complementary high-pass that removes redirected bass from non-LFE
-/// main speakers), LFE low-pass crossover and LFE delay. Options serialize with `serde`, and
-/// missing fields load as their defaults.
+/// apply to masked folds and to wide targets whose valid mask includes a low-frequency lane;
+/// positional folds for clips without a valid mask ignore them. `DownmixPlan::sample` is
+/// stateless and applies only gains and the low-frequency level; use [`DownmixProcessor`] for
+/// stereo or mono folds and [`WideDownmixProcessor`] for wide targets to run the time-domain
+/// controls: per-speaker delays and high-pass overrides, bass redirection (including the
+/// default complementary high-pass that removes redirected bass from non-LFE main speakers),
+/// LFE low-pass crossover and LFE delay. Options serialize with `serde`, and missing fields
+/// load as their defaults.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownmixOptions {

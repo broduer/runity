@@ -357,12 +357,14 @@ impl Engine {
             .downmix_presets()
             .get(name)
             .or_else(|| self.scene_audio.downmix_presets().get(name))
+            .or_else(|| self.scene.audio_downmix_presets().get(name))
     }
 
     /// Applies a named downmix preset to both audio backends, returning `true` when it exists.
     ///
-    /// The preset may be defined on either backend's preset library; when found, it is copied
-    /// to both libraries before applying it so the backend libraries stay in sync.
+    /// The preset may be defined on either backend's preset library or in the loaded scene's
+    /// embedded definitions; when found, it is copied to both libraries before applying it so
+    /// the backend libraries stay in sync.
     pub fn use_audio_downmix_preset(&mut self, name: &str) -> bool {
         let Some(options) = self.audio_preset_options(name) else {
             return false;
@@ -400,10 +402,18 @@ impl Engine {
     /// Selects a named preset for the scene, embeds its definition in the scene, mirrors it
     /// to both audio backends and applies it, returning `true` when it exists.
     ///
-    /// After this call, saving the scene also saves the preset definition. Older scene files
-    /// that store only a preset name still resolve that name from the engine library.
+    /// The name resolves from the scene's embedded definitions first, then from the backend
+    /// libraries, so a loaded scene with several embedded presets can switch between them
+    /// without calling [`Engine::apply_scene_audio_downmix_preset`] first. After this call,
+    /// saving the scene also saves the preset definition. Older scene files that store only a
+    /// preset name still resolve that name from the engine library.
     pub fn set_scene_audio_downmix_preset(&mut self, name: &str) -> bool {
-        let Some(options) = self.audio_preset_options(name) else {
+        let Some(options) = self
+            .scene
+            .audio_downmix_presets()
+            .get(name)
+            .or_else(|| self.audio_preset_options(name))
+        else {
             return false;
         };
         self.define_audio_downmix_preset(name, options);
@@ -416,14 +426,21 @@ impl Engine {
     /// Selects a named preset for the project settings, embeds its definition in the settings,
     /// mirrors it to both audio backends and applies it, returning `true` when it exists.
     ///
-    /// After this call, saving the settings also saves the preset definition. Older project
-    /// files that store only a preset name still resolve that name from the engine library.
+    /// The name resolves from the settings' embedded definitions first, then from the backend
+    /// libraries, so loaded settings with several embedded presets can switch between them
+    /// without calling [`Engine::apply_project_audio_downmix_preset`] first. After this call,
+    /// saving the settings also saves the preset definition. Older project files that store
+    /// only a preset name still resolve that name from the engine library.
     pub fn set_project_audio_downmix_preset(
         &mut self,
         settings: &mut crate::assets::ProjectSettings,
         name: &str,
     ) -> bool {
-        let Some(options) = self.audio_preset_options(name) else {
+        let Some(options) = settings
+            .audio_downmix_presets()
+            .get(name)
+            .or_else(|| self.audio_preset_options(name))
+        else {
             return false;
         };
         self.define_audio_downmix_preset(name, options);

@@ -781,9 +781,31 @@ impl Scene {
     }
 
     /// Sets the scene's named audio downmix preset; a blank name clears it.
+    ///
+    /// This records only the preset name. To embed a definition with the scene and select it
+    /// in one call, use [`Scene::set_audio_downmix_preset_with_options`].
     pub fn set_audio_downmix_preset(&mut self, name: impl Into<String>) {
         let name = name.into().trim().to_string();
         self.audio_downmix_preset = (!name.is_empty()).then_some(name);
+    }
+
+    /// Embeds a named downmix preset definition in this scene and selects it, returning the
+    /// previous definition under that name, if any.
+    ///
+    /// Options are sanitized before storing. A blank name is ignored and leaves the current
+    /// selection and definitions unchanged.
+    pub fn set_audio_downmix_preset_with_options(
+        &mut self,
+        name: impl Into<String>,
+        options: DownmixOptions,
+    ) -> Option<DownmixOptions> {
+        let name = name.into().trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let previous = self.audio_downmix_presets.insert(name.clone(), options);
+        self.audio_downmix_preset = Some(name);
+        previous
     }
 
     /// Clears the scene's named audio downmix preset.

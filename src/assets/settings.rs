@@ -59,8 +59,30 @@ impl ProjectSettings {
     }
 
     /// Sets the selected project downmix preset name; blank names clear the selection.
+    ///
+    /// This records only the preset name. To embed a definition with the project and select it
+    /// in one call, use [`ProjectSettings::set_audio_downmix_preset_with_options`].
     pub fn set_audio_downmix_preset(&mut self, name: impl Into<String>) {
         self.audio_downmix_preset = name.into().trim().to_string();
+    }
+
+    /// Embeds a named downmix preset definition in these settings and selects it, returning
+    /// the previous definition under that name, if any.
+    ///
+    /// Options are sanitized before storing. A blank name is ignored and leaves the current
+    /// selection and definitions unchanged.
+    pub fn set_audio_downmix_preset_with_options(
+        &mut self,
+        name: impl Into<String>,
+        options: DownmixOptions,
+    ) -> Option<DownmixOptions> {
+        let name = name.into().trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let previous = self.audio_downmix_presets.insert(name.clone(), options);
+        self.audio_downmix_preset = name;
+        previous
     }
 
     /// Returns the selected project downmix preset name, if one is set.
