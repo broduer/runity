@@ -192,7 +192,10 @@ pub fn resolve_prefab_animation_clips(
 /// changes, so an error leaves the previous clips, playback cursors, crossfades, layers and
 /// active clip names unchanged. Existing linked clips keep their current playback state and
 /// cursor; an explicit name override or renamed clip moves active playback and layers to the
-/// new library key and removes the old linked key when no other reference uses it.
+/// new library key and removes the old linked key when no other reference uses it. When
+/// several references shared one old key, active playback follows the new key of the last
+/// refreshed reference, matching load order. A missing animator is recreated and treated like
+/// an initial load, so `play_on_load` applies again.
 pub(crate) fn refresh_scene_animation_clips(
     scene: &mut Scene,
     source_file: &Path,
@@ -206,32 +209,49 @@ pub(crate) fn refresh_scene_animation_clips(
     }
     let old_keys = std::mem::take(&mut scene.linked_animation_keys);
     let mut new_keys = BTreeMap::new();
+    let mut final_keys: BTreeMap<crate::core::Entity, BTreeSet<String>> = BTreeMap::new();
     let mut count = 0;
     for (entity, clips) in loaded {
         let Some(object) = scene.get_mut(entity) else {
             continue;
         };
+        let had_animator = object.get::<Animator>().is_some();
+        if !had_animator {
+            object.add(Animator::new(AnimatorController::new("ClipPlayer")));
+        }
+        let mut remap: BTreeMap<String, String> = BTreeMap::new();
+        let keys = final_keys.entry(entity).or_default();
         for item in clips {
-            let old_key = old_keys.get(&(entity, item.index)).cloned();
+            let old_key = if had_animator {
+                old_keys.get(&(entity, item.index)).cloned()
+            } else {
+                None
+            };
             let key = item.key.clone();
             let index = item.index;
             if let Some(old_key) = old_key {
-                if object.get::<Animator>().is_none() {
-                    object.add(Animator::new(AnimatorController::new("ClipPlayer")));
-                }
                 if let Some(animator) = object.get_mut::<Animator>() {
-                    animator.replace_linked_clip(Some(&old_key), &key, item.clip);
+                    animator.replace_linked_clip(&key, item.clip);
                 }
+                remap.insert(old_key, key.clone());
             } else {
                 apply_initial_clip(object, item);
             }
-            new_keys.insert((entity, index), key);
+            new_keys.insert((entity, index), key.clone());
+            keys.insert(key);
             count += 1;
         }
+        if !remap.is_empty() {
+            if let Some(animator) = object.get_mut::<Animator>() {
+                animator.remap_clip_keys(&remap);
+            }
+        }
     }
-    let final_keys: BTreeSet<&String> = new_keys.values().collect();
     for ((entity, _), old_key) in &old_keys {
-        if !final_keys.contains(old_key) {
+        let still_linked = final_keys
+            .get(entity)
+            .is_some_and(|keys| keys.contains(old_key));
+        if !still_linked {
             if let Some(animator) = scene
                 .get_mut(*entity)
                 .and_then(|object| object.get_mut::<Animator>())
@@ -376,6 +396,18 @@ mod tests {
             ],
         ));
         clip.add_event(AnimationEvent::new(0.5, "Step"));
+        clip
+    }
+
+    fn moving_clip(name: &str, x: f32) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        clip.add_track(AnimationTrack::position(
+            "",
+            vec![
+                Vec3Key::linear(0.0, Vec3::ZERO),
+                Vec3Key::linear(1.0, Vec3::new(x, 0.0, 0.0)),
+            ],
+        ));
         clip
     }
 
@@ -798,5 +830,122 @@ mod tests {
         let animator = orphan.get(orphan_root).unwrap().get::<Animator>().unwrap();
         assert!(animator.clip("Later").is_some());
         assert!(animator.clip("Wave").is_none());
+    }
+
+    #[test]
+    fn shared_clip_key_rename_follows_the_last_reference() {
+        let tmp = TempDir::new("shared_rename");
+        let a_path = tmp.path().join("animations/a.clip.json");
+        let b_path = tmp.path().join("animations/b.clip.json");
+        save_animation_clip(&moving_clip("Shared", 10.0), &a_path).unwrap();
+        save_animation_clip(&moving_clip("Shared", 100.0), &b_path).unwrap();
+
+        let mut scene = Scene::new("SharedAnim");
+        let root = scene.create_game_object("Animated");
+        let object = scene.get_mut(root).unwrap();
+        object.add(ExternalAnimationClip::new("../animations/a.clip.json"));
+        object.add(ExternalAnimationClip::new("../animations/b.clip.json"));
+        let scene_path = tmp.path().join("scenes/Shared.scene.json");
+        save_scene(&scene, &scene_path).unwrap();
+
+        let mut engine = Engine::with_scene(load_scene(&scene_path).unwrap());
+        let entity = engine.scene.find_game_object("Animated").unwrap();
+        assert_eq!(
+            engine
+                .scene
+                .get(entity)
+                .unwrap()
+                .get::<Animator>()
+                .unwrap()
+                .current_clip(),
+            Some("Shared")
+        );
+        engine.run_for(0.25, 0.05);
+        let time_before = engine
+            .scene
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap()
+            .current_clip_time();
+
+        save_animation_clip(&moving_clip("First", 20.0), &a_path).unwrap();
+        save_animation_clip(&moving_clip("Second", 200.0), &b_path).unwrap();
+        assert_eq!(engine.scene.refresh_external_animation_clips().unwrap(), 2);
+        {
+            let animator = engine.scene.get(entity).unwrap().get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("Second"));
+            assert_eq!(animator.start_clip.as_deref(), Some("Second"));
+            assert!(animator.clip("Shared").is_none());
+            assert!(animator.clip("First").is_some());
+            assert!(animator.clip("Second").is_some());
+            assert!((animator.current_clip_time() - time_before).abs() < 1e-3);
+        }
+        engine.run_for(0.05, 0.05);
+        let moved = engine.scene.local_position(entity);
+        assert!(moved.x > 40.0, "last reference data is active: {}", moved.x);
+    }
+
+    #[test]
+    fn recreated_animator_applies_play_on_load_again() {
+        let tmp = TempDir::new("recreated_animator");
+        let clip_path = tmp.path().join("animations/wave.clip.json");
+        save_animation_clip(&sample_clip("Wave"), &clip_path).unwrap();
+
+        let mut scene = Scene::new("RecreatedAnim");
+        let playing = scene.create_game_object("Playing");
+        scene
+            .get_mut(playing)
+            .unwrap()
+            .add(ExternalAnimationClip::new("../animations/wave.clip.json"));
+        let paused = scene.create_game_object("Paused");
+        scene.get_mut(paused).unwrap().add(
+            ExternalAnimationClip::new("../animations/wave.clip.json").with_play_on_load(false),
+        );
+        let scene_path = tmp.path().join("scenes/Recreated.scene.json");
+        save_scene(&scene, &scene_path).unwrap();
+
+        let mut engine = Engine::with_scene(load_scene(&scene_path).unwrap());
+        let playing = engine.scene.find_game_object("Playing").unwrap();
+        let paused = engine.scene.find_game_object("Paused").unwrap();
+        assert!(engine
+            .scene
+            .get_mut(playing)
+            .unwrap()
+            .remove::<Animator>()
+            .is_some());
+        assert!(engine
+            .scene
+            .get_mut(paused)
+            .unwrap()
+            .remove::<Animator>()
+            .is_some());
+
+        assert_eq!(engine.scene.refresh_external_animation_clips().unwrap(), 2);
+        {
+            let animator = engine
+                .scene
+                .get(playing)
+                .unwrap()
+                .get::<Animator>()
+                .unwrap();
+            assert_eq!(animator.current_clip(), Some("Wave"));
+            assert_eq!(animator.start_clip.as_deref(), Some("Wave"));
+            assert!(animator.clip("Wave").is_some());
+        }
+        {
+            let animator = engine.scene.get(paused).unwrap().get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), None);
+            assert_eq!(animator.start_clip, None);
+            assert!(animator.clip("Wave").is_some());
+        }
+        engine.run_for(0.1, 0.05);
+        let animator = engine
+            .scene
+            .get(playing)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap();
+        assert!((animator.current_clip_time() - 0.1).abs() < 1e-2);
     }
 }
