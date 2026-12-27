@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use audio::{
-    decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, write_wav, write_wav_with,
-    AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, DownmixPlan, NullAudioEngine,
-    PlayState, SpatialListener, WavEncoding, WavStream,
+    decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, speaker_lane_map, write_wav,
+    write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, DownmixOptions,
+    DownmixPlan, NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -1808,4 +1808,274 @@ fn wav_writer_encodes_multichannel_extensible_with_channel_mask() {
     assert!(encode_wav(&AudioClip::new(vec![0.0; 33], 8_000, 33)).is_err());
     assert!(encode_wav_with(&AudioClip::mono(vec![0.0], 8_000), WavEncoding::Pcm24).is_ok());
     assert!(encode_wav_with(&AudioClip::mono(vec![0.0], 0), WavEncoding::Float32).is_err());
+}
+
+#[test]
+fn downmix_options_apply_speaker_gains_and_lfe() {
+    let frame = [0.1, 0.2, 0.3, 0.9, 0.4, 0.5];
+    let default = DownmixOptions::default();
+    assert_eq!(default.left_gain, 1.0);
+    assert_eq!(default.right_gain, 1.0);
+    assert_eq!(default.center_gain, 1.0);
+    assert_eq!(default.lfe_gain, 0.0);
+    assert_eq!(DownmixOptions::new(), default);
+
+    let lfe = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let plan = DownmixPlan::with_options(0x3F, 6, lfe);
+    assert!(plan.is_masked());
+    assert_eq!(plan.options(), lfe);
+    let left = (0.1 + 0.15 + 0.4) / 3.0 + 0.45;
+    let right = (0.2 + 0.15 + 0.5) / 3.0 + 0.45;
+    let mono = (0.1 + 0.2 + 0.15 + 0.4 + 0.5) / 5.0 + 0.45;
+    assert!(approx(plan.sample(&frame, 0, 2), left));
+    assert!(approx(plan.sample(&frame, 1, 2), right));
+    assert!(approx(plan.sample(&frame, 0, 1), mono));
+    assert!(plan != DownmixPlan::new(0x3F, 6));
+
+    let sides = DownmixOptions::new()
+        .with_left_gain(0.5)
+        .with_right_gain(0.25);
+    let plan = DownmixPlan::with_options(0x3F, 6, sides);
+    assert!(approx(plan.sample(&frame, 0, 2), (0.05 + 0.3 + 0.2) / 3.0));
+    assert!(approx(
+        plan.sample(&frame, 1, 2),
+        (0.05 + 0.3 + 0.125) / 3.0
+    ));
+    assert!(approx(
+        plan.sample(&frame, 0, 1),
+        (0.05 + 0.05 + 0.3 + 0.2 + 0.125) / 5.0
+    ));
+
+    // Invalid gains sanitize to zero; options do not change positional folds or LFE-only
+    // fallback layouts.
+    let bad = DownmixOptions::new()
+        .with_left_gain(-1.0)
+        .with_right_gain(f32::NAN)
+        .with_center_gain(f32::INFINITY)
+        .with_lfe_gain(f32::NEG_INFINITY);
+    assert_eq!(
+        bad.sanitized(),
+        DownmixOptions {
+            left_gain: 0.0,
+            right_gain: 0.0,
+            center_gain: 0.0,
+            lfe_gain: 0.0,
+        }
+    );
+    let sanitized_plan = DownmixPlan::with_options(0x3F, 6, bad);
+    assert_eq!(sanitized_plan.options(), bad.sanitized());
+    assert_eq!(sanitized_plan.sample(&frame, 0, 2), 0.0);
+
+    let positional = DownmixPlan::with_options(0, 4, lfe);
+    let plain = DownmixPlan::new(0, 4);
+    let quad = [0.1, 0.2, 0.3, 0.4];
+    for channel in 0..2 {
+        assert_eq!(
+            positional.sample(&quad, channel, 2),
+            plain.sample(&quad, channel, 2)
+        );
+    }
+    let lfe_only = DownmixPlan::with_options(0x8, 1, lfe);
+    assert!(approx(lfe_only.sample(&[0.9], 0, 2), 0.9));
+    assert!(approx(lfe_only.sample(&[0.9], 1, 2), 0.9));
+    assert!(approx(lfe_only.sample(&[0.9], 0, 1), 0.9));
+}
+
+#[test]
+fn downmix_options_flow_through_the_mixer() {
+    let clip = AudioClip::new(
+        vec![
+            0.1, 0.2, 0.3, 0.9, 0.4, 0.5, -0.1, -0.2, -0.3, -0.9, -0.4, -0.5,
+        ],
+        8_000,
+        6,
+    )
+    .with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let mut mixer = AudioMixer::new(8_000, 2).with_downmix_options(options);
+    assert_eq!(mixer.downmix_options(), options);
+    let mut source = AudioSource::new(clip.clone());
+    source.play();
+    let output = mixer.mix(std::slice::from_mut(&mut source), 1);
+    assert!(approx(output[0], (0.1 + 0.15 + 0.4) / 3.0 + 0.45));
+    assert!(approx(output[1], (0.2 + 0.15 + 0.5) / 3.0 + 0.45));
+
+    mixer.set_downmix_options(options);
+    let mut mono_mixer = AudioMixer::new(8_000, 1).with_downmix_options(options);
+    let mut source = AudioSource::new(clip.clone());
+    source.play();
+    let mono = mono_mixer.mix(std::slice::from_mut(&mut source), 1);
+    assert!(approx(mono[0], 0.72));
+
+    // Replacing options applies to masks only; unmasked clips stay positional.
+    let quad = AudioClip::new(vec![0.1, 0.2, 0.3, 0.4], 8_000, 4);
+    let mut unmasked_mixer = AudioMixer::new(8_000, 2).with_downmix_options(options);
+    let mut source = AudioSource::new(quad);
+    source.play();
+    assert_samples(
+        &unmasked_mixer.mix(std::slice::from_mut(&mut source), 1),
+        &[0.2, 0.3],
+    );
+    mixer.set_downmix_options(DownmixOptions::default());
+    assert_eq!(mixer.downmix_options(), DownmixOptions::default());
+}
+
+#[test]
+fn downmix_to_and_bounce_helpers_render_target_layouts() {
+    let surround =
+        AudioClip::new(vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5], 8_000, 6).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+
+    let stereo = surround.to_stereo();
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.channel_mask(), Some(0x3));
+    assert_eq!(stereo.sample_rate, 8_000);
+    assert!(approx(stereo.sample(0, 0), (0.1 + 0.3 + 0.4) / 3.0));
+    assert!(approx(stereo.sample(0, 1), (0.2 + 0.3 + 0.5) / 3.0));
+
+    let mono = surround.to_mono();
+    assert_eq!(mono.channels, 1);
+    assert_eq!(mono.channel_mask(), Some(0x4));
+    assert!(approx(mono.sample(0, 0), 0.3));
+
+    let with_lfe = surround.to_stereo_with_options(options);
+    assert_eq!(with_lfe.channel_mask(), Some(0x3));
+    assert!(approx(
+        with_lfe.sample(0, 0),
+        (0.1 + 0.15 + 0.4) / 3.0 + 0.45
+    ));
+    assert!(approx(
+        with_lfe.sample(0, 1),
+        (0.2 + 0.15 + 0.5) / 3.0 + 0.45
+    ));
+    let mono_with_lfe = surround.to_mono_with_options(options);
+    assert_eq!(mono_with_lfe.channel_mask(), Some(0x4));
+    assert!(approx(mono_with_lfe.sample(0, 0), 0.72));
+
+    // Wider targets map matching speaker bits and drop missing source speakers.
+    let quad = surround.downmix_to(4, 0x33);
+    assert_eq!(quad.channels, 4);
+    assert_eq!(quad.channel_mask(), Some(0x33));
+    assert_samples(&quad.samples, &[0.1, 0.2, 0.4, 0.5]);
+
+    // Unmasked sources use positional routing: mono duplicates, stereo clamps and truncates.
+    let front = AudioClip::new(vec![0.25, -0.5, 0.9], 8_000, 3).with_channel_mask(0xB);
+    let stereo = front.downmix_to(2, 0x3);
+    assert_samples(&stereo.samples, &[0.25, -0.5]);
+    let plain_quad = AudioClip::new(vec![0.1, 0.2, 0.3, 0.4], 8_000, 4);
+    let folded = plain_quad.downmix_to(2, 0x3);
+    assert_samples(&folded.samples, &[0.2, 0.3]);
+    let stereo_plain = AudioClip::new(vec![0.25, -0.5], 8_000, 2);
+    let wide = stereo_plain.downmix_to(6, 0);
+    assert_eq!(wide.channels, 6);
+    assert_eq!(wide.channel_mask(), None);
+    assert_samples(&wide.samples, &[0.25, -0.5, -0.5, -0.5, -0.5, -0.5]);
+    let mono_wide = AudioClip::mono(vec![0.25], 8_000).downmix_to(4, 0);
+    assert_samples(&mono_wide.samples, &[0.25; 4]);
+    let narrow = plain_quad.downmix_to(3, 0);
+    assert_samples(&narrow.samples, &[0.1, 0.2, 0.3]);
+
+    // A masked mono center clip lands on the center lane of a 5.1 target.
+    let center = AudioClip::mono(vec![0.5], 8_000).with_channel_mask(0x4);
+    let wide = center.downmix_to(6, 0x3F);
+    assert_samples(&wide.samples, &[0.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
+
+    // Target masks validate against the target channel count; channel counts clamp to 1..=32.
+    let invalid_mask = surround.downmix_to(2, 0x7);
+    assert_eq!(invalid_mask.channel_mask(), None);
+    assert_eq!(surround.downmix_to(0, 0).channels, 1);
+    assert_eq!(surround.downmix_to(40, 0).channels, 32);
+    let empty = AudioClip::mono(Vec::new(), 8_000).downmix_to(2, 0x3);
+    assert_eq!(empty.channels, 2);
+    assert_eq!(empty.channel_mask(), Some(0x3));
+    assert!(empty.samples.is_empty());
+
+    assert_eq!(
+        speaker_lane_map(0x3F, 0x33, 6),
+        Some(vec![Some(0), Some(1), None, None, Some(2), Some(3)])
+    );
+    assert_eq!(speaker_lane_map(0x600, 0x3F, 2), Some(vec![None, None]));
+    assert_eq!(speaker_lane_map(0x3, 0, 2), None);
+    assert_eq!(speaker_lane_map(0x3, 0x8000_0001, 2), None);
+    assert_eq!(speaker_lane_map(0x7, 0x3, 2), None);
+}
+
+#[test]
+fn wav_writer_encodes_8_and_32_bit_pcm_and_round_trips() {
+    let clip = AudioClip::mono(vec![-1.0, -0.5, 0.0, 0.5, 1.0], 8_000);
+    let bytes = encode_wav_with(&clip, WavEncoding::Pcm8).unwrap();
+    assert_eq!(WavEncoding::Pcm8.bits_per_sample(), 8);
+    assert_eq!(WavEncoding::Pcm8.bytes_per_sample(), 1);
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 8);
+    assert_eq!(bytes.len(), 44 + 5 + 1);
+    assert_eq!(&bytes[44..49], &[0x00, 0x40, 0x80, 0xC0, 0xFF]);
+    assert_eq!(bytes[49], 0, "odd 8-bit data chunk ends with a pad byte");
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!((decoded.channels, decoded.frames()), (1, 5));
+    for (actual, expected) in decoded
+        .samples
+        .iter()
+        .zip([-1.0, -0.5, 0.0, 0.5, 127.0 / 128.0])
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0 / 128.0 + 1e-6,
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    let pcm32 = AudioClip::stereo(vec![-1.0, -0.5, 0.25, 1.0], 16_000);
+    let bytes = encode_wav_with(&pcm32, WavEncoding::Pcm32).unwrap();
+    assert_eq!(WavEncoding::Pcm32.bits_per_sample(), 32);
+    assert_eq!(WavEncoding::Pcm32.bytes_per_sample(), 4);
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1);
+    assert_eq!(u16::from_le_bytes([bytes[32], bytes[33]]), 8);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 32);
+    assert_eq!(bytes.len(), 44 + 16);
+    assert_eq!(&bytes[44..48], &[0x00, 0x00, 0x00, 0x80]);
+    assert_eq!(&bytes[56..60], &[0xFF, 0xFF, 0xFF, 0x7F]);
+    let decoded = decode_wav(&bytes).unwrap();
+    assert_eq!(decoded.channels, 2);
+    for (actual, expected) in decoded.samples.iter().zip(&pcm32.samples) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    // Multichannel extensible output carries the mask, bits and PCM subformat for both types.
+    let surround =
+        AudioClip::new(vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5], 8_000, 6).with_channel_mask(0x3F);
+    for (encoding, bits, tolerance) in [
+        (WavEncoding::Pcm8, 8u16, 0.01),
+        (WavEncoding::Pcm32, 32, 1e-6),
+    ] {
+        let bytes = encode_wav_with(&surround, encoding).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 0xFFFE);
+        assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), bits);
+        assert_eq!(u16::from_le_bytes([bytes[38], bytes[39]]), bits);
+        assert_eq!(
+            u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+            0x3F
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+            1
+        );
+        let decoded = decode_wav(&bytes).unwrap();
+        assert_eq!(decoded.channels, 6);
+        assert_eq!(decoded.channel_mask(), Some(0x3F));
+        for (actual, expected) in decoded.samples.iter().zip(&surround.samples) {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "got {actual}, expected {expected}"
+            );
+        }
+    }
 }

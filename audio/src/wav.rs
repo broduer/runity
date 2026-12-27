@@ -42,14 +42,20 @@ impl std::error::Error for WavError {}
 /// Encoders write 1 to 32 channels. Mono and stereo clips without a channel mask use a plain
 /// 16-byte `fmt` chunk; multichannel clips and clips with a non-zero channel mask use
 /// WAVE_FORMAT_EXTENSIBLE with the clip's channel mask and `valid_bits` equal to the container
-/// bits.
+/// bits. PCM samples are clamped to `-1.0..=1.0` and non-finite values become `0.0` before
+/// conversion; 8-bit PCM is unsigned, wider PCM is signed little-endian, and 32-bit float is
+/// IEEE 754.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum WavEncoding {
+    /// 8-bit unsigned PCM samples.
+    Pcm8,
     /// 16-bit signed PCM samples. This is the default used by [`encode_wav`] and [`write_wav`].
     #[default]
     Pcm16,
     /// 24-bit signed PCM samples.
     Pcm24,
+    /// 32-bit signed PCM samples.
+    Pcm32,
     /// 32-bit IEEE float samples.
     Float32,
 }
@@ -58,9 +64,10 @@ impl WavEncoding {
     /// Container bits per sample for this encoding.
     pub fn bits_per_sample(self) -> u16 {
         match self {
+            Self::Pcm8 => 8,
             Self::Pcm16 => 16,
             Self::Pcm24 => 24,
-            Self::Float32 => 32,
+            Self::Pcm32 | Self::Float32 => 32,
         }
     }
 
@@ -71,7 +78,7 @@ impl WavEncoding {
 
     fn format_tag(self) -> u16 {
         match self {
-            Self::Pcm16 | Self::Pcm24 => 1,
+            Self::Pcm8 | Self::Pcm16 | Self::Pcm24 | Self::Pcm32 => 1,
             Self::Float32 => 3,
         }
     }
@@ -507,6 +514,10 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
             0.0
         };
         match encoding {
+            WavEncoding::Pcm8 => {
+                let value = (sample * 128.0).round().clamp(-128.0, 127.0) as i32 + 128;
+                bytes.push(value.clamp(0, 255) as u8);
+            }
             WavEncoding::Pcm16 => {
                 let value = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                 bytes.extend_from_slice(&value.to_le_bytes());
@@ -517,6 +528,12 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
                     .clamp(-8_388_608.0, 8_388_607.0) as i32;
                 let raw = value.to_le_bytes();
                 bytes.extend_from_slice(&raw[..3]);
+            }
+            WavEncoding::Pcm32 => {
+                let value = (sample as f64 * 2_147_483_648.0)
+                    .round()
+                    .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+                bytes.extend_from_slice(&value.to_le_bytes());
             }
             WavEncoding::Float32 => {
                 bytes.extend_from_slice(&sample.to_le_bytes());

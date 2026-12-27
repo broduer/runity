@@ -1,8 +1,8 @@
 //! Runnable tour of the deterministic audio core crate.
 
 use audio::{
-    AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine, PlayState, SpatialListener,
-    WavEncoding, WavStream,
+    AudioClip, AudioEngine, AudioMixer, AudioSource, DownmixOptions, NullAudioEngine, PlayState,
+    SpatialListener, WavEncoding, WavStream,
 };
 
 fn main() {
@@ -112,9 +112,15 @@ fn main() {
     assert!((folded[0] - (0.1 + 0.3 + 0.4) / 3.0).abs() < 1e-4);
     assert!((folded[1] - (0.2 + 0.3 + 0.5) / 3.0).abs() < 1e-4);
 
-    // WAVE output supports 24-bit PCM, 32-bit float and multichannel extensible headers with
-    // the channel mask preserved and the same stereo fold after decoding.
-    for encoding in [WavEncoding::Pcm16, WavEncoding::Pcm24, WavEncoding::Float32] {
+    // WAVE output supports 8/16/24/32-bit PCM, 32-bit float and multichannel extensible
+    // headers with the channel mask preserved and the same stereo fold after decoding.
+    for (encoding, tolerance) in [
+        (WavEncoding::Pcm8, 0.01),
+        (WavEncoding::Pcm16, 1e-4),
+        (WavEncoding::Pcm24, 1e-4),
+        (WavEncoding::Pcm32, 1e-4),
+        (WavEncoding::Float32, 1e-4),
+    ] {
         let bytes = surround.to_wav_bytes_with(encoding).expect("encode WAV");
         let decoded = AudioClip::from_wav_bytes(&bytes).expect("decode WAV");
         println!(
@@ -129,9 +135,38 @@ fn main() {
         decoded_source.play();
         let mut decoded_mixer = AudioMixer::new(sample_rate, 2);
         let round = decoded_mixer.mix(std::slice::from_mut(&mut decoded_source), 1);
-        assert!((round[0] - folded[0]).abs() < 1e-4);
-        assert!((round[1] - folded[1]).abs() < 1e-4);
+        assert!((round[0] - folded[0]).abs() < tolerance);
+        assert!((round[1] - folded[1]).abs() < tolerance);
     }
+
+    // Per-speaker gains and LFE mix-in apply through the shared downmix options.
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let mut bass_source = AudioSource::new(surround.clone());
+    bass_source.play();
+    let mut bass_mixer = AudioMixer::new(sample_rate, 2).with_downmix_options(options);
+    let bass = bass_mixer.mix(std::slice::from_mut(&mut bass_source), 1);
+    println!(
+        "downmix options: center=0.5, lfe=0.5 -> left={:.3}, right={:.3}",
+        bass[0], bass[1]
+    );
+    assert!((bass[0] - ((0.1 + 0.15 + 0.4) / 3.0 + 0.45)).abs() < 1e-4);
+    assert!((bass[1] - ((0.2 + 0.15 + 0.5) / 3.0 + 0.45)).abs() < 1e-4);
+
+    // Explicit target bounces render masked clips into a chosen layout.
+    let stereo_bounce = surround.to_stereo();
+    let mono_bounce = surround.to_mono();
+    println!(
+        "bounce: stereo mask=0x{:X} left={:.3} right={:.3}; mono mask=0x{:X} value={:.3}",
+        stereo_bounce.channel_mask().unwrap_or(0),
+        stereo_bounce.sample(0, 0),
+        stereo_bounce.sample(0, 1),
+        mono_bounce.channel_mask().unwrap_or(0),
+        mono_bounce.sample(0, 0)
+    );
+    assert!((stereo_bounce.sample(0, 0) - folded[0]).abs() < 1e-4);
+    assert!((mono_bounce.sample(0, 0) - 0.3).abs() < 1e-4);
 
     let mut spatial = AudioSource::new(AudioClip::mono(vec![0.5; 4], sample_rate))
         .with_position([6.0, 0.0, 0.0])

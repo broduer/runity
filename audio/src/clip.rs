@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::mask::{is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixPlan};
 use crate::wav::{self, WavEncoding, WavError};
 
 /// A shared handle to an [`AudioClip`].
@@ -214,9 +215,9 @@ impl AudioClip {
 
     /// Encodes this clip as a WAV buffer with the requested sample `encoding`.
     ///
-    /// Supports 16-bit and 24-bit PCM and 32-bit IEEE float, 1 to 32 channels, and
-    /// WAVE_FORMAT_EXTENSIBLE output with this clip's channel mask for multichannel clips or
-    /// clips with a channel mask.
+    /// Supports 8-bit, 16-bit, 24-bit and 32-bit PCM and 32-bit IEEE float, 1 to 32 channels,
+    /// and WAVE_FORMAT_EXTENSIBLE output with this clip's channel mask for multichannel clips
+    /// or clips with a channel mask.
     pub fn to_wav_bytes_with(&self, encoding: WavEncoding) -> Result<Vec<u8>, WavError> {
         wav::encode_wav_with(self, encoding)
     }
@@ -236,6 +237,140 @@ impl AudioClip {
     ) -> Result<(), WavError> {
         wav::write_wav_with(self, encoding, path)
     }
+
+    /// Renders this clip into an explicit target channel layout at the same sample rate.
+    ///
+    /// `channels` clamps to `1..=32` and `channel_mask` is kept only when
+    /// [`is_valid_channel_mask`] accepts it for `channels`; an invalid mask becomes `0`.
+    /// Mono and stereo targets fold frames through [`DownmixPlan`] built from the source mask,
+    /// so wide masked clips render to mono or stereo with speaker routing. Wider targets map
+    /// source speakers to target lanes by matching speaker bits when both masks are valid,
+    /// dropping source speakers the target layout lacks. Without two valid masks, wider
+    /// targets copy channels by index, duplicate a mono source to every channel, duplicate the
+    /// last source channel when the target is wider, and drop extra source channels when the
+    /// target is narrower. Samples are clamped to `-1.0..=1.0` and non-finite values become
+    /// `0.0`. Default [`DownmixOptions`] are used.
+    pub fn downmix_to(&self, channels: u16, channel_mask: u32) -> Self {
+        self.downmix_to_with_options(channels, channel_mask, DownmixOptions::default())
+    }
+
+    /// Renders this clip into an explicit target channel layout with the given
+    /// [`DownmixOptions`].
+    ///
+    /// Routing and validation match [`AudioClip::downmix_to`]; the options apply to masked
+    /// mono and stereo folds and are ignored for wider targets and positional folds.
+    pub fn downmix_to_with_options(
+        &self,
+        channels: u16,
+        channel_mask: u32,
+        options: DownmixOptions,
+    ) -> Self {
+        let channels = channels.clamp(1, 32);
+        let channel_mask = if is_valid_channel_mask(channel_mask, channels) {
+            channel_mask
+        } else {
+            0
+        };
+        let src_ch = self.channels.max(1) as usize;
+        let dst_ch = channels as usize;
+        let src_frames = self.frames();
+        let mut samples = vec![0.0f32; src_frames * dst_ch];
+        if src_frames == 0 {
+            return Self {
+                samples,
+                sample_rate: self.sample_rate,
+                channels,
+                channel_mask,
+            };
+        }
+        let src_mask = if is_valid_channel_mask(self.channel_mask, self.channels) {
+            self.channel_mask
+        } else {
+            0
+        };
+        let route = if dst_ch <= 2 {
+            DownmixRoute::Fold(DownmixPlan::with_options(src_mask, src_ch, options))
+        } else if src_mask != 0 && channel_mask != 0 {
+            match speaker_lane_map(src_mask, channel_mask, self.channels) {
+                Some(lanes) => DownmixRoute::Lanes(lanes),
+                None => DownmixRoute::Positional,
+            }
+        } else if src_ch == 1 {
+            DownmixRoute::Mono
+        } else {
+            DownmixRoute::Positional
+        };
+        let mut frame = vec![0.0f32; src_ch];
+        for frame_index in 0..src_frames {
+            let src_base = frame_index * src_ch;
+            for (source, slot) in frame.iter_mut().enumerate() {
+                *slot = sanitize_sample(self.samples[src_base + source]);
+            }
+            let dst = &mut samples[frame_index * dst_ch..(frame_index + 1) * dst_ch];
+            match &route {
+                DownmixRoute::Fold(plan) => {
+                    for (channel, slot) in dst.iter_mut().enumerate() {
+                        *slot = sanitize_sample(plan.sample(&frame, channel, dst_ch));
+                    }
+                }
+                DownmixRoute::Mono => {
+                    for slot in dst.iter_mut() {
+                        *slot = frame[0];
+                    }
+                }
+                DownmixRoute::Lanes(lanes) => {
+                    for (source, dest) in lanes.iter().enumerate() {
+                        if let Some(dest) = *dest {
+                            dst[dest] = frame[source];
+                        }
+                    }
+                }
+                DownmixRoute::Positional => {
+                    for (channel, slot) in dst.iter_mut().enumerate() {
+                        *slot = frame[channel.min(src_ch - 1)];
+                    }
+                }
+            }
+        }
+        Self {
+            samples,
+            sample_rate: self.sample_rate,
+            channels,
+            channel_mask,
+        }
+    }
+
+    /// Renders this clip to mono with the front-center mask (`0x4`) and default downmix
+    /// options. Shorthand for `downmix_to(1, 0x4)`.
+    pub fn to_mono(&self) -> Self {
+        self.downmix_to(1, 0x4)
+    }
+
+    /// Renders this clip to mono with the front-center mask (`0x4`) and explicit downmix
+    /// options. Shorthand for `downmix_to_with_options(1, 0x4, options)`.
+    pub fn to_mono_with_options(&self, options: DownmixOptions) -> Self {
+        self.downmix_to_with_options(1, 0x4, options)
+    }
+
+    /// Renders this clip to stereo with the front-left/front-right mask (`0x3`) and default
+    /// downmix options. Shorthand for `downmix_to(2, 0x3)`.
+    pub fn to_stereo(&self) -> Self {
+        self.downmix_to(2, 0x3)
+    }
+
+    /// Renders this clip to stereo with the front-left/front-right mask (`0x3`) and explicit
+    /// downmix options. Shorthand for `downmix_to_with_options(2, 0x3, options)`.
+    pub fn to_stereo_with_options(&self, options: DownmixOptions) -> Self {
+        self.downmix_to_with_options(2, 0x3, options)
+    }
+}
+
+/// Frame routing used by [`AudioClip::downmix_to_with_options`].
+enum DownmixRoute {
+    Fold(DownmixPlan),
+    Mono,
+    Lanes(Vec<Option<usize>>),
+    Positional,
 }
 
 pub(crate) fn sanitize_sample(sample: f32) -> f32 {

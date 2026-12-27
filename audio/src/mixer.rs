@@ -2,7 +2,7 @@
 //! attenuation and stereo panning.
 
 use crate::clip::AudioClip;
-use crate::mask::DownmixPlan;
+use crate::mask::{DownmixOptions, DownmixPlan};
 use crate::source::{AudioSource, PlayState};
 use crate::spatial::{spatial_gains, SpatialListener};
 use crate::stream::WavStream;
@@ -22,8 +22,10 @@ use crate::stream::WavStream;
 /// channels are omitted. Mono output averages all non-low-frequency channels. A side with no
 /// speakers falls back to the overall average, and clips without a mask (or with an invalid
 /// mask) use positional averaging: all channels for mono output, or even channels for the left
-/// output and odd channels for the right output. Sources can hold either an in-memory clip or
-/// a [`WavStream`]; streaming sources decode only the frames the mixer requests.
+/// output and odd channels for the right output. [`AudioMixer::with_downmix_options`] and
+/// [`AudioMixer::set_downmix_options`] adjust per-speaker gains and the low-frequency mix-in
+/// level for masked folds. Sources can hold either an in-memory clip or a [`WavStream`];
+/// streaming sources decode only the frames the mixer requests.
 ///
 /// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
 /// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
@@ -31,12 +33,14 @@ use crate::stream::WavStream;
 /// of the listener's right axis where the source lies, and `spatial_blend` mixes the 2D and
 /// spatial results. Mono output applies attenuation without panning. [`AudioMixer::mix`]
 /// mixes without a listener, so every source keeps full volume and center pan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioMixer {
     /// Output sample rate in frames per second (Hz).
     pub sample_rate: u32,
     /// Output channel count (`1` = mono, `2` = stereo).
     pub channels: u16,
+    /// Speaker gains and low-frequency mix-in level for masked folds.
+    pub downmix: DownmixOptions,
 }
 
 impl Default for AudioMixer {
@@ -53,7 +57,26 @@ impl AudioMixer {
         Self {
             sample_rate: sample_rate.max(1),
             channels: channels.clamp(1, 2),
+            downmix: DownmixOptions::default(),
         }
+    }
+
+    /// Sets the downmix options and returns the mixer.
+    ///
+    /// The options are sanitized so negative or non-finite gains become `0.0`.
+    pub fn with_downmix_options(mut self, options: DownmixOptions) -> Self {
+        self.downmix = options.sanitized();
+        self
+    }
+
+    /// Replaces the downmix options used by later mixes.
+    pub fn set_downmix_options(&mut self, options: DownmixOptions) {
+        self.downmix = options.sanitized();
+    }
+
+    /// Returns the downmix options used by this mixer.
+    pub fn downmix_options(&self) -> DownmixOptions {
+        self.downmix
     }
 
     /// Renders `frames` output frames and returns an interleaved buffer of
@@ -154,6 +177,7 @@ impl AudioMixer {
                     channels,
                     self.sample_rate,
                     listener,
+                    self.downmix,
                 );
             } else if let Some(stream) = source.cloned_stream() {
                 mix_source(
@@ -164,6 +188,7 @@ impl AudioMixer {
                     channels,
                     self.sample_rate,
                     listener,
+                    self.downmix,
                 );
             }
         }
@@ -246,10 +271,11 @@ fn mix_source(
     output_channels: usize,
     output_rate: u32,
     listener: Option<SpatialListener>,
+    options: DownmixOptions,
 ) {
     let media_frames = media.frames();
     let media_rate = media.sample_rate();
-    let downmix = DownmixPlan::new(media.channel_mask(), media.channels());
+    let downmix = DownmixPlan::with_options(media.channel_mask(), media.channels(), options);
     if media_frames == 0 || media_rate == 0 {
         source.stop();
         return;

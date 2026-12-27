@@ -34,7 +34,7 @@ mod wav;
 
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
-pub use mask::{is_valid_channel_mask, DownmixPlan};
+pub use mask::{is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixPlan};
 pub use mixer::{mix_sources, AudioMixer};
 pub use source::{AudioSource, PlayState};
 pub use spatial::{spatial_gains, SpatialListener};
