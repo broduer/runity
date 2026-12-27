@@ -33,7 +33,7 @@ pub use crate::audio::{
 };
 pub use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, KeyCode, MouseButton,
-    PlayerPrefs, Prefab, Scene, Time, Transform, UnityEvent,
+    PlayerPrefs, Prefab, PrefabInstance, Scene, Time, Transform, UnityEvent,
 };
 pub use crate::ecs::{
     EcsEntity, EcsTime, EcsWorld, SceneCommands, SceneLink, SystemStage, STAGE_FIXED_UPDATE,

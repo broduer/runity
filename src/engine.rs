@@ -10,7 +10,7 @@ use crate::audio::commands::AudioCommand;
 use crate::audio::{AudioCommands, AudioEngine, SceneAudioBackend, SceneAudioEngine};
 use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, LogBuffer, PlayerPrefs,
-    Prefab, Scene, Time, Transform,
+    Prefab, PrefabInstance, Scene, Time, Transform,
 };
 use crate::ecs::{self, EcsEntity, EcsTime, EcsWorld, SceneCommands, SceneLink};
 use crate::math::{Color, Mat4, Rng, Vec2, Vec3};
@@ -223,17 +223,24 @@ pub enum Primitive {
 
 /// Summary of linked assets and presets refreshed by
 /// [`Engine::refresh_all_linked_assets`].
+///
+/// Fields count only items whose stored data actually changed; reloading a file with the same
+/// content is not counted. Preset flags are true only when the linked preset library content
+/// changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkedAssetRefreshReport {
-    /// `true` when the scene's linked downmix preset library was reloaded (and its selected
-    /// preset was re-applied).
+    /// `true` when the scene's linked downmix preset library content changed.
     pub scene_presets_reloaded: bool,
-    /// `true` when the project settings' linked downmix preset library was reloaded (and its
-    /// selected preset was re-applied before the scene preset).
+    /// `true` when the project settings' linked downmix preset library content changed.
     pub project_presets_reloaded: bool,
-    /// Number of external mesh references reloaded from disk.
+    /// Number of prefab instances whose linked downmix preset library content changed.
+    pub prefab_presets_reloaded: usize,
+    /// Number of external mesh references whose loaded mesh or materials changed, including
+    /// references inside prefab instances.
     pub external_meshes_reloaded: usize,
-    /// Number of external animation clip references reloaded from disk.
+    /// Number of animation clip references whose linked clip data or key changed, plus stale
+    /// linked clips removed because their reference component was removed, including prefab
+    /// instance objects.
     pub animation_clips_reloaded: usize,
     /// Errors from categories that failed. Categories refresh independently, so an error in one
     /// category does not stop the others; a failed category keeps its previous state.
@@ -241,10 +248,11 @@ pub struct LinkedAssetRefreshReport {
 }
 
 impl LinkedAssetRefreshReport {
-    /// Returns `true` when nothing was reloaded and no error occurred.
+    /// Returns `true` when nothing changed and no error occurred.
     pub fn is_empty(&self) -> bool {
         !self.scene_presets_reloaded
             && !self.project_presets_reloaded
+            && self.prefab_presets_reloaded == 0
             && self.external_meshes_reloaded == 0
             && self.animation_clips_reloaded == 0
             && self.errors.is_empty()
@@ -255,13 +263,20 @@ impl LinkedAssetRefreshReport {
         self.errors.is_empty()
     }
 
-    /// Total number of reloaded items: each reloaded preset library counts as one, plus the
-    /// number of reloaded mesh and animation clip references.
+    /// Total number of changed items: each changed preset library or prefab instance counts
+    /// as one, plus the number of changed mesh and animation clip references.
     pub fn total_reloaded(&self) -> usize {
         usize::from(self.scene_presets_reloaded)
             + usize::from(self.project_presets_reloaded)
+            + self.prefab_presets_reloaded
             + self.external_meshes_reloaded
             + self.animation_clips_reloaded
+    }
+
+    /// Alias for [`LinkedAssetRefreshReport::total_reloaded`] that names the changed-count
+    /// meaning explicitly.
+    pub fn total_changed(&self) -> usize {
+        self.total_reloaded()
     }
 }
 
@@ -533,15 +548,24 @@ impl Engine {
         self.scene_audio.downmix_presets_mut().remove(name);
     }
 
+    fn downmix_backends_match(&self, options: &crate::audio::DownmixOptions) -> bool {
+        let target = options.sanitized();
+        self.audio.downmix_options().sanitized() == target
+            && self.scene_audio.downmix_options().sanitized() == target
+    }
+
     /// Reloads the scene's linked downmix preset file from its saved source path without
-    /// reopening the scene, then applies the scene's selected preset again.
+    /// reopening the scene, then applies the scene's selected preset when its options changed
+    /// or when a backend is not already using them.
     ///
     /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
-    /// library was needed (no selection, embedded selection or no link). Returns an error
-    /// when the scene has no source path or the linked file cannot be read; on error the
-    /// previous linked cache and backend options stay unchanged. When the refreshed file no
-    /// longer defines a selected preset that came from the link, stale copies are removed from
-    /// both backend preset libraries and current backend options stay unchanged.
+    /// library was needed (no selection, embedded selection or no link). A reload with the
+    /// same linked data and matching backend options skips re-applying the selected preset.
+    /// Returns an error when the scene has no source path or the linked file cannot be read;
+    /// on error the previous linked cache and backend options stay unchanged. When the
+    /// refreshed file no longer defines a selected preset that came from the link, stale copies
+    /// are removed from both backend preset libraries and current backend options stay
+    /// unchanged.
     pub fn refresh_scene_audio_downmix_preset(&mut self) -> Result<bool, String> {
         let selected = self.scene.audio_downmix_preset().map(str::to_string);
         let was_linked = selected.as_deref().is_some_and(|name| {
@@ -552,27 +576,40 @@ impl Engine {
                     .get(name)
                     .is_some()
         });
+        let old_options = selected.as_deref().and_then(|name| {
+            self.scene
+                .audio_downmix_preset_options(name)
+                .or_else(|| self.audio_preset_options(name))
+        });
         let loaded = self.scene.refresh_linked_audio_downmix_presets()?;
         if let Some(name) = selected {
-            let still_available = self.scene.audio_downmix_preset_options(&name).is_some();
-            if was_linked && !still_available {
+            let scene_options = self.scene.audio_downmix_preset_options(&name);
+            if was_linked && scene_options.is_none() {
                 self.forget_linked_preset_mirror(&name);
-            } else {
-                self.apply_scene_audio_downmix_preset();
+            } else if let Some(options) = scene_options.or_else(|| self.audio_preset_options(&name))
+            {
+                let changed =
+                    old_options.as_ref().map(|old| old.sanitized()) != Some(options.sanitized());
+                if changed || !self.downmix_backends_match(&options) {
+                    self.apply_scene_audio_downmix_preset();
+                }
             }
         }
         Ok(loaded)
     }
 
     /// Reloads the project settings' linked downmix preset file from their saved source path
-    /// without reopening the project, then applies the selected preset again.
+    /// without reopening the project, then applies the selected preset when its options
+    /// changed or when a backend is not already using them.
     ///
     /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
-    /// library was needed (no selection, embedded selection or no link). Returns an error
-    /// when the settings have no source path or the linked file cannot be read; on error the
-    /// previous linked cache and backend options stay unchanged. When the refreshed file no
-    /// longer defines a selected preset that came from the link, stale copies are removed from
-    /// both backend preset libraries and current backend options stay unchanged.
+    /// library was needed (no selection, embedded selection or no link). A reload with the
+    /// same linked data and matching backend options skips re-applying the selected preset.
+    /// Returns an error when the settings have no source path or the linked file cannot be
+    /// read; on error the previous linked cache and backend options stay unchanged. When the
+    /// refreshed file no longer defines a selected preset that came from the link, stale
+    /// copies are removed from both backend preset libraries and current backend options stay
+    /// unchanged.
     pub fn refresh_project_audio_downmix_preset(
         &mut self,
         settings: &mut crate::assets::ProjectSettings,
@@ -582,13 +619,164 @@ impl Engine {
             settings.audio_downmix_presets().get(name).is_none()
                 && settings.audio_downmix_linked_presets().get(name).is_some()
         });
+        let old_options = selected.as_deref().and_then(|name| {
+            settings
+                .audio_downmix_preset_options(name)
+                .or_else(|| self.audio_preset_options(name))
+        });
         let loaded = settings.refresh_linked_audio_downmix_presets()?;
         if let Some(name) = selected {
-            let still_available = settings.audio_downmix_preset_options(&name).is_some();
-            if was_linked && !still_available {
+            let preset_options = settings.audio_downmix_preset_options(&name);
+            if was_linked && preset_options.is_none() {
                 self.forget_linked_preset_mirror(&name);
-            } else {
-                self.apply_project_audio_downmix_preset(settings);
+            } else if let Some(options) =
+                preset_options.or_else(|| self.audio_preset_options(&name))
+            {
+                let changed =
+                    old_options.as_ref().map(|old| old.sanitized()) != Some(options.sanitized());
+                if changed || !self.downmix_backends_match(&options) {
+                    self.apply_project_audio_downmix_preset(settings);
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Applies the prefab's selected downmix preset to both audio backends and returns `true`
+    /// when it was found and applied.
+    pub fn apply_prefab_audio_downmix_preset(&mut self, prefab: &Prefab) -> bool {
+        let embedded = prefab.audio_downmix_presets.clone();
+        self.import_audio_downmix_presets(&embedded);
+        let Some(name) = prefab.audio_downmix_preset().map(str::to_string) else {
+            return false;
+        };
+        let Some(options) = prefab
+            .audio_downmix_preset_options(&name)
+            .or_else(|| self.audio_preset_options(&name))
+        else {
+            return false;
+        };
+        self.define_audio_downmix_preset(&name, options.clone());
+        self.set_audio_downmix_options(options);
+        true
+    }
+
+    /// Reloads a prefab's linked downmix preset file, then applies its selected preset when its
+    /// options changed or a backend is not already using them. Returns the loaded flag from
+    /// the prefab preset refresh.
+    pub fn refresh_prefab_audio_downmix_preset(
+        &mut self,
+        prefab: &mut Prefab,
+    ) -> Result<bool, String> {
+        let selected = prefab.audio_downmix_preset().map(str::to_string);
+        let was_linked = selected.as_deref().is_some_and(|name| {
+            prefab.audio_downmix_presets.get(name).is_none()
+                && prefab.audio_downmix_linked_presets().get(name).is_some()
+        });
+        let old_options = selected.as_deref().and_then(|name| {
+            prefab
+                .audio_downmix_preset_options(name)
+                .or_else(|| self.audio_preset_options(name))
+        });
+        let loaded = prefab.refresh_linked_audio_downmix_presets()?;
+        if let Some(name) = selected {
+            let preset_options = prefab.audio_downmix_preset_options(&name);
+            if was_linked && preset_options.is_none() {
+                self.forget_linked_preset_mirror(&name);
+            } else if let Some(options) =
+                preset_options.or_else(|| self.audio_preset_options(&name))
+            {
+                let changed =
+                    old_options.as_ref().map(|old| old.sanitized()) != Some(options.sanitized());
+                if changed || !self.downmix_backends_match(&options) {
+                    self.apply_prefab_audio_downmix_preset(prefab);
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Applies a prefab instance root's selected downmix preset to both audio backends and
+    /// returns `true` when the entity has a [`PrefabInstance`] and the preset was applied.
+    pub fn apply_prefab_instance_audio_downmix_preset(&mut self, root: Entity) -> bool {
+        let Some(instance) = self
+            .scene
+            .get(root)
+            .and_then(|object| object.get::<PrefabInstance>())
+        else {
+            return false;
+        };
+        let embedded = instance.audio_downmix_presets.clone();
+        let Some(name) = instance.audio_downmix_preset().map(str::to_string) else {
+            return false;
+        };
+        let options = instance
+            .audio_downmix_preset_options(&name)
+            .or_else(|| self.audio_preset_options(&name));
+        self.import_audio_downmix_presets(&embedded);
+        let Some(options) = options else {
+            return false;
+        };
+        self.define_audio_downmix_preset(&name, options.clone());
+        self.set_audio_downmix_options(options);
+        true
+    }
+
+    /// Reloads a prefab instance's linked downmix presets relative to its prefab file (or the
+    /// scene file for in-memory prefabs), then applies its selected preset when its options
+    /// changed or a backend is not already using them.
+    pub fn refresh_prefab_instance_audio_downmix_preset(
+        &mut self,
+        root: Entity,
+    ) -> Result<bool, String> {
+        let fallback = self.scene.source_file.clone();
+        let Some(instance) = self
+            .scene
+            .get(root)
+            .and_then(|object| object.get::<PrefabInstance>())
+        else {
+            return Err(format!(
+                "cannot refresh prefab instance preset: entity {root} has no PrefabInstance"
+            ));
+        };
+        let selected = instance.audio_downmix_preset().map(str::to_string);
+        let was_linked = selected.as_deref().is_some_and(|name| {
+            instance.audio_downmix_presets.get(name).is_none()
+                && instance.audio_downmix_linked_presets().get(name).is_some()
+        });
+        let old_options = selected.as_deref().and_then(|name| {
+            instance
+                .audio_downmix_preset_options(name)
+                .or_else(|| self.audio_preset_options(name))
+        });
+        let loaded = {
+            let Some(instance) = self
+                .scene
+                .get_mut(root)
+                .and_then(|object| object.get_mut::<PrefabInstance>())
+            else {
+                return Err(format!(
+                    "cannot refresh prefab instance preset: entity {root} has no PrefabInstance"
+                ));
+            };
+            instance.refresh_linked_audio_downmix_presets_with_fallback(fallback.as_deref())?
+        };
+        if let Some(name) = selected {
+            let preset_options = self
+                .scene
+                .get(root)
+                .and_then(|object| object.get::<PrefabInstance>())
+                .and_then(|instance| instance.audio_downmix_preset_options(&name));
+            if was_linked && preset_options.is_none() {
+                self.forget_linked_preset_mirror(&name);
+            } else if let Some(options) =
+                preset_options.or_else(|| self.audio_preset_options(&name))
+            {
+                let changed =
+                    old_options.as_ref().map(|old| old.sanitized()) != Some(options.sanitized());
+                if changed || !self.downmix_backends_match(&options) {
+                    self.apply_prefab_instance_audio_downmix_preset(root);
+                }
             }
         }
         Ok(loaded)
@@ -597,28 +785,86 @@ impl Engine {
     /// Refreshes every linked asset and preset loaded in the scene, plus project settings when
     /// supplied, without reopening the scene or project files.
     ///
-    /// Reloads the scene's linked downmix preset library and re-applies its selected preset,
-    /// reloads external meshes and external animation clips, and when `settings` is `Some`
-    /// reloads the settings' linked preset library and re-applies its selected preset. Project
-    /// presets refresh before scene presets, so the scene's selected preset is applied last and
-    /// takes precedence when both select a preset. Each category runs independently: a missing
-    /// or invalid file is recorded in [`LinkedAssetRefreshReport::errors`] while the other
-    /// categories still refresh, and a failed category keeps its previous state. The returned
-    /// report lists what was reloaded and any errors.
+    /// Reloads the scene's linked downmix preset library, the linked preset library of each
+    /// prefab instance root, external meshes and external animation clips (including references
+    /// inside prefab instances, resolved relative to each prefab file), and when `settings` is
+    /// `Some` reloads the settings' linked preset library. Project presets refresh before scene
+    /// presets, so the scene's selected preset is applied last and takes precedence when both
+    /// select a preset. Prefab instance preset caches refresh without changing global backend
+    /// options; call [`Engine::apply_prefab_instance_audio_downmix_preset`] to apply one.
+    /// A reload whose stored data did not change is not counted in the report, and a preset
+    /// whose selected options did not change (with matching backends) is not re-applied. Each
+    /// category runs independently: a missing or invalid file is recorded in
+    /// [`LinkedAssetRefreshReport::errors`] while the other categories still refresh, and a
+    /// failed category keeps its previous state. The returned report lists what changed and
+    /// any errors.
     pub fn refresh_all_linked_assets(
         &mut self,
         settings: Option<&mut crate::assets::ProjectSettings>,
     ) -> LinkedAssetRefreshReport {
         let mut report = LinkedAssetRefreshReport::default();
         if let Some(settings) = settings {
+            let before = settings.audio_downmix_linked_presets().clone();
             match self.refresh_project_audio_downmix_preset(settings) {
-                Ok(reloaded) => report.project_presets_reloaded = reloaded,
+                Ok(_) => {
+                    report.project_presets_reloaded =
+                        before != *settings.audio_downmix_linked_presets();
+                }
                 Err(error) => report.errors.push(error),
             }
         }
+        let before_scene = self.scene.audio_downmix_linked_presets().clone();
         match self.refresh_scene_audio_downmix_preset() {
-            Ok(reloaded) => report.scene_presets_reloaded = reloaded,
+            Ok(_) => {
+                report.scene_presets_reloaded =
+                    before_scene != *self.scene.audio_downmix_linked_presets();
+            }
             Err(error) => report.errors.push(error),
+        }
+        let fallback = self.scene.source_file.clone();
+        let instances: Vec<(Entity, String, crate::audio::DownmixPresetLibrary)> = self
+            .scene
+            .objects
+            .iter()
+            .filter_map(|(&root, object)| {
+                object.get::<PrefabInstance>().map(|instance| {
+                    (
+                        root,
+                        instance.prefab_name.clone(),
+                        instance.audio_downmix_linked_presets().clone(),
+                    )
+                })
+            })
+            .collect();
+        for (root, prefab_name, before) in instances {
+            let result = match self
+                .scene
+                .get_mut(root)
+                .and_then(|object| object.get_mut::<PrefabInstance>())
+            {
+                Some(instance) => {
+                    instance.refresh_linked_audio_downmix_presets_with_fallback(fallback.as_deref())
+                }
+                None => continue,
+            };
+            match result {
+                Ok(_) => {
+                    let changed = self
+                        .scene
+                        .get(root)
+                        .and_then(|object| object.get::<PrefabInstance>())
+                        .map_or(false, |instance| {
+                            *instance.audio_downmix_linked_presets() != before
+                        });
+                    if changed {
+                        report.prefab_presets_reloaded += 1;
+                    }
+                }
+                Err(error) => report.errors.push(format!(
+                    "prefab instance '{}' (entity {root}): {error}",
+                    prefab_name
+                )),
+            }
         }
         match self.scene.refresh_external_meshes() {
             Ok(count) => report.external_meshes_reloaded = count,

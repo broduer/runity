@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audio::DownmixPresetLibrary;
-use crate::core::{Prefab, Scene};
+use crate::core::{Entity, Prefab, PrefabInstance, Scene};
 
 use super::obj::{resolve_asset_path, resolve_prefab_assets, resolve_scene_assets};
 use super::record::AssetResult;
@@ -65,6 +65,7 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     let mut scene = Scene::from_json(&text)
         .map_err(|e| format!("failed to load scene '{}': {e}", path.display()))?;
     resolve_scene_downmix_presets(&mut scene, path)?;
+    resolve_scene_instance_downmix_presets(&mut scene, path)?;
     resolve_scene_assets(&mut scene, path)?;
     crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
     scene.source_file = Some(normalize_source_path(path));
@@ -139,6 +140,75 @@ pub(crate) fn resolve_scene_downmix_presets(
     Ok(loaded)
 }
 
+/// Resolves the linked downmix preset library of every prefab instance root in `scene` relative
+/// to its prefab file, falling back to the scene file for in-memory prefabs. Linked definitions
+/// are runtime-only and errors leave the previous cache unchanged.
+pub(crate) fn resolve_scene_instance_downmix_presets(
+    scene: &mut Scene,
+    source_file: impl AsRef<Path>,
+) -> AssetResult<()> {
+    let source_file = source_file.as_ref();
+    let instances: Vec<(Entity, Option<PathBuf>)> = scene
+        .objects
+        .iter()
+        .filter(|(_, object)| object.get::<PrefabInstance>().is_some())
+        .map(|(&entity, _)| (entity, scene.prefab_source_for_object(entity)))
+        .collect();
+    for (entity, prefab_source) in instances {
+        let base = match prefab_source {
+            Some(path) if path.is_absolute() => path,
+            Some(path) => source_file
+                .parent()
+                .map(|parent| parent.join(&path))
+                .unwrap_or(path),
+            None => normalize_source_path(source_file),
+        };
+        if let Some(instance) = scene
+            .get_mut(entity)
+            .and_then(|object| object.get_mut::<PrefabInstance>())
+        {
+            resolve_prefab_instance_downmix_presets(instance, &base)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the prefab's linked downmix preset library, using the same runtime cache and
+/// legacy rules as scene loading. Returns `true` when a linked library file was loaded and
+/// leaves the previous cache unchanged on error.
+pub(crate) fn resolve_prefab_downmix_presets(
+    prefab: &mut Prefab,
+    source_file: impl AsRef<Path>,
+) -> AssetResult<bool> {
+    let selected = prefab.audio_downmix_preset.clone();
+    let linked_file = prefab.audio_downmix_preset_file.clone();
+    let (linked, loaded) = load_linked_downmix_presets(
+        selected.as_deref(),
+        &prefab.audio_downmix_presets,
+        linked_file.as_deref(),
+        source_file.as_ref(),
+    )?;
+    prefab.audio_downmix_linked_presets = linked;
+    Ok(loaded)
+}
+
+/// Resolves a prefab instance's linked downmix preset library relative to its prefab file.
+pub(crate) fn resolve_prefab_instance_downmix_presets(
+    instance: &mut PrefabInstance,
+    source_file: impl AsRef<Path>,
+) -> AssetResult<bool> {
+    let selected = instance.audio_downmix_preset.clone();
+    let linked_file = instance.audio_downmix_preset_file.clone();
+    let (linked, loaded) = load_linked_downmix_presets(
+        selected.as_deref(),
+        &instance.audio_downmix_presets,
+        linked_file.as_deref(),
+        source_file.as_ref(),
+    )?;
+    instance.audio_downmix_linked_presets = linked;
+    Ok(loaded)
+}
+
 /// Resolves the settings' linked downmix preset library, using the same runtime cache and
 /// legacy rules as scene loading. Returns `true` when a linked library file was loaded and
 /// leaves the previous cache unchanged on error.
@@ -192,7 +262,9 @@ pub fn load_prefab(path: impl AsRef<Path>) -> AssetResult<Prefab> {
         .map_err(|e| format!("failed to read prefab '{}': {e}", path.display()))?;
     let mut prefab = Prefab::from_json(&text)
         .map_err(|e| format!("failed to load prefab '{}': {e}", path.display()))?;
+    resolve_prefab_downmix_presets(&mut prefab, path)?;
     resolve_prefab_assets(&mut prefab, path)?;
     crate::animation::resolve_prefab_animation_clips(&mut prefab, path)?;
+    prefab.source_file = Some(normalize_source_path(path));
     Ok(prefab)
 }

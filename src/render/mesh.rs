@@ -65,7 +65,7 @@ impl SubMesh {
 }
 
 /// Indexed triangle mesh. Triangles use clockwise front faces (left-handed, like Unity).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Mesh {
     /// Display name, for example `"Cube"` for generated primitives.
     pub name: String,

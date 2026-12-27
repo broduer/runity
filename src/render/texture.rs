@@ -9,7 +9,7 @@ use crate::math::{Color, Vec2};
 use super::png;
 
 /// A CPU texture stored as row-major sRGB pixels, with `(0, 0)` at the top-left.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Texture2D {
     /// Name used for lookups, diagnostics and as the file stem when loading a PNG.
     pub name: String,

@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::resolve_asset_path;
-use crate::core::{GameObject, Prefab, Scene};
+use crate::core::{Entity, GameObject, Prefab, Scene};
 
 use super::animator::{Animator, AnimatorController};
 use super::clip::AnimationClip;
@@ -27,8 +27,10 @@ fn default_play_on_load() -> bool {
 /// (absolute paths are used as written), parse the clip, and add it to the object's
 /// [`Animator`] under `name` (or the clip's own name / file stem when `name` is `None`).
 /// When `play_on_load` is true the clip starts from time zero after loading. The component
-/// stays on the object so saving the scene or prefab keeps the reference.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// stays on the object so saving the scene or prefab keeps the reference. Each component
+/// also remembers its last loaded library key at runtime, so refreshing stays correct when
+/// components are reordered or removed; equality compares only the saved reference fields.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalAnimationClip {
     /// Path to the clip JSON file. Relative paths resolve from the scene or prefab folder.
     pub path: String,
@@ -38,7 +40,20 @@ pub struct ExternalAnimationClip {
     /// When true (the default), start this clip when the scene or prefab loads.
     #[serde(default = "default_play_on_load")]
     pub play_on_load: bool,
+    /// Library key last resolved or refreshed for this reference. Runtime-only.
+    #[serde(skip)]
+    pub(crate) linked_key: Option<String>,
 }
+
+impl PartialEq for ExternalAnimationClip {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.name == other.name
+            && self.play_on_load == other.play_on_load
+    }
+}
+
+impl Eq for ExternalAnimationClip {}
 
 impl ExternalAnimationClip {
     /// Creates a reference to `path` that starts playing when the scene or prefab loads.
@@ -47,6 +62,7 @@ impl ExternalAnimationClip {
             path: path.into(),
             name: None,
             play_on_load: true,
+            linked_key: None,
         }
     }
 
@@ -60,6 +76,11 @@ impl ExternalAnimationClip {
     pub fn with_play_on_load(mut self, play_on_load: bool) -> Self {
         self.play_on_load = play_on_load;
         self
+    }
+
+    /// Returns the library key recorded for this reference by the last load or refresh.
+    pub fn linked_key(&self) -> Option<&str> {
+        self.linked_key.as_deref()
     }
 }
 
@@ -130,19 +151,38 @@ pub fn load_animation_clip(path: impl AsRef<Path>) -> Result<AnimationClip, Stri
 }
 
 struct LoadedClip {
-    index: usize,
     reference: ExternalAnimationClip,
+    old_key: Option<String>,
     key: String,
     clip: AnimationClip,
 }
 
+fn clip_key_name(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        "Clip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn record_object_clip_keys(object: &mut GameObject, keys: &[String]) {
+    let mut keys = keys.iter();
+    for reference in object.all_mut::<ExternalAnimationClip>() {
+        if let Some(key) = keys.next() {
+            reference.linked_key = Some(key.clone());
+        }
+    }
+}
+
 /// Resolves and attaches every [`ExternalAnimationClip`] in `scene`.
 ///
-/// Paths resolve relative to `source_file`, the scene file that contains the references.
-/// Each clip is added to the object's [`Animator`], creating one when the object has none.
-/// References with `play_on_load` start that clip. Every clip is loaded before any animator
-/// changes, and the loaded library keys are remembered for later
-/// [`Scene::refresh_external_animation_clips`] calls.
+/// Paths resolve relative to `source_file`, the scene file that contains the references,
+/// except references inside a prefab instance subtree, which resolve relative to that
+/// instance's prefab file. Each clip is added to the object's [`Animator`], creating one when
+/// the object has none. References with `play_on_load` start that clip. Every clip is loaded
+/// before any animator changes, and each component records its loaded library key at runtime
+/// for later refresh calls.
 pub fn resolve_scene_animation_clips(
     scene: &mut Scene,
     source_file: impl AsRef<Path>,
@@ -150,128 +190,213 @@ pub fn resolve_scene_animation_clips(
     let source_file = source_file.as_ref();
     let mut loaded = Vec::new();
     for (&entity, object) in &scene.objects {
-        loaded.push((entity, load_object_animation_clips(object, source_file)?));
+        let source = scene
+            .prefab_source_for_object(entity)
+            .unwrap_or_else(|| source_file.to_path_buf());
+        loaded.push((entity, load_object_animation_clips(object, Some(&source))?));
     }
-    let mut keys = BTreeMap::new();
     for (entity, clips) in loaded {
         let Some(object) = scene.get_mut(entity) else {
             continue;
         };
+        let keys: Vec<String> = clips.iter().map(|item| item.key.clone()).collect();
         for item in clips {
-            let key = item.key.clone();
-            let index = item.index;
             apply_initial_clip(object, item);
-            keys.insert((entity, index), key);
         }
+        record_object_clip_keys(object, &keys);
     }
-    scene.linked_animation_keys = keys;
     Ok(())
 }
 
 /// Resolves and attaches every [`ExternalAnimationClip`] in `prefab`.
 ///
-/// Paths resolve relative to `source_file`, the prefab file that contains the references.
+/// Paths resolve relative to `source_file`, the prefab file that contains the references,
+/// except references inside a nested prefab instance subtree, which resolve relative to that
+/// nested prefab file.
 pub fn resolve_prefab_animation_clips(
     prefab: &mut Prefab,
     source_file: impl AsRef<Path>,
 ) -> Result<(), String> {
     let source_file = source_file.as_ref();
-    for object in &mut prefab.objects {
-        let loaded = load_object_animation_clips(object, source_file)?;
-        for item in loaded {
+    let mut loaded = Vec::new();
+    for object in &prefab.objects {
+        let source = prefab
+            .prefab_source_for_object(object.id)
+            .unwrap_or_else(|| source_file.to_path_buf());
+        loaded.push(load_object_animation_clips(object, Some(&source))?);
+    }
+    for (object, clips) in prefab.objects.iter_mut().zip(loaded) {
+        let keys: Vec<String> = clips.iter().map(|item| item.key.clone()).collect();
+        for item in clips {
             apply_initial_clip(object, item);
         }
+        record_object_clip_keys(object, &keys);
     }
     Ok(())
 }
 
-/// Reloads every [`ExternalAnimationClip`] in `scene` relative to `source_file`, replacing the
-/// clips in each object's [`Animator`].
+/// Reloads every [`ExternalAnimationClip`] in `scene` relative to `source_file` for objects
+/// outside prefab instance subtrees, and relative to each instance's prefab file for objects
+/// inside prefab instance subtrees.
 ///
-/// Returns the number of clip references reloaded. All clips are loaded before any animator
-/// changes, so an error leaves the previous clips, playback cursors, crossfades, layers and
-/// active clip names unchanged. Existing linked clips keep their current playback state and
-/// cursor; an explicit name override or renamed clip moves active playback and layers to the
-/// new library key and removes the old linked key when no other reference uses it. When
-/// several references shared one old key, active playback follows the new key of the last
-/// refreshed reference, matching load order. A missing animator is recreated and treated like
-/// an initial load, so `play_on_load` applies again.
+/// Returns the number of changed linked clip references. All clips are loaded before any
+/// animator changes, so an error leaves the previous clips, playback cursors, crossfades,
+/// layers and active clip names unchanged. Existing linked clips keep their current playback
+/// state and cursor; an explicit name override or renamed clip moves active playback and
+/// layers to the new library key and removes the old linked key when no other reference uses
+/// it. When several references shared one old key, active playback follows the new key of the
+/// last refreshed reference, matching load order. A missing animator is recreated and treated
+/// like an initial load, so `play_on_load` applies again. Linked clips whose reference
+/// component was removed are removed from the animator and counted as changed.
 pub(crate) fn refresh_scene_animation_clips(
     scene: &mut Scene,
-    source_file: &Path,
+    default_source: Option<&Path>,
 ) -> Result<usize, String> {
-    let mut loaded = Vec::new();
+    let mut loaded: BTreeMap<Entity, Vec<LoadedClip>> = BTreeMap::new();
     for (&entity, object) in &scene.objects {
-        let clips = load_object_animation_clips(object, source_file)?;
+        let source = scene
+            .prefab_source_for_object(entity)
+            .or_else(|| default_source.map(Path::to_path_buf));
+        let clips = load_object_animation_clips(object, source.as_deref())?;
         if !clips.is_empty() {
-            loaded.push((entity, clips));
+            loaded.insert(entity, clips);
         }
     }
-    let old_keys = std::mem::take(&mut scene.linked_animation_keys);
-    let mut new_keys = BTreeMap::new();
-    let mut final_keys: BTreeMap<crate::core::Entity, BTreeSet<String>> = BTreeMap::new();
-    let mut count = 0;
-    for (entity, clips) in loaded {
+    let entities: Vec<Entity> = scene.objects.keys().copied().collect();
+    let mut changed = 0;
+    for entity in entities {
         let Some(object) = scene.get_mut(entity) else {
             continue;
         };
-        let had_animator = object.get::<Animator>().is_some();
-        if !had_animator {
-            object.add(Animator::new(AnimatorController::new("ClipPlayer")));
-        }
-        let mut remap: BTreeMap<String, String> = BTreeMap::new();
-        let keys = final_keys.entry(entity).or_default();
-        for item in clips {
-            let old_key = if had_animator {
-                old_keys.get(&(entity, item.index)).cloned()
-            } else {
-                None
-            };
-            let key = item.key.clone();
-            let index = item.index;
-            if let Some(old_key) = old_key {
-                if let Some(animator) = object.get_mut::<Animator>() {
-                    animator.replace_linked_clip(&key, item.clip);
+        let items = loaded.remove(&entity).unwrap_or_default();
+        changed += refresh_object_animation_clips(object, items);
+    }
+    Ok(changed)
+}
+
+/// Reloads every [`ExternalAnimationClip`] in `prefab` relative to `source_file` (or a nested
+/// prefab instance's prefab file) and returns the number of changed clip references. Loading
+/// is transactional and playback state, cursor, layers and crossfades are preserved.
+pub(crate) fn refresh_prefab_animation_clips(
+    prefab: &mut Prefab,
+    source_file: Option<&Path>,
+) -> Result<usize, String> {
+    let mut loaded = Vec::with_capacity(prefab.objects.len());
+    for object in &prefab.objects {
+        let source = prefab
+            .prefab_source_for_object(object.id)
+            .or_else(|| source_file.map(Path::to_path_buf));
+        loaded.push(load_object_animation_clips(object, source.as_deref())?);
+    }
+    let mut changed = 0;
+    for (object, items) in prefab.objects.iter_mut().zip(loaded) {
+        changed += refresh_object_animation_clips(object, items);
+    }
+    Ok(changed)
+}
+
+fn refresh_object_animation_clips(object: &mut GameObject, items: Vec<LoadedClip>) -> usize {
+    let old_animator = object.get::<Animator>();
+    let had_animator = old_animator.is_some();
+    let old_linked: BTreeSet<String> = old_animator
+        .map(Animator::linked_clip_keys)
+        .unwrap_or_default();
+    if items.is_empty() {
+        let mut changed = 0;
+        if let Some(animator) = object.get_mut::<Animator>() {
+            for key in old_linked {
+                if animator.remove_clip(&key).is_some() {
+                    changed += 1;
                 }
-                remap.insert(old_key, key.clone());
-            } else {
-                apply_initial_clip(object, item);
             }
-            new_keys.insert((entity, index), key.clone());
-            keys.insert(key);
-            count += 1;
         }
-        if !remap.is_empty() {
+        return changed;
+    }
+    if !had_animator {
+        object.add(Animator::new(AnimatorController::new("ClipPlayer")));
+    }
+    let mut changed = 0;
+    let mut remap = BTreeMap::new();
+    let mut final_keys = BTreeSet::new();
+    let mut old_component_keys = BTreeSet::new();
+    let mut component_keys = Vec::with_capacity(items.len());
+    for item in items {
+        let LoadedClip {
+            reference,
+            old_key: recorded_key,
+            key: raw_key,
+            mut clip,
+        } = item;
+        let key = clip_key_name(&raw_key);
+        let old_key = if had_animator {
+            recorded_key.map(|key| clip_key_name(&key))
+        } else {
+            None
+        };
+        if let Some(old_key) = old_key {
+            old_component_keys.insert(old_key.clone());
+            clip.name = key.clone();
+            let clip_changed = object
+                .get::<Animator>()
+                .and_then(|animator| animator.clip(&old_key))
+                .map_or(true, |old| old_key != key || old != &clip);
+            if clip_changed {
+                changed += 1;
+            }
             if let Some(animator) = object.get_mut::<Animator>() {
-                animator.remap_clip_keys(&remap);
+                animator.replace_linked_clip(&key, clip);
+            }
+            remap.insert(old_key, key.clone());
+        } else {
+            apply_initial_clip(
+                object,
+                LoadedClip {
+                    reference,
+                    old_key: None,
+                    key: key.clone(),
+                    clip,
+                },
+            );
+            changed += 1;
+        }
+        final_keys.insert(key.clone());
+        component_keys.push(key);
+    }
+    if let Some(animator) = object.get_mut::<Animator>() {
+        if !remap.is_empty() {
+            animator.remap_clip_keys(&remap);
+        }
+        let mut stale_candidates = old_linked;
+        stale_candidates.extend(old_component_keys.iter().cloned());
+        for old_key in stale_candidates {
+            if !final_keys.contains(&old_key) && animator.remove_clip(&old_key).is_some() {
+                if !old_component_keys.contains(&old_key) {
+                    changed += 1;
+                }
             }
         }
     }
-    for ((entity, _), old_key) in &old_keys {
-        let still_linked = final_keys
-            .get(entity)
-            .is_some_and(|keys| keys.contains(old_key));
-        if !still_linked {
-            if let Some(animator) = scene
-                .get_mut(*entity)
-                .and_then(|object| object.get_mut::<Animator>())
-            {
-                animator.remove_clip(old_key);
-            }
-        }
-    }
-    scene.linked_animation_keys = new_keys;
-    Ok(count)
+    record_object_clip_keys(object, &component_keys);
+    changed
 }
 
 fn load_object_animation_clips(
     object: &GameObject,
-    source_file: &Path,
+    source_file: Option<&Path>,
 ) -> Result<Vec<LoadedClip>, String> {
     let references: Vec<ExternalAnimationClip> =
         object.all::<ExternalAnimationClip>().cloned().collect();
+    if references.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(source_file) = source_file else {
+        return Err(format!(
+            "cannot refresh external animation clips on '{}': no source file path",
+            object.name
+        ));
+    };
     let mut loaded = Vec::with_capacity(references.len());
-    for (index, reference) in references.into_iter().enumerate() {
+    for reference in references {
         let context = |message: String| {
             format!(
                 "failed to resolve external animation clip '{}' from '{}': {message}",
@@ -287,18 +412,11 @@ fn load_object_animation_clips(
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            Some(name) => name.to_string(),
-            None => {
-                let clip_name = clip.name.trim();
-                if clip_name.is_empty() {
-                    "Clip".to_string()
-                } else {
-                    clip_name.to_string()
-                }
-            }
+            Some(name) => clip_key_name(name),
+            None => clip_key_name(clip.name.trim()),
         };
         loaded.push(LoadedClip {
-            index,
+            old_key: reference.linked_key.clone(),
             reference,
             key,
             clip,
@@ -314,6 +432,7 @@ fn apply_initial_clip(object: &mut GameObject, item: LoadedClip) {
         clip,
         ..
     } = item;
+    let key = clip_key_name(&key);
     if object.get::<Animator>().is_none() {
         object.add(Animator::new(AnimatorController::new("ClipPlayer")));
     }
@@ -321,6 +440,7 @@ fn apply_initial_clip(object: &mut GameObject, item: LoadedClip) {
         return;
     };
     animator.add_clip_named(key.clone(), clip);
+    animator.mark_linked_clip(&key);
     if reference.play_on_load {
         let _ = animator.play_clip(&key);
     } else if animator.current_clip() == Some(key.as_str()) {
@@ -947,5 +1067,168 @@ mod tests {
             .get::<Animator>()
             .unwrap();
         assert!((animator.current_clip_time() - 0.1).abs() < 1e-2);
+    }
+
+    #[test]
+    fn clip_linkage_survives_component_reorder_and_cleanup_removal() {
+        let tmp = TempDir::new("reorder");
+        save_animation_clip(
+            &moving_clip("A", 1.0),
+            tmp.path().join("animations/a.clip.json"),
+        )
+        .unwrap();
+        save_animation_clip(
+            &moving_clip("B", 2.0),
+            tmp.path().join("animations/b.clip.json"),
+        )
+        .unwrap();
+
+        let mut scene = Scene::new("Reorder");
+        let root = scene.create_game_object("Animated");
+        let object = scene.get_mut(root).unwrap();
+        object.add(ExternalAnimationClip::new("../animations/a.clip.json"));
+        object.add(ExternalAnimationClip::new("../animations/b.clip.json"));
+        let scene_path = tmp.path().join("scenes/Reorder.scene.json");
+        save_scene(&scene, &scene_path).unwrap();
+
+        let mut loaded = load_scene(&scene_path).unwrap();
+        let entity = loaded.find_game_object("Animated").unwrap();
+        {
+            let object = loaded.get(entity).unwrap();
+            let keys: Vec<(&str, Option<&str>)> = object
+                .all::<ExternalAnimationClip>()
+                .map(|clip| (clip.path.as_str(), clip.linked_key()))
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    ("../animations/a.clip.json", Some("A")),
+                    ("../animations/b.clip.json", Some("B")),
+                ]
+            );
+            let a = object.all::<ExternalAnimationClip>().next().unwrap();
+            assert_eq!(a, &ExternalAnimationClip::new("../animations/a.clip.json"));
+            let animator = object.get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("B"));
+            assert_eq!(animator.start_clip.as_deref(), Some("B"));
+        }
+
+        // Moving the first reference to the end keeps each component's own linked key.
+        {
+            let object = loaded.get_mut(entity).unwrap();
+            let moved = object.remove::<ExternalAnimationClip>().unwrap();
+            object.add(moved);
+        }
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 0);
+        {
+            let object = loaded.get(entity).unwrap();
+            let keys: Vec<(&str, Option<&str>)> = object
+                .all::<ExternalAnimationClip>()
+                .map(|clip| (clip.path.as_str(), clip.linked_key()))
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    ("../animations/b.clip.json", Some("B")),
+                    ("../animations/a.clip.json", Some("A")),
+                ]
+            );
+            let animator = object.get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("B"));
+            assert!(animator.clip("A").is_some());
+            assert!(animator.clip("B").is_some());
+        }
+
+        // Removing the component that owned the active clip removes only its stale clip.
+        {
+            let object = loaded.get_mut(entity).unwrap();
+            let removed = object.remove::<ExternalAnimationClip>().unwrap();
+            assert_eq!(removed.path, "../animations/b.clip.json");
+        }
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 1);
+        {
+            let animator = loaded.get(entity).unwrap().get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), None);
+            assert_eq!(animator.start_clip, None);
+            assert!(animator.clip("B").is_none());
+            assert!(animator.clip("A").is_some());
+        }
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 0);
+
+        // Removing the last reference cleans up the remaining linked clip.
+        loaded
+            .get_mut(entity)
+            .unwrap()
+            .remove::<ExternalAnimationClip>();
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 1);
+        let animator = loaded.get(entity).unwrap().get::<Animator>().unwrap();
+        assert!(animator.clip("A").is_none());
+        assert!(animator.linked_clip_keys().is_empty());
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 0);
+    }
+
+    #[test]
+    fn prefabs_refresh_linked_clips_with_change_counts_and_error_preservation() {
+        let tmp = TempDir::new("prefab_refresh");
+        let clip_path = tmp.path().join("animations/a.clip.json");
+        save_animation_clip(&moving_clip("Move", 10.0), &clip_path).unwrap();
+
+        let mut scene = Scene::new("PrefabSource");
+        let root = scene.create_game_object("Animated");
+        scene
+            .get_mut(root)
+            .unwrap()
+            .add(ExternalAnimationClip::new("../animations/a.clip.json"));
+        let prefab = Prefab::from_scene(&scene, root, "AnimatedPrefab").unwrap();
+        let prefab_path = tmp.path().join("prefabs/Animated.prefab.json");
+        save_prefab(&prefab, &prefab_path).unwrap();
+
+        let mut loaded = load_prefab(&prefab_path).unwrap();
+        assert_eq!(
+            loaded.objects[0]
+                .all::<ExternalAnimationClip>()
+                .next()
+                .unwrap()
+                .linked_key(),
+            Some("Move")
+        );
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 0);
+        save_animation_clip(&moving_clip("Move", 30.0), &clip_path).unwrap();
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 1);
+        {
+            let animator = loaded.objects[0].get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("Move"));
+            assert_eq!(animator.start_clip.as_deref(), Some("Move"));
+            assert!(animator.clip("Move").is_some());
+        }
+        assert_eq!(loaded.refresh_external_animation_clips().unwrap(), 0);
+
+        // Invalid clip data leaves the old animator clips untouched.
+        fs::write(&clip_path, "{ broken").unwrap();
+        let err = loaded.refresh_external_animation_clips().unwrap_err();
+        assert!(
+            err.contains("failed to resolve external animation clip"),
+            "{err}"
+        );
+        assert!(loaded.objects[0]
+            .get::<Animator>()
+            .unwrap()
+            .clip("Move")
+            .is_some());
+
+        // An in-memory prefab needs an explicit source path, then remembers it.
+        let mut manual = prefab.clone();
+        let err = manual.refresh_external_animation_clips().unwrap_err();
+        assert!(err.contains("no source file path"), "{err}");
+        save_animation_clip(&moving_clip("Move", 50.0), &clip_path).unwrap();
+        assert_eq!(
+            manual
+                .refresh_external_animation_clips_from(&prefab_path)
+                .unwrap(),
+            1
+        );
+        save_animation_clip(&moving_clip("Move", 70.0), &clip_path).unwrap();
+        assert_eq!(manual.refresh_external_animation_clips().unwrap(), 1);
+        assert_eq!(manual.refresh_external_animation_clips().unwrap(), 0);
     }
 }

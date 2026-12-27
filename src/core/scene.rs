@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{DownmixOptions, DownmixPresetLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 
-use super::{Component, Entity, GameObject, Prefab};
+use super::{Component, Entity, GameObject, Prefab, PrefabInstance};
 
 /// Scene graph that owns GameObjects, their hierarchy links and world-space transform queries.
 ///
@@ -45,10 +45,6 @@ pub struct Scene {
     /// [`Scene::refresh_external_animation_clips`]. Runtime-only.
     #[serde(skip)]
     pub(crate) source_file: Option<PathBuf>,
-    /// Library keys recorded for [`ExternalAnimationClip`](crate::animation::ExternalAnimationClip)
-    /// components resolved from the scene file. Runtime-only.
-    #[serde(skip)]
-    pub(crate) linked_animation_keys: BTreeMap<(Entity, usize), String>,
     next_id: Entity,
 }
 
@@ -70,7 +66,6 @@ impl Scene {
             audio_downmix_presets: DownmixPresetLibrary::new(),
             audio_downmix_linked_presets: DownmixPresetLibrary::new(),
             source_file: None,
-            linked_animation_keys: BTreeMap::new(),
             next_id: 1,
         }
     }
@@ -906,84 +901,94 @@ impl Scene {
         Ok(loaded)
     }
 
+    pub(crate) fn prefab_source_for_object(&self, entity: Entity) -> Option<PathBuf> {
+        let mut current = Some(entity);
+        while let Some(id) = current {
+            let object = self.objects.get(&id)?;
+            if let Some(instance) = object.get::<PrefabInstance>() {
+                if let Some(path) = instance.prefab_file_path() {
+                    return Some(path);
+                }
+            }
+            current = object.transform.parent;
+        }
+        None
+    }
+
     /// Reloads every [`ExternalMesh`](crate::assets::ExternalMesh) from the scene file path
-    /// saved on load and updates the existing [`MeshFilter`](crate::render::MeshFilter) and
+    /// saved on load (or from each prefab instance's prefab file for objects inside an
+    /// instance) and updates the existing [`MeshFilter`](crate::render::MeshFilter) and
     /// [`MeshRenderer`](crate::render::MeshRenderer) components without reopening the scene.
     ///
-    /// Returns the number of external mesh references reloaded. Returns `Ok(0)` when the scene
-    /// has no external mesh references, even without a saved source path. Returns an error when
-    /// the scene has references but no saved source path or when any referenced model fails to
+    /// Returns the number of mesh references whose mesh or materials changed. Returns `Ok(0)`
+    /// when the scene has no external mesh references or nothing changed. Returns an error when
+    /// a reference needs a source path that is missing or when any referenced model fails to
     /// load; on error every existing mesh and renderer stays unchanged.
     pub fn refresh_external_meshes(&mut self) -> Result<usize, String> {
         let has_references = self
             .objects
             .values()
-            .any(|object| object.all::<crate::assets::ExternalMesh>().next().is_some());
+            .any(|object| object.has::<crate::assets::ExternalMesh>());
         if !has_references {
             return Ok(0);
         }
-        let Some(source_file) = self.source_file.clone() else {
+        let needs_scene_source = self.objects.iter().any(|(&entity, object)| {
+            object.has::<crate::assets::ExternalMesh>()
+                && self.prefab_source_for_object(entity).is_none()
+        });
+        if needs_scene_source && self.source_file.is_none() {
             return Err(
                 "cannot refresh external meshes: scene has no source file path".to_string(),
             );
-        };
-        self.refresh_external_meshes_from(source_file)
+        }
+        let source_file = self.source_file.clone();
+        crate::assets::refresh_scene_assets(self, source_file.as_deref())
     }
 
-    /// Reloads every [`ExternalMesh`](crate::assets::ExternalMesh) relative to `source_file` and
-    /// remembers that path for later refreshes. Returns the number of mesh references reloaded;
-    /// on error every existing mesh and renderer stays unchanged and the remembered path is
-    /// not changed.
+    /// Reloads every [`ExternalMesh`](crate::assets::ExternalMesh) relative to `source_file`
+    /// (for objects outside prefab instance subtrees) and remembers that path for later
+    /// refreshes. Returns the number of mesh references whose mesh or materials changed; on
+    /// error every existing mesh and renderer stays unchanged and the remembered path is not
+    /// changed.
     pub fn refresh_external_meshes_from(
         &mut self,
         source_file: impl AsRef<Path>,
     ) -> Result<usize, String> {
         let source_file = crate::assets::normalize_source_path(source_file.as_ref());
-        let count = crate::assets::refresh_scene_assets(self, &source_file)?;
+        let count = crate::assets::refresh_scene_assets(self, Some(&source_file))?;
         self.source_file = Some(source_file);
         Ok(count)
     }
 
     /// Reloads every
     /// [`ExternalAnimationClip`](crate::animation::ExternalAnimationClip) from the scene file
-    /// path saved on load and updates each object's [`Animator`](crate::animation::Animator)
-    /// without reopening the scene.
+    /// path saved on load (or from each prefab instance's prefab file for objects inside an
+    /// instance) and updates each object's [`Animator`](crate::animation::Animator) without
+    /// reopening the scene.
     ///
-    /// Returns the number of clip references reloaded. Returns `Ok(0)` when the scene has no
-    /// external animation clip references, even without a saved source path. Returns an error
-    /// when the scene has references but no saved source path or when any referenced clip fails
-    /// to load; on error every existing clip, playback cursor, crossfade, layer and active clip
-    /// name stays unchanged. Existing linked clips keep their playback state and cursor.
+    /// Returns the number of changed linked clip references, including stale linked clips
+    /// whose reference component was removed. Returns `Ok(0)` when nothing changed. Returns an
+    /// error when a reference needs a source path that is missing or when any referenced clip
+    /// fails to load; on error every existing clip, playback cursor, crossfade, layer and
+    /// active clip name stays unchanged. Existing linked clips keep their playback state and
+    /// cursor.
     pub fn refresh_external_animation_clips(&mut self) -> Result<usize, String> {
-        let has_references = self.objects.values().any(|object| {
-            object
-                .all::<crate::animation::ExternalAnimationClip>()
-                .next()
-                .is_some()
-        });
-        if !has_references {
-            return Ok(0);
-        }
-        let Some(source_file) = self.source_file.clone() else {
-            return Err(
-                "cannot refresh external animation clips: scene has no source file path"
-                    .to_string(),
-            );
-        };
-        self.refresh_external_animation_clips_from(source_file)
+        let source_file = self.source_file.clone();
+        crate::animation::refresh_scene_animation_clips(self, source_file.as_deref())
     }
 
     /// Reloads every
     /// [`ExternalAnimationClip`](crate::animation::ExternalAnimationClip) relative to
-    /// `source_file` and remembers that path for later refreshes. Returns the number of clip
-    /// references reloaded; on error every existing clip and playback state stays unchanged
-    /// and the remembered path is not changed.
+    /// `source_file` (for objects outside prefab instance subtrees) and remembers that path
+    /// for later refreshes. Returns the number of changed linked clip references; on error
+    /// every existing clip and playback state stays unchanged and the remembered path is not
+    /// changed.
     pub fn refresh_external_animation_clips_from(
         &mut self,
         source_file: impl AsRef<Path>,
     ) -> Result<usize, String> {
         let source_file = crate::assets::normalize_source_path(source_file.as_ref());
-        let count = crate::animation::refresh_scene_animation_clips(self, &source_file)?;
+        let count = crate::animation::refresh_scene_animation_clips(self, Some(&source_file))?;
         self.source_file = Some(source_file);
         Ok(count)
     }
@@ -1065,6 +1070,7 @@ impl Scene {
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut scene = Scene::from_json(&text)?;
         crate::assets::resolve_scene_downmix_presets(&mut scene, path)?;
+        crate::assets::resolve_scene_instance_downmix_presets(&mut scene, path)?;
         crate::assets::resolve_scene_assets(&mut scene, path)?;
         crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
         scene.source_file = Some(crate::assets::normalize_source_path(path));

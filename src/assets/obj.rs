@@ -367,71 +367,106 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
 
 /// Resolves and attaches every [`ExternalMesh`] component in `scene`.
 ///
-/// Paths resolve relative to `source_file`, the scene file that contains the references.
-/// Each referenced OBJ is imported and applied as [`MeshFilter`] and [`MeshRenderer`]
-/// components on the same object. Existing renderer shadow/enabled flags are kept when a
-/// renderer is already present. Every referenced model is loaded before any component is
-/// changed, so an error leaves existing components unchanged.
+/// Paths resolve relative to `source_file`, the scene file that contains the references,
+/// except references inside a prefab instance subtree, which resolve relative to that
+/// instance's prefab file. Each referenced OBJ is imported and applied as [`MeshFilter`] and
+/// [`MeshRenderer`] components on the same object. Existing renderer shadow/enabled flags are
+/// kept when a renderer is already present. Every referenced model is loaded before any
+/// component is changed, so an error leaves existing components unchanged.
 pub fn resolve_scene_assets(scene: &mut Scene, source_file: impl AsRef<Path>) -> AssetResult<()> {
-    refresh_scene_assets(scene, source_file.as_ref()).map(|_| ())
+    refresh_scene_assets(scene, Some(source_file.as_ref())).map(|_| ())
 }
 
-/// Reloads every [`ExternalMesh`] in `scene` relative to `source_file` and applies the loaded
-/// models to the existing [`MeshFilter`] and [`MeshRenderer`] components.
+/// Reloads every [`ExternalMesh`] in `scene` using the prefab file of each prefab instance
+/// subtree and `default_source` for other objects, and applies loaded models to existing
+/// [`MeshFilter`] and [`MeshRenderer`] components.
 ///
-/// Returns the number of external mesh references reloaded. All models are loaded before any
-/// object changes, so a missing or invalid asset returns an error and keeps every existing
-/// mesh and renderer unchanged.
-pub(crate) fn refresh_scene_assets(scene: &mut Scene, source_file: &Path) -> AssetResult<usize> {
+/// Returns the number of external mesh references whose mesh or materials changed. All models
+/// are loaded before any object changes, so a missing or invalid asset returns an error and
+/// keeps every existing mesh and renderer unchanged. References on objects without a prefab
+/// source need `default_source`; an error with `no source file path` is returned otherwise.
+pub(crate) fn refresh_scene_assets(
+    scene: &mut Scene,
+    default_source: Option<&Path>,
+) -> AssetResult<usize> {
     let mut loaded: Vec<(crate::core::Entity, Vec<ObjModel>)> = Vec::new();
     for (&entity, object) in &scene.objects {
-        let models = load_object_external_meshes(object, source_file)?;
+        let source = scene
+            .prefab_source_for_object(entity)
+            .or_else(|| default_source.map(Path::to_path_buf));
+        let models = load_object_external_meshes(object, source.as_deref())?;
         if !models.is_empty() {
             loaded.push((entity, models));
         }
     }
-    let mut count = 0;
+    let mut changed = 0;
     for (entity, models) in loaded {
         let Some(object) = scene.get_mut(entity) else {
             continue;
         };
         for model in models {
-            apply_obj_model(object, model);
-            count += 1;
+            if apply_obj_model(object, model) {
+                changed += 1;
+            }
         }
     }
-    Ok(count)
+    Ok(changed)
 }
 
 /// Resolves and attaches every [`ExternalMesh`] component in `prefab`.
 ///
-/// Paths resolve relative to `source_file`, the prefab file that contains the references.
+/// Paths resolve relative to `source_file`, the prefab file that contains the references,
+/// except references inside a nested prefab instance subtree, which resolve relative to that
+/// nested prefab file.
 pub fn resolve_prefab_assets(
     prefab: &mut Prefab,
     source_file: impl AsRef<Path>,
 ) -> AssetResult<()> {
-    let source_file = source_file.as_ref();
-    for object in &mut prefab.objects {
-        resolve_object_external_meshes(object, source_file)?;
-    }
-    Ok(())
+    refresh_prefab_assets(prefab, Some(source_file.as_ref())).map(|_| ())
 }
 
-fn resolve_object_external_meshes(object: &mut GameObject, source_file: &Path) -> AssetResult<()> {
-    for model in load_object_external_meshes(object, source_file)? {
-        apply_obj_model(object, model);
+/// Reloads every [`ExternalMesh`] in `prefab` and returns the number of changed mesh
+/// references. Loading is transactional: every referenced model loads before any object
+/// changes.
+pub(crate) fn refresh_prefab_assets(
+    prefab: &mut Prefab,
+    default_source: Option<&Path>,
+) -> AssetResult<usize> {
+    let mut loaded: Vec<Vec<ObjModel>> = Vec::with_capacity(prefab.objects.len());
+    for object in &prefab.objects {
+        let source = prefab
+            .prefab_source_for_object(object.id)
+            .or_else(|| default_source.map(Path::to_path_buf));
+        loaded.push(load_object_external_meshes(object, source.as_deref())?);
     }
-    Ok(())
+    let mut changed = 0;
+    for (object, models) in prefab.objects.iter_mut().zip(loaded) {
+        for model in models {
+            if apply_obj_model(object, model) {
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn load_object_external_meshes(
     object: &GameObject,
-    source_file: &Path,
+    source_file: Option<&Path>,
 ) -> AssetResult<Vec<ObjModel>> {
     let references: Vec<String> = object
         .all::<ExternalMesh>()
         .map(|reference| reference.path.clone())
         .collect();
+    if references.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(source_file) = source_file else {
+        return Err(format!(
+            "cannot refresh external meshes on '{}': no source file path",
+            object.name
+        ));
+    };
     let mut models = Vec::with_capacity(references.len());
     for reference in references {
         let resolved = resolve_asset_path(source_file, &reference)?;
@@ -447,22 +482,37 @@ fn load_object_external_meshes(
     Ok(models)
 }
 
-fn apply_obj_model(object: &mut GameObject, model: ObjModel) {
+fn apply_obj_model(object: &mut GameObject, model: ObjModel) -> bool {
     let ObjModel {
         mesh, materials, ..
     } = model;
-    if let Some(filter) = object.get_mut::<MeshFilter>() {
-        filter.mesh = Some(mesh);
-    } else {
-        object.add(MeshFilter { mesh: Some(mesh) });
+    let mut changed = false;
+    if object
+        .get::<MeshFilter>()
+        .and_then(|filter| filter.mesh.as_ref())
+        != Some(&mesh)
+    {
+        if let Some(filter) = object.get_mut::<MeshFilter>() {
+            filter.mesh = Some(mesh);
+        } else {
+            object.add(MeshFilter { mesh: Some(mesh) });
+        }
+        changed = true;
     }
-    if let Some(renderer) = object.get_mut::<MeshRenderer>() {
-        renderer.materials = materials;
-    } else {
-        let mut renderer = MeshRenderer::new(materials.first().cloned().unwrap_or_default());
-        renderer.materials = materials;
-        object.add(renderer);
+    if object
+        .get::<MeshRenderer>()
+        .map_or(true, |renderer| renderer.materials != materials)
+    {
+        if let Some(renderer) = object.get_mut::<MeshRenderer>() {
+            renderer.materials = materials;
+        } else {
+            let mut renderer = MeshRenderer::new(materials.first().cloned().unwrap_or_default());
+            renderer.materials = materials;
+            object.add(renderer);
+        }
+        changed = true;
     }
+    changed
 }
 
 struct MaterialSlot {

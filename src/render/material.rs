@@ -35,7 +35,7 @@ pub enum CullMode {
 }
 
 /// Surface appearance and shader parameters for a rendered mesh.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     /// Display name of the material (default `"Default"`).
     pub name: String,

@@ -21,7 +21,7 @@ pub use events::{EventBus, UnityEvent};
 pub use gameobject::{component_ref, component_ref_mut, GameObject};
 pub use input::{ActionBinding, Input, KeyCode, MouseButton, Touch, TouchPhase};
 pub use log::{LogBuffer, LogEntry, LogLevel};
-pub use prefab::Prefab;
+pub use prefab::{Prefab, PrefabInstance};
 pub use prefs::{PlayerPrefs, PrefValue};
 pub use scene::Scene;
 pub use time::Time;
