@@ -27,6 +27,7 @@ mod clip;
 mod engine;
 mod mask;
 mod mixer;
+mod preset;
 mod source;
 mod spatial;
 mod stream;
@@ -35,9 +36,11 @@ mod wav;
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mask::{
-    is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixPlan, DownmixProcessor,
+    is_valid_channel_mask, speaker_lane_map, CrossoverFilter, DownmixOptions, DownmixPlan,
+    DownmixProcessor,
 };
 pub use mixer::{mix_sources, AudioMixer};
+pub use preset::{DownmixPreset, DownmixPresetLibrary, DOWNMIX_PRESET_VERSION};
 pub use source::{AudioSource, PlayState};
 pub use spatial::{spatial_gains, SpatialListener};
 pub use stream::WavStream;

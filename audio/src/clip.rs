@@ -243,8 +243,9 @@ impl AudioClip {
     /// `channels` clamps to `1..=32` and `channel_mask` is kept only when
     /// [`is_valid_channel_mask`] accepts it for `channels`; an invalid mask becomes `0`.
     /// Mono and stereo targets fold frames through [`DownmixProcessor`] built from the source
-    /// mask and sample rate, so wide masked clips render to mono or stereo with speaker routing
-    /// and low-frequency filter and delay controls. Wider targets map
+    /// mask and sample rate, so wide masked clips render to mono or stereo with speaker routing,
+    /// per-speaker delays, bass redirection, crossover shape and low-frequency filter and delay
+    /// controls. Wider targets map
     /// source speakers to target lanes by matching speaker bits when both masks are valid,
     /// dropping source speakers the target layout lacks. Without two valid masks, wider
     /// targets copy channels by index, duplicate a mono source to every channel, duplicate the
@@ -259,8 +260,9 @@ impl AudioClip {
     /// [`DownmixOptions`].
     ///
     /// Routing and validation match [`AudioClip::downmix_to`]; the options, including
-    /// per-speaker trims and the low-frequency crossover and delay, apply to masked mono and
-    /// stereo folds and are ignored for wider targets and positional folds.
+    /// per-speaker trims and delays, bass redirection, crossover shape and the low-frequency
+    /// crossover and delay, apply to masked mono and stereo folds and are ignored for wider
+    /// targets and positional folds.
     pub fn downmix_to_with_options(
         &self,
         channels: u16,

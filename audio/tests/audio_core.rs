@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use audio::{
     decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, speaker_lane_map, write_wav,
-    write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, DownmixOptions,
-    DownmixPlan, DownmixProcessor, NullAudioEngine, PlayState, SpatialListener, WavEncoding,
-    WavStream,
+    write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, CrossoverFilter,
+    DownmixOptions, DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor,
+    NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream, DOWNMIX_PRESET_VERSION,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -2393,4 +2393,388 @@ fn wav_writer_encodes_64_bit_float_and_round_trips() {
     for (actual, expected) in decoded.samples.iter().zip(&surround.samples) {
         assert!((actual - expected).abs() < 1e-6);
     }
+}
+
+#[test]
+fn bass_redirection_extracts_non_lfe_bass_for_every_layout() {
+    let rate = 1_000u32;
+    let alpha = (-std::f64::consts::TAU * 250.0 / 1_000.0).exp() as f32;
+    let options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_bass_redirect(250.0, 1.0);
+    assert_eq!(options.sanitized(), options);
+    assert_eq!(options.lfe_crossover_filter, CrossoverFilter::OnePole);
+    assert_eq!(options.bass_redirect_filter, CrossoverFilter::OnePole);
+
+    // 5.1: left-position FL feeds the fold and the redirected bass; all speakers count in
+    // the weighted average, so the non-LFE average is 0.5 / 5.
+    let surround =
+        AudioClip::new(vec![0.5, 0.0, 0.0, 0.0, 0.0, 0.0], rate, 6).with_channel_mask(0x3F);
+    let bass = (1.0 - alpha) * (0.5 / 5.0);
+    let stereo = surround.to_stereo_with_options(options);
+    let mono = surround.to_mono_with_options(options);
+    assert!((stereo.sample(0, 0) - (0.5 / 3.0 + bass)).abs() < 1e-5);
+    assert!((stereo.sample(0, 1) - bass).abs() < 1e-5);
+    assert!((mono.sample(0, 0) - (0.5 / 5.0 + bass)).abs() < 1e-5);
+    // Default options keep redirection off.
+    let plain = surround.to_stereo_with_options(DownmixOptions::new().with_lfe_gain(1.0));
+    assert!((plain.sample(0, 0) - 0.5 / 3.0).abs() < 1e-5);
+    assert_eq!(plain.sample(0, 1), 0.0);
+
+    // 5.0 has no LFE channel, but redirected bass still works on the same LFE path.
+    let no_lfe = AudioClip::new(vec![0.5, 0.0, 0.0, 0.0, 0.0], rate, 5).with_channel_mask(0x37);
+    let no_lfe_stereo = no_lfe.to_stereo_with_options(options);
+    let no_lfe_mono = no_lfe.to_mono_with_options(options);
+    for (a, b) in stereo.samples.iter().zip(&no_lfe_stereo.samples) {
+        assert!((a - b).abs() < 1e-6, "5.0 vs 5.1 {a} vs {b}");
+    }
+    for (a, b) in mono.samples.iter().zip(&no_lfe_mono.samples) {
+        assert!((a - b).abs() < 1e-6, "5.0 mono vs 5.1 mono {a} vs {b}");
+    }
+
+    // Stereo layout: FL and FR count in the non-LFE average (0.5 / 2).
+    let stereo_clip = AudioClip::new(vec![0.5, 0.0], rate, 2).with_channel_mask(0x3);
+    let stereo_bass = (1.0 - alpha) * 0.25;
+    let folded = stereo_clip.to_stereo_with_options(options);
+    let folded_mono = stereo_clip.to_mono_with_options(options);
+    assert!((folded.sample(0, 0) - (0.5 + stereo_bass)).abs() < 1e-5);
+    assert!((folded.sample(0, 1) - stereo_bass).abs() < 1e-5);
+    assert!((folded_mono.sample(0, 0) - (0.25 + stereo_bass)).abs() < 1e-5);
+
+    // Mono front-center layout: the center speaker feeds bass redirection too.
+    let center = AudioClip::new(vec![0.5], rate, 1).with_channel_mask(0x4);
+    let center_bass = (1.0 - alpha) * 0.5;
+    assert!((center.to_mono_with_options(options).sample(0, 0) - (0.5 + center_bass)).abs() < 1e-5);
+
+    // LFE-only layout has no bass to redirect and keeps its processed LFE average.
+    let lfe_only = AudioClip::new(vec![0.8], rate, 1).with_channel_mask(0x8);
+    let lfe_out = lfe_only.to_stereo_with_options(options);
+    assert!((lfe_out.sample(0, 0) - 0.8).abs() < 1e-6);
+    assert!((lfe_out.sample(0, 1) - 0.8).abs() < 1e-6);
+
+    // 7.1: side-left feeds the left output and all seven non-LFE speakers count in the
+    // redirected-bass average; the LFE channel joins the same path.
+    let wide = AudioClip::new(vec![0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.4, 0.0], rate, 8)
+        .with_channel_mask(0x63F);
+    let wide_bass = (1.0 - alpha) * (0.4 / 7.0);
+    let lfe_path = 0.2 + wide_bass;
+    let wide_stereo = wide.to_stereo_with_options(options);
+    let wide_mono = wide.to_mono_with_options(options);
+    assert!((wide_stereo.sample(0, 0) - (0.4 / 4.0 + lfe_path)).abs() < 1e-5);
+    assert!((wide_stereo.sample(0, 1) - lfe_path).abs() < 1e-5);
+    assert!((wide_mono.sample(0, 0) - (0.4 / 7.0 + lfe_path)).abs() < 1e-5);
+
+    // Sanitizing clears negative redirect cutoff and clamps speaker delays to 500 ms.
+    let dirty = DownmixOptions::new()
+        .with_bass_redirect_hz(-10.0)
+        .with_bass_redirect_gain(f32::NAN)
+        .with_speaker_delay_ms(0, 9_000.0)
+        .with_speaker_delay_ms(1, f32::INFINITY)
+        .with_speaker_delay_ms(3, 12.5)
+        .with_speaker_delay_ms(99, 4.0);
+    let clean = dirty.sanitized();
+    assert_eq!(clean.bass_redirect_hz, 0.0);
+    assert_eq!(clean.bass_redirect_gain, 0.0);
+    assert_eq!(clean.speaker_delays_ms[0], 500.0);
+    assert_eq!(clean.speaker_delays_ms[1], 0.0);
+    assert_eq!(clean.speaker_delays_ms[3], 12.5);
+    assert_eq!(&clean.speaker_delays_ms[..3], &[500.0, 0.0, 0.0]);
+    assert_eq!(clean.speaker_delays_ms[17], 0.0);
+}
+
+#[test]
+fn linkwitz_riley_lfe_crossover_math_bypass_and_reset() {
+    let rate = 1_000u32;
+    let cutoff = 250.0f32;
+    let alpha = (-std::f64::consts::TAU * cutoff as f64 / rate as f64).exp() as f32;
+    let options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_lfe_crossover_hz(cutoff)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2);
+    let clip = AudioClip::new(vec![1.0, 0.0, 0.0, 0.0], rate, 1).with_channel_mask(0x8);
+    let folded = clip.to_stereo_with_options(options);
+    let expected = [
+        (1.0 - alpha) * (1.0 - alpha),
+        2.0 * alpha * (1.0 - alpha) * (1.0 - alpha),
+        3.0 * alpha * alpha * (1.0 - alpha) * (1.0 - alpha),
+        4.0 * alpha * alpha * alpha * (1.0 - alpha) * (1.0 - alpha),
+    ];
+    for (frame, want) in expected.iter().enumerate() {
+        assert!(
+            (folded.sample(frame, 0) - want).abs() < 1e-6,
+            "LR2 frame {frame}: {} vs {want}",
+            folded.sample(frame, 0)
+        );
+        assert!((folded.sample(frame, 0) - folded.sample(frame, 1)).abs() < 1e-6);
+    }
+    let one_pole =
+        clip.to_stereo_with_options(options.with_lfe_crossover_filter(CrossoverFilter::OnePole));
+    assert!((one_pole.sample(0, 0) - (1.0 - alpha)).abs() < 1e-6);
+    assert!(folded.sample(0, 0) < one_pole.sample(0, 0));
+
+    // A cutoff at half the sample rate bypasses either filter shape.
+    for filter in [CrossoverFilter::OnePole, CrossoverFilter::LinkwitzRiley2] {
+        let bypass = clip.to_stereo_with_options(
+            options
+                .with_lfe_crossover_hz(rate as f32 * 0.5)
+                .with_lfe_crossover_filter(filter),
+        );
+        assert!((bypass.sample(0, 0) - 1.0).abs() < 1e-6);
+        assert!((bypass.sample(1, 0) - 0.0).abs() < 1e-6);
+    }
+
+    // Processor reset clears both Linkwitz-Riley filter sections and matches sees the filter.
+    let mut processor = DownmixProcessor::new(0x8, 1, rate, options);
+    assert!(processor.matches(0x8, 1, rate, options));
+    assert!(!processor.matches(
+        0x8,
+        1,
+        rate,
+        options.with_lfe_crossover_filter(CrossoverFilter::OnePole)
+    ));
+    assert!(!processor.matches(0x8, 1, rate, options.with_speaker_delay_ms(3, 1.0)));
+    let mut out = [0.0f32; 2];
+    processor.fold_frame(&[1.0], 2, &mut out);
+    let first = out[0];
+    assert!((first - expected[0]).abs() < 1e-6);
+    processor.fold_frame(&[0.0], 2, &mut out);
+    assert!((out[0] - expected[1]).abs() < 1e-6);
+    processor.reset();
+    processor.fold_frame(&[1.0], 2, &mut out);
+    assert!((out[0] - first).abs() < 1e-6);
+}
+
+#[test]
+fn speaker_delays_bass_redirection_order_and_mixer_chunk_consistency() {
+    let rate = 1_000u32;
+    // 7.1 impulses arrive on different speakers; each speaker bit has its own delay and the
+    // LFE speaker delay stacks with the global LFE delay.
+    let mut samples = vec![0.0f32; 6 * 8];
+    samples[0 * 8] = 1.0; // FL at frame 0
+    samples[1 * 8 + 6] = 1.0; // SL (bit 9) at frame 1
+    samples[2 * 8 + 4] = 1.0; // BL (bit 4) at frame 2
+    samples[3 * 8 + 3] = 0.8; // LFE (bit 3) at frame 3
+    let clip = AudioClip::new(samples, rate, 8).with_channel_mask(0x63F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_speaker_delay_ms(9, 1.0)
+        .with_speaker_delay_ms(4, 2.0)
+        .with_speaker_delay_ms(3, 1.0)
+        .with_lfe_delay_ms(1.0);
+    let stereo = clip.to_stereo_with_options(options);
+    let mono = clip.to_mono_with_options(options);
+    let expected_left = [0.25, 0.0, 0.25, 0.0, 0.25, 0.8];
+    let expected_right = [0.0, 0.0, 0.0, 0.0, 0.0, 0.8];
+    let expected_mono = [1.0 / 7.0, 0.0, 1.0 / 7.0, 0.0, 1.0 / 7.0, 0.8];
+    for frame in 0..6 {
+        assert!(
+            (stereo.sample(frame, 0) - expected_left[frame]).abs() < 1e-5,
+            "delayed left frame {frame}: {} vs {}",
+            stereo.sample(frame, 0),
+            expected_left[frame]
+        );
+        assert!(
+            (stereo.sample(frame, 1) - expected_right[frame]).abs() < 1e-5,
+            "delayed right frame {frame}"
+        );
+        assert!(
+            (mono.sample(frame, 0) - expected_mono[frame]).abs() < 1e-5,
+            "delayed mono frame {frame}"
+        );
+    }
+
+    // Combined order: bass redirect LR2 -> add LFE -> LFE crossover LR2 -> global LFE delay ->
+    // lfe_gain mix. The 5.1 clip has constant FL=0.5 and LFE=0.2 for three frames.
+    let mut surround_samples = Vec::new();
+    for _ in 0..3 {
+        surround_samples.extend_from_slice(&[0.5, 0.0, 0.0, 0.2, 0.0, 0.0]);
+    }
+    let surround = AudioClip::new(surround_samples, rate, 6).with_channel_mask(0x3F);
+    let combined = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_bass_redirect_hz(250.0)
+        .with_bass_redirect_gain(0.5)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_crossover_hz(125.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_delay_ms(1.0);
+    let alpha_bass = (-std::f64::consts::TAU * 250.0 / 1_000.0).exp() as f32;
+    let alpha_lfe = (-std::f64::consts::TAU * 125.0 / 1_000.0).exp() as f32;
+    let mut bass_sections = [0.0f32; 2];
+    let mut lfe_sections = [0.0f32; 2];
+    let mut lfe_processed = [0.0f32; 3];
+    for slot in lfe_processed.iter_mut() {
+        let bass_in = 0.5 / 5.0;
+        bass_sections[0] = (1.0 - alpha_bass) * bass_in + alpha_bass * bass_sections[0];
+        bass_sections[1] = (1.0 - alpha_bass) * bass_sections[0] + alpha_bass * bass_sections[1];
+        let lfe_in = 0.2 + 0.5 * bass_sections[1];
+        lfe_sections[0] = (1.0 - alpha_lfe) * lfe_in + alpha_lfe * lfe_sections[0];
+        lfe_sections[1] = (1.0 - alpha_lfe) * lfe_sections[0] + alpha_lfe * lfe_sections[1];
+        *slot = lfe_sections[1];
+    }
+    let bounced = surround.to_stereo_with_options(combined);
+    for frame in 0..3 {
+        let lfe_out = if frame == 0 {
+            0.0
+        } else {
+            lfe_processed[frame - 1]
+        };
+        let lfe_mix = 0.5 * lfe_out;
+        assert!(
+            (bounced.sample(frame, 0) - (0.5 / 3.0 + lfe_mix)).abs() < 1e-5,
+            "combined left frame {frame}"
+        );
+        assert!((bounced.sample(frame, 1) - lfe_mix).abs() < 1e-5);
+    }
+    // One long mixer render matches split renders and the clip bounce, keeping every filter,
+    // speaker delay and LFE delay state across calls.
+    let mut single_mixer = AudioMixer::new(rate, 2).with_downmix_options(combined);
+    let mut single_source = AudioSource::new(clip.clone());
+    single_source.play();
+    let single = single_mixer.mix(std::slice::from_mut(&mut single_source), 4);
+    let clip_bounce = clip.to_stereo_with_options(combined);
+    for frame in 0..4 {
+        for channel in 0..2 {
+            assert!(
+                (single[frame * 2 + channel] - clip_bounce.sample(frame, channel)).abs() < 1e-5
+            );
+        }
+    }
+    for chunks in [1usize, 2] {
+        let mut chunk_mixer = AudioMixer::new(rate, 2).with_downmix_options(combined);
+        let mut chunk_source = AudioSource::new(clip.clone());
+        chunk_source.play();
+        let mut out = Vec::new();
+        let mut remaining = 4;
+        while remaining > 0 {
+            let step = remaining.min(chunks);
+            out.extend_from_slice(&chunk_mixer.mix(std::slice::from_mut(&mut chunk_source), step));
+            remaining -= step;
+        }
+        for (a, b) in out.iter().zip(&single) {
+            assert!((a - b).abs() < 1e-5, "chunk {chunks}: {a} vs {b}");
+        }
+    }
+    // Stable voice key keeps speaker-delay and filter state when another voice is added.
+    let mut key_mixer = AudioMixer::new(rate, 2).with_downmix_options(combined);
+    let mut keyed = AudioSource::new(clip.clone()).with_voice_key(7);
+    keyed.play();
+    let first = key_mixer.mix(std::slice::from_mut(&mut keyed), 2);
+    let mut other = AudioSource::silent().with_voice_key(8);
+    other.play();
+    let mut rebuilt = [other, keyed];
+    let second = key_mixer.mix(&mut rebuilt, 2);
+    let combined_samples: Vec<f32> = first.iter().chain(&second).copied().collect();
+    for (a, b) in combined_samples.iter().zip(&single) {
+        assert!((a - b).abs() < 1e-5, "keyed combined {a} vs {b}");
+    }
+}
+
+#[test]
+fn downmix_presets_round_trip_save_load_and_validate() {
+    let mut library = DownmixPresetLibrary::with_builtins();
+    assert_eq!(library.len(), 3);
+    assert_eq!(
+        library.names(),
+        vec!["Bass Managed Stereo", "Cinema", "Stereo"]
+    );
+    assert!(library.contains("Cinema"));
+    let bass = library.get("Bass Managed Stereo").unwrap();
+    assert_eq!(bass.lfe_gain, 1.0);
+    assert_eq!(bass.lfe_crossover_hz, 80.0);
+    assert_eq!(bass.lfe_crossover_filter, CrossoverFilter::LinkwitzRiley2);
+    assert_eq!(bass.bass_redirect_hz, 80.0);
+    assert_eq!(bass.bass_redirect_gain, 1.0);
+    assert_eq!(bass.bass_redirect_filter, CrossoverFilter::LinkwitzRiley2);
+    assert_eq!(library.get("Stereo").unwrap(), DownmixOptions::default());
+    let cinema = library.get("Cinema").unwrap();
+    assert_eq!(cinema.center_gain, 0.7);
+    assert_eq!(cinema.speaker_gains[9], 0.5);
+    assert_eq!(cinema.speaker_gains[10], 0.5);
+    assert_eq!(cinema.speaker_gains[4], 0.5);
+
+    let custom = DownmixOptions::new()
+        .with_left_gain(-2.0)
+        .with_bass_redirect_hz(-1.0)
+        .with_speaker_delay_ms(0, 900.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2);
+    assert_eq!(library.insert("  Wide  ", custom), None);
+    assert!(library.contains("Wide"));
+    let stored = library.get("Wide").unwrap();
+    assert_eq!(stored.left_gain, 0.0);
+    assert_eq!(stored.bass_redirect_hz, 0.0);
+    assert_eq!(stored.speaker_delays_ms[0], 500.0);
+    assert_eq!(stored.lfe_crossover_filter, CrossoverFilter::LinkwitzRiley2);
+    assert_eq!(library.len(), 4);
+    assert_eq!(library.insert("   ", DownmixOptions::default()), None);
+    assert_eq!(library.len(), 4);
+    let replaced = library.insert("Wide", DownmixOptions::new().with_lfe_gain(0.25));
+    assert_eq!(replaced.unwrap().lfe_gain, 0.0);
+    assert_eq!(library.get("Wide").unwrap().lfe_gain, 0.25);
+    let iterated: Vec<&str> = library.iter().map(|(name, _)| name).collect();
+    assert_eq!(iterated, library.names());
+
+    let json = library.to_json().unwrap();
+    assert!(json.contains(&format!("\"version\": {DOWNMIX_PRESET_VERSION}")));
+    assert!(json.contains("linkwitz_riley_2"));
+    assert_eq!(DownmixPresetLibrary::from_json(&json).unwrap(), library);
+
+    // Older option JSON without the new fields loads with defaults, and names are trimmed.
+    let legacy = DownmixPresetLibrary::from_json(
+        r#"{"version":1,"presets":[{"name":" Legacy ","options":{"lfe_gain":0.5}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.names(), vec!["Legacy"]);
+    let legacy_options = legacy.get("Legacy").unwrap();
+    assert_eq!(legacy_options.lfe_gain, 0.5);
+    assert_eq!(legacy_options.speaker_gains, [1.0; 18]);
+    assert_eq!(
+        legacy_options.lfe_crossover_filter,
+        CrossoverFilter::OnePole
+    );
+    assert_eq!(legacy_options.bass_redirect_hz, 0.0);
+    assert_eq!(legacy_options.bass_redirect_gain, 1.0);
+    assert_eq!(
+        legacy_options.bass_redirect_filter,
+        CrossoverFilter::OnePole
+    );
+    assert_eq!(legacy_options.speaker_delays_ms, [0.0; 18]);
+
+    let full = DownmixOptions::new()
+        .with_speaker_delay_ms(5, 2.5)
+        .with_bass_redirect(120.0, 0.75)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2);
+    let options_json = serde_json::to_string(&full).unwrap();
+    assert!(options_json.contains("linkwitz_riley_2"));
+    let options_round: DownmixOptions = serde_json::from_str(&options_json).unwrap();
+    assert_eq!(options_round, full);
+    assert_eq!(
+        DownmixPreset::new("  Name ", full).sanitized(),
+        DownmixPreset::new("Name", full)
+    );
+
+    assert!(DownmixPresetLibrary::from_json("{ nope").is_err());
+    assert!(DownmixPresetLibrary::from_json(r#"{"version":99,"presets":[]}"#).is_err());
+    assert!(DownmixPresetLibrary::from_json(
+        r#"{"version":1,"presets":[{"name":"  ","options":{}}]}"#
+    )
+    .unwrap_err()
+    .contains("empty"));
+    assert!(DownmixPresetLibrary::from_json(
+        r#"{"version":1,"presets":[{"name":"A"},{"name":" A "}]}"#
+    )
+    .unwrap_err()
+    .contains("duplicate"));
+    assert_eq!(library.remove("Wide").unwrap().lfe_gain, 0.25);
+    assert_eq!(library.remove("Wide"), None);
+
+    let dir = std::env::temp_dir().join(format!("audio_core_presets_{}", std::process::id()));
+    let path = dir.join("nested/presets.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    library.save(&path).unwrap();
+    assert_eq!(DownmixPresetLibrary::load(&path).unwrap(), library);
+    assert!(library.save("").is_err());
+    assert!(DownmixPresetLibrary::load(dir.join("missing.json")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

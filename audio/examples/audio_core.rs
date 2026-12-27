@@ -1,8 +1,8 @@
 //! Runnable tour of the deterministic audio core crate.
 
 use audio::{
-    AudioClip, AudioEngine, AudioMixer, AudioSource, DownmixOptions, NullAudioEngine, PlayState,
-    SpatialListener, WavEncoding, WavStream,
+    AudioClip, AudioEngine, AudioMixer, AudioSource, CrossoverFilter, DownmixOptions,
+    DownmixPresetLibrary, NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream,
 };
 
 fn main() {
@@ -178,6 +178,48 @@ fn main() {
     );
     assert!((wide_stereo.sample(0, 0) - (1.0 + 0.25 + 0.5 + 1.0) / 4.0).abs() < 1e-4);
     assert!(wide_stereo.sample(1, 0) > wide_stereo.sample(0, 0));
+
+    // Bass redirection, Linkwitz-Riley filters and per-speaker delays share one stateful path.
+    let mut redirect_samples = Vec::new();
+    for _ in 0..3 {
+        redirect_samples.extend_from_slice(&[0.5, 0.0, 0.0, 0.2, 0.0, 0.0]);
+    }
+    let redirect_clip = AudioClip::new(redirect_samples, 1_000, 6).with_channel_mask(0x3F);
+    let redirect_options = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_bass_redirect(200.0, 0.5)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(3, 1.0)
+        .with_lfe_delay_ms(1.0);
+    let redirected = redirect_clip.to_stereo_with_options(redirect_options);
+    println!(
+        "bass redirect: LR2 + delays -> left frame0={:.3}, frame1={:.3}, frame2={:.3}",
+        redirected.sample(0, 0),
+        redirected.sample(1, 0),
+        redirected.sample(2, 0),
+    );
+    assert_eq!(redirected.sample(0, 0), 0.0);
+    assert!(redirected.sample(1, 0) > 0.0);
+    assert!(redirected.sample(2, 0) > redirected.sample(1, 0));
+
+    // Named bass-management profiles save as versioned JSON and load with defaults intact.
+    let mut presets = DownmixPresetLibrary::with_builtins();
+    assert_eq!(presets.insert("Example", redirect_options), None);
+    let preset_json = presets.to_json().expect("serialize presets");
+    let loaded_presets = DownmixPresetLibrary::from_json(&preset_json).expect("parse presets");
+    assert_eq!(
+        loaded_presets.get("Example"),
+        Some(redirect_options.sanitized())
+    );
+    println!(
+        "presets: {} profiles, {} JSON bytes, Cinema center={:.1}",
+        loaded_presets.len(),
+        preset_json.len(),
+        loaded_presets.get("Cinema").expect("Cinema").center_gain
+    );
 
     // Explicit target bounces render masked clips into a chosen layout.
     let stereo_bounce = surround.to_stereo();
