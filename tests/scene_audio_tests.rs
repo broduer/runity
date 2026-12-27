@@ -2510,12 +2510,50 @@ fn builtin_and_core_engines_share_wide_masks_up_to_32_channels() {
     core_scene
         .get_mut(entity)
         .unwrap()
-        .add(AudioSource::new(clip));
+        .add(AudioSource::new(clip.clone()));
     let mut core = SceneAudioEngine::new(1_000, 10).with_channel_mask(0x3FF);
     assert_eq!(core.channel_mask(), Some(0x3FF));
     assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
     assert_samples(&core.take_buffer(), &tones);
     assert_samples(&builtin_out, &tones);
+
+    // One-shots and offline renders keep the same 10-channel mask and lanes.
+    let mut one_shot = AudioEngine::new(1_000)
+        .with_channels(10)
+        .with_channel_mask(0x3FF);
+    one_shot.play_one_shot(clip.clone(), 1.0, 1.0);
+    let mut empty = Scene::new("empty-shot");
+    assert_eq!(one_shot.mix(&mut empty, 1.0 / 1_000.0), 1);
+    assert_eq!(one_shot.take_buffer(), tones);
+
+    let mut offline_scene = Scene::new("offline");
+    let entity = offline_scene.create_game_object("Wide");
+    offline_scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip.clone()));
+    let offline = AudioEngine::new(1_000)
+        .with_channels(10)
+        .with_channel_mask(0x3FF)
+        .render_to_buffer(&offline_scene, 1.0 / 1_000.0)
+        .unwrap();
+    assert_eq!(offline.channels, 10);
+    assert_eq!(offline.channel_mask, 0x3FF);
+    assert_eq!(offline.samples, tones);
+
+    let mut core_offline_scene = Scene::new("offline");
+    let entity = core_offline_scene.create_game_object("Wide");
+    core_offline_scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip));
+    let core_offline = SceneAudioEngine::new(1_000, 10)
+        .with_channel_mask(0x3FF)
+        .render_to_buffer(&core_offline_scene, 1.0 / 1_000.0)
+        .unwrap();
+    assert_eq!(core_offline.channels, 10);
+    assert_eq!(core_offline.channel_mask, 0x3FF);
+    assert_eq!(core_offline.samples, offline.samples);
 
     // 32-channel output without a mask renders positionally with the requested channel count.
     let clip32 = AudioClip::new("wide32", 1_000, 32, vec![0.25; 32]);

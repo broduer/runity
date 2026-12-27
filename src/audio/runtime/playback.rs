@@ -13,7 +13,7 @@ pub(crate) struct ListenerInfo {
     pub(crate) right: Vec3,
 }
 
-pub(super) struct PlaybackParams {
+pub(super) struct PlaybackParams<'a> {
     pub(super) volume: f32,
     pub(super) pitch: f32,
     pub(super) looping: bool,
@@ -21,7 +21,7 @@ pub(super) struct PlaybackParams {
     pub(super) spatial_blend: f32,
     pub(super) min_distance: f32,
     pub(super) max_distance: f32,
-    pub(super) downmix: ::audio::DownmixOptions,
+    pub(super) downmix: &'a ::audio::DownmixOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
 pub(super) fn render_clip_into(
     clip: &AudioClip,
     start_time: f32,
-    params: &PlaybackParams,
+    params: &PlaybackParams<'_>,
     frames: usize,
     sample_rate: u32,
     out_channels: usize,
@@ -162,11 +162,11 @@ pub(super) fn render_clip_into(
             existing.key == state_key
                 && time_matches(existing.expected_time, start)
                 && match &existing.processor {
-                    DownmixProcessorState::Narrow(processor) => processor.matches(
+                    DownmixProcessorState::Narrow(processor) => processor.matches_sanitized(
                         clip.channel_mask,
                         src_channels,
                         sample_rate.max(1),
-                        params.downmix.clone(),
+                        params.downmix,
                     ),
                     DownmixProcessorState::Wide(_) => false,
                 }
@@ -189,13 +189,13 @@ pub(super) fn render_clip_into(
             existing.key == state_key
                 && time_matches(existing.expected_time, start)
                 && match &existing.processor {
-                    DownmixProcessorState::Wide(processor) => processor.matches(
+                    DownmixProcessorState::Wide(processor) => processor.matches_sanitized(
                         clip.channel_mask,
                         src_channels,
                         target_mask,
                         out_channels,
                         sample_rate.max(1),
-                        params.downmix.clone(),
+                        params.downmix,
                     ),
                     DownmixProcessorState::Narrow(_) => false,
                 }

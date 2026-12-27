@@ -444,7 +444,6 @@ fn mix_source(
     if source.looping {
         cursor = cursor.rem_euclid(media_frames_f);
     }
-    let options = options.clone();
     let epoch = source.playback_epoch();
     let reusable = state
         .take()
@@ -456,22 +455,22 @@ fn mix_source(
                 && match &existing.processor {
                     MixerProcessor::Narrow(processor) => {
                         output_channels <= 2
-                            && processor.matches(
+                            && processor.matches_sanitized(
                                 media.channel_mask(),
                                 media_channels,
                                 output_rate,
-                                options.clone(),
+                                options,
                             )
                     }
                     MixerProcessor::Wide(processor) => {
                         output_channels > 2
-                            && processor.matches(
+                            && processor.matches_sanitized(
                                 media.channel_mask(),
                                 media_channels,
                                 target_mask,
                                 output_channels,
                                 output_rate,
-                                options.clone(),
+                                options,
                             )
                     }
                 }
@@ -483,7 +482,7 @@ fn mix_source(
             media.channel_mask(),
             media_channels,
             output_rate,
-            options,
+            options.clone(),
         ))),
         None => WideDownmixProcessor::new(
             media.channel_mask(),
@@ -491,7 +490,7 @@ fn mix_source(
             target_mask,
             output_channels,
             output_rate,
-            options,
+            options.clone(),
         )
         .map(MixerProcessor::Wide),
     };

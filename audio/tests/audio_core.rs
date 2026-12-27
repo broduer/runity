@@ -3574,6 +3574,24 @@ fn sparse_channel_matrix_json_is_compact_and_reads_legacy_dense_arrays() {
     let legacy_integers: ChannelMatrix = serde_json::from_str(&integer_dense_json).unwrap();
     assert_eq!(legacy_integers.len(), 1);
     assert_eq!(legacy_integers.get(1, 3), 1.0);
+    let legacy_options_json = format!("{{\"channel_matrix\":{dense_json}}}");
+    let legacy_options: DownmixOptions = serde_json::from_str(&legacy_options_json).unwrap();
+    let legacy_options_matrix = legacy_options.channel_matrix.unwrap();
+    assert_eq!(legacy_options_matrix.len(), 2);
+    assert_eq!(legacy_options_matrix.get(2, 5), 0.5);
+    let legacy_preset_json = format!(
+        "{{\"version\":1,\"presets\":[{{\"name\":\"Dense\",\"options\":{legacy_options_json}}}]}}"
+    );
+    let legacy_library = DownmixPresetLibrary::from_json(&legacy_preset_json).unwrap();
+    assert_eq!(
+        legacy_library
+            .get("Dense")
+            .unwrap()
+            .channel_matrix
+            .unwrap()
+            .get(2, 5),
+        0.5
+    );
 
     let bad_rows = serde_json::to_string(&vec![vec![0.0f32; 32]; 31]).unwrap();
     assert!(serde_json::from_str::<ChannelMatrix>(&bad_rows).is_err());

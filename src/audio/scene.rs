@@ -8,7 +8,7 @@
 //!
 //! The core mixer applies volume, pitch resampling, looping, channel conversion with
 //! channel-mask-aware multichannel downmixing, spatial attenuation and lane-aware panning on
-//! mono, stereo and wide 5.1/7.1 output. During
+//! mono, stereo and wide masked output up to 32 channels (5.1 and 7.1 defaults). During
 //! each mix, the first active object with an [`AudioListener`](crate::audio::AudioListener)
 //! supplies the listener position and right direction, and every active scene
 //! [`AudioSource`] contributes its world position plus `spatial_blend`, `min_distance` and

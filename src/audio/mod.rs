@@ -6,8 +6,8 @@
 //! to WAV with [`AudioEngine::render_to_wav`]. No audio device is required. [`SceneAudioEngine`]
 //! offers a scene-driven playback path through the `audio` crate's [`CoreAudioSource`],
 //! [`CoreAudioEngine`] trait and [`CoreAudioMixer`], including spatial attenuation and
-//! lane-aware panning on mono, stereo and wide 5.1/7.1 output from the active [`AudioListener`]
-//! and scene spatial fields. [`CoreWavStream`]
+//! lane-aware panning on mono, stereo and wide masked output up to 32 channels (5.1 and 7.1
+//! defaults) from the active [`AudioListener`] and scene spatial fields. [`CoreWavStream`]
 //! re-exports the core progressive WAV stream handle for direct on-demand playback; scene
 //! [`AudioSource`] components with a stream play on demand through [`SceneAudioEngine`].
 //! ECS systems control

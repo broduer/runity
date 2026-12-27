@@ -1,5 +1,6 @@
 //! WAVE speaker-position mask validation, speaker routing and downmix plans.
 
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
 /// Speaker-position bits defined by WAVE_FORMAT_EXTENSIBLE (bits 0 through 17).
@@ -264,12 +265,11 @@ impl Serialize for ChannelMatrix {
     where
         S: serde::Serializer,
     {
-        let entries: Vec<(u8, u8, f32)> = self
-            .entries
-            .iter()
-            .map(|entry| (entry.output, entry.source, entry.gain))
-            .collect();
-        entries.serialize(serializer)
+        let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
+        for entry in &self.entries {
+            sequence.serialize_element(&(entry.output, entry.source, entry.gain))?;
+        }
+        sequence.end()
     }
 }
 
@@ -975,13 +975,30 @@ impl DownmixProcessor {
     }
 
     /// Returns `true` when this processor can continue for the given source layout, sample
-    /// rate and options without resetting its filter and delay history.
+    /// rate and options without resetting its filter and delay history. The options are
+    /// sanitized before comparison.
     pub fn matches(
         &self,
         channel_mask: u32,
         channels: usize,
         sample_rate: u32,
-        options: DownmixOptions,
+        options: impl std::borrow::Borrow<DownmixOptions>,
+    ) -> bool {
+        let options = options.borrow().sanitized();
+        self.matches_sanitized(channel_mask, channels, sample_rate, &options)
+    }
+
+    /// Returns `true` when this processor can continue for the given source layout, sample
+    /// rate and already-sanitized options without resetting its filter and delay history.
+    ///
+    /// Use this in playback loops that keep sanitized options for a whole mix pass; it
+    /// borrows the options and does not clone the matrix or filters.
+    pub fn matches_sanitized(
+        &self,
+        channel_mask: u32,
+        channels: usize,
+        sample_rate: u32,
+        options: &DownmixOptions,
     ) -> bool {
         self.state
             .matches(channel_mask, channels, sample_rate, options)
@@ -1161,7 +1178,8 @@ impl WideDownmixProcessor {
     }
 
     /// Returns `true` when this processor can continue for the given source and target layouts,
-    /// sample rate and options without resetting its filter and delay history.
+    /// sample rate and options without resetting its filter and delay history. The options are
+    /// sanitized before comparison.
     pub fn matches(
         &self,
         source_mask: u32,
@@ -1169,7 +1187,32 @@ impl WideDownmixProcessor {
         target_mask: u32,
         target_channels: usize,
         sample_rate: u32,
-        options: DownmixOptions,
+        options: impl std::borrow::Borrow<DownmixOptions>,
+    ) -> bool {
+        let options = options.borrow().sanitized();
+        self.matches_sanitized(
+            source_mask,
+            source_channels,
+            target_mask,
+            target_channels,
+            sample_rate,
+            &options,
+        )
+    }
+
+    /// Returns `true` when this processor can continue for the given source and target layouts,
+    /// sample rate and already-sanitized options without resetting its filter and delay history.
+    ///
+    /// Use this in playback loops that keep sanitized options for a whole mix pass; it
+    /// borrows the options and does not clone the matrix or filters.
+    pub fn matches_sanitized(
+        &self,
+        source_mask: u32,
+        source_channels: usize,
+        target_mask: u32,
+        target_channels: usize,
+        sample_rate: u32,
+        options: &DownmixOptions,
     ) -> bool {
         self.target_mask == target_mask
             && self.target_channels == target_channels
@@ -1366,12 +1409,12 @@ impl DownmixState {
         channel_mask: u32,
         channels: usize,
         sample_rate: u32,
-        options: DownmixOptions,
+        options: &DownmixOptions,
     ) -> bool {
         self.source_mask == channel_mask
             && self.source_channels == channels
             && self.sample_rate == sample_rate.max(1)
-            && self.plan.options_ref() == &options.sanitized()
+            && self.plan.options_ref() == options
     }
 
     fn reset(&mut self) {

@@ -393,6 +393,7 @@ impl AudioEngine {
         let sr = self.sample_rate.max(1);
         let out_channels = self.channels.clamp(1, 32) as usize;
         let out_mask = self.effective_output_mask(out_channels);
+        let downmix = self.downmix.sanitized();
         let frames = ((dt as f64 * sr as f64).round() as usize).min(sr as usize * 30);
         if frames == 0 {
             return 0;
@@ -493,7 +494,7 @@ impl AudioEngine {
                 spatial_blend: src.spatial_blend,
                 min_distance: src.min_distance,
                 max_distance: src.max_distance,
-                downmix: self.downmix.clone(),
+                downmix: &downmix,
             };
             let buf = bus_buffers
                 .entry(bus_name)
@@ -548,7 +549,7 @@ impl AudioEngine {
                 spatial_blend: shot.spatial_blend,
                 min_distance: shot.min_distance,
                 max_distance: shot.max_distance,
-                downmix: self.downmix.clone(),
+                downmix: &downmix,
             };
             let buf = bus_buffers
                 .entry(bus_name)
