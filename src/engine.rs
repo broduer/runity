@@ -352,17 +352,19 @@ impl Engine {
         previous
     }
 
+    fn audio_preset_options(&self, name: &str) -> Option<crate::audio::DownmixOptions> {
+        self.audio
+            .downmix_presets()
+            .get(name)
+            .or_else(|| self.scene_audio.downmix_presets().get(name))
+    }
+
     /// Applies a named downmix preset to both audio backends, returning `true` when it exists.
     ///
     /// The preset may be defined on either backend's preset library; when found, it is copied
     /// to both libraries before applying it so the backend libraries stay in sync.
     pub fn use_audio_downmix_preset(&mut self, name: &str) -> bool {
-        let options = self
-            .audio
-            .downmix_presets()
-            .get(name)
-            .or_else(|| self.scene_audio.downmix_presets().get(name));
-        let Some(options) = options else {
+        let Some(options) = self.audio_preset_options(name) else {
             return false;
         };
         self.define_audio_downmix_preset(name, options);
@@ -395,9 +397,57 @@ impl Engine {
         Ok(())
     }
 
+    /// Selects a named preset for the scene, embeds its definition in the scene, mirrors it
+    /// to both audio backends and applies it, returning `true` when it exists.
+    ///
+    /// After this call, saving the scene also saves the preset definition. Older scene files
+    /// that store only a preset name still resolve that name from the engine library.
+    pub fn set_scene_audio_downmix_preset(&mut self, name: &str) -> bool {
+        let Some(options) = self.audio_preset_options(name) else {
+            return false;
+        };
+        self.define_audio_downmix_preset(name, options);
+        self.scene.define_audio_downmix_preset(name, options);
+        self.scene.set_audio_downmix_preset(name);
+        self.set_audio_downmix_options(options);
+        true
+    }
+
+    /// Selects a named preset for the project settings, embeds its definition in the settings,
+    /// mirrors it to both audio backends and applies it, returning `true` when it exists.
+    ///
+    /// After this call, saving the settings also saves the preset definition. Older project
+    /// files that store only a preset name still resolve that name from the engine library.
+    pub fn set_project_audio_downmix_preset(
+        &mut self,
+        settings: &mut crate::assets::ProjectSettings,
+        name: &str,
+    ) -> bool {
+        let Some(options) = self.audio_preset_options(name) else {
+            return false;
+        };
+        self.define_audio_downmix_preset(name, options);
+        settings.define_audio_downmix_preset(name, options);
+        settings.set_audio_downmix_preset(name);
+        self.set_audio_downmix_options(options);
+        true
+    }
+
+    fn import_audio_downmix_presets(&mut self, presets: &crate::audio::DownmixPresetLibrary) {
+        let embedded = presets.clone();
+        for (name, options) in embedded.iter() {
+            self.define_audio_downmix_preset(name, options);
+        }
+    }
+
     /// Applies the scene's named downmix preset when one is set, returning `true` when it was
     /// found and applied.
+    ///
+    /// Preset definitions embedded in the scene are imported into both backend libraries first;
+    /// when the scene stores only a name, that name resolves from the engine library.
     pub fn apply_scene_audio_downmix_preset(&mut self) -> bool {
+        let embedded = self.scene.audio_downmix_presets.clone();
+        self.import_audio_downmix_presets(&embedded);
         match self.scene.audio_downmix_preset.clone() {
             Some(name) => self.use_audio_downmix_preset(&name),
             None => false,
@@ -406,10 +456,15 @@ impl Engine {
 
     /// Applies the project settings' named downmix preset when one is set, returning `true`
     /// when it was found and applied.
+    ///
+    /// Preset definitions embedded in the settings are imported into both backend libraries
+    /// first; older settings that store only a name resolve that name from the engine library.
     pub fn apply_project_audio_downmix_preset(
         &mut self,
         settings: &crate::assets::ProjectSettings,
     ) -> bool {
+        let embedded = settings.audio_downmix_presets.clone();
+        self.import_audio_downmix_presets(&embedded);
         match settings.audio_downmix_preset() {
             Some(name) => self.use_audio_downmix_preset(name),
             None => false,

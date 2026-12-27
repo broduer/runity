@@ -398,7 +398,8 @@ fn mix_clips_to_renders_explicit_target_layouts() {
     assert!((bass.sample(0, 0) - ((0.1 + 0.15 + 0.4) / 3.0 + 0.45)).abs() < 1e-4);
     assert!((bass.sample(0, 1) - ((0.2 + 0.15 + 0.5) / 3.0 + 0.45)).abs() < 1e-4);
 
-    // Options affect masked mono/stereo folds, not wider lane mapping.
+    // Masked folds to stereo apply options; wider targets run the wide LFE bus when their
+    // mask includes an LFE lane and otherwise keep lane mapping.
     let center_lfe = AudioClip::new("center-lfe", 8_000, 2, vec![0.5, 0.9]).with_channel_mask(0xC);
     let folded = mix_clips_with_options(
         &[center_lfe],
@@ -414,7 +415,8 @@ fn mix_clips_to_renders_explicit_target_layouts() {
     assert_eq!((wide.channels, wide.channel_mask), (3, 0xB));
     assert!((wide.sample(0, 2) - 0.9).abs() < 1e-4);
 
-    // Explicit wider targets map matching speaker bits and drop missing source speakers.
+    // Explicit wider targets without an LFE lane map matching speaker bits and drop missing
+    // source speakers.
     let quad = mix_clips_to(&[surround.clone()], 4, 0x33);
     assert_eq!(quad.channel_mask, 0x33);
     for (ch, expected) in [0.1, 0.2, 0.4, 0.5].iter().enumerate() {
@@ -727,9 +729,26 @@ fn mix_clips_apply_bass_redirection_linkwitz_riley_and_speaker_delays() {
     for (a, b) in stereo_mixed.samples.iter().zip(&stereo_expected.samples) {
         assert!((a - b).abs() < 1e-5, "stereo mix_clips {a} vs expected {b}");
     }
-    // A wider result keeps its 5.1 layout and mask; use mix_clips_to for a folded target.
-    let plain = mix_clips_with_options(&[clip], DownmixOptions::default());
+    // A wider 5.1 result keeps its layout and mask and runs wide bass management with
+    // options, matching the clip bounce instead of ignoring the options.
+    let plain = mix_clips_with_options(&[clip.clone()], DownmixOptions::default());
     assert_eq!((plain.channels, plain.channel_mask), (6, 0x3F));
+    let wide_expected = clip.downmix_to_with_options(6, 0x3F, options);
+    let wide = mix_clips_with_options(&[clip], options);
+    assert_eq!((wide.channels, wide.channel_mask), (6, 0x3F));
+    for (actual, expected) in wide.samples.iter().zip(&wide_expected.samples) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "wide mix_clips {actual} vs {expected}"
+        );
+    }
+    assert!(
+        wide.samples
+            .iter()
+            .zip(&plain.samples)
+            .any(|(managed, raw)| (managed - raw).abs() > 1e-4),
+        "wide options must change the LFE and high-pass output"
+    );
 }
 
 #[test]
@@ -864,5 +883,208 @@ fn downmix_presets_apply_to_engines_scenes_and_projects() {
     assert!(other_game.audio_downmix_presets().contains("Scene Only"));
     assert!(other_game.scene_audio.use_downmix_preset("Room"));
     assert_eq!(other_game.scene_audio.downmix_options(), clean);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mix_clips_wide_lfe_bus_handles_51_and_71_targets() {
+    let mut samples = Vec::new();
+    for (tone, lfe) in [(0.1f32, 0.8f32), (0.2, 0.0), (0.3, 0.6)] {
+        samples.extend_from_slice(&[tone, tone * 0.5, tone * 0.25, lfe, tone * 0.75, tone]);
+    }
+    let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.4)
+        .with_lfe_crossover_hz(220.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_hz(180.0)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_gain(0.6)
+        .with_surround_highpass(140.0, CrossoverFilter::LinkwitzRiley4)
+        .with_speaker_highpass_hz(0, Some(0.0))
+        .with_speaker_delay_ms(0, 1.0)
+        .with_lfe_delay_ms(1.0);
+
+    // mix_clips_to_with_options applies wide bass management to 5.1 and 7.1 target masks.
+    for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
+        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let mixed = mix_clips_to_with_options(std::slice::from_ref(&clip), channels, mask, options);
+        assert_eq!((mixed.channels, mixed.channel_mask), (channels, mask));
+        assert_eq!(mixed.frames(), expected.frames());
+        for (actual, want) in mixed.samples.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "wide target {channels}ch: {actual} vs {want}"
+            );
+        }
+    }
+
+    // A widest 7.1 result keeps its layout and runs the wide LFE bus with options.
+    let mut samples_71 = Vec::new();
+    for (tone, side) in [(0.1f32, 0.5f32), (0.2, 0.0), (0.15, 0.3)] {
+        samples_71.extend_from_slice(&[tone, 0.0, 0.0, 0.2, tone, 0.0, side, 0.0]);
+    }
+    let clip_71 = AudioClip::new("71", 1_000, 8, samples_71).with_channel_mask(0x63F);
+    let expected = clip_71.downmix_to_with_options(8, 0x63F, options);
+    let mixed = mix_clips_with_options(std::slice::from_ref(&clip_71), options);
+    assert_eq!((mixed.channels, mixed.channel_mask), (8, 0x63F));
+    for (actual, want) in mixed.samples.iter().zip(&expected.samples) {
+        assert!(
+            (actual - want).abs() < 1e-5,
+            "7.1 mix_clips {actual} vs {want}"
+        );
+    }
+    let defaults = clip_71.downmix_to_with_options(8, 0x63F, DownmixOptions::default());
+    let plain = mix_clips_with_options(std::slice::from_ref(&clip_71), DownmixOptions::default());
+    for (actual, want) in plain.samples.iter().zip(&defaults.samples) {
+        assert!(
+            (actual - want).abs() < 1e-5,
+            "7.1 default {actual} vs {want}"
+        );
+    }
+
+    // A 7.1 source folded to a 5.1 target drops side main lanes but keeps side bass in LFE.
+    let expected = clip_71.downmix_to_with_options(6, 0x3F, options);
+    let narrowed = mix_clips_to_with_options(&[clip_71], 6, 0x3F, options);
+    assert_eq!((narrowed.channels, narrowed.channel_mask), (6, 0x3F));
+    for (actual, want) in narrowed.samples.iter().zip(&expected.samples) {
+        assert!(
+            (actual - want).abs() < 1e-5,
+            "7.1 to 5.1 {actual} vs {want}"
+        );
+    }
+    assert!(narrowed.samples.iter().any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
+fn downmix_preset_definitions_embed_in_scenes_and_projects() {
+    use crate::assets::{load_scene, save_scene, ProjectSettings};
+    use crate::core::Scene;
+    use crate::engine::Engine;
+
+    let custom = DownmixOptions::new()
+        .with_lfe_gain(0.6)
+        .with_lfe_crossover_hz(120.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect(90.0, 0.4)
+        .with_front_highpass(100.0, CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_highpass_hz(4, Some(0.0));
+    let clean = custom.sanitized();
+    let mut game = Engine::new();
+    assert_eq!(game.define_audio_downmix_preset("Embedded", custom), None);
+    assert!(!game.set_scene_audio_downmix_preset("Missing"));
+    assert!(!game.set_project_audio_downmix_preset(
+        &mut ProjectSettings::new("Demo", "3d").unwrap(),
+        "Missing"
+    ));
+    assert_eq!(game.scene.audio_downmix_preset(), None);
+    assert!(game.scene.audio_downmix_presets().is_empty());
+
+    assert!(game.set_scene_audio_downmix_preset("Embedded"));
+    assert_eq!(game.scene.audio_downmix_preset(), Some("Embedded"));
+    assert_eq!(
+        game.scene.audio_downmix_presets().get("Embedded"),
+        Some(clean)
+    );
+    assert_eq!(game.audio_downmix_options(), clean);
+    assert_eq!(game.scene_audio.downmix_options(), clean);
+    assert_eq!(game.audio.downmix_presets().get("Embedded"), Some(clean));
+
+    let mut settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert!(game.set_project_audio_downmix_preset(&mut settings, "Embedded"));
+    assert_eq!(settings.audio_downmix_preset(), Some("Embedded"));
+    assert_eq!(
+        settings.audio_downmix_presets().get("Embedded"),
+        Some(clean)
+    );
+    assert_eq!(game.audio_downmix_options(), clean);
+    assert_eq!(game.scene_audio.downmix_options(), clean);
+
+    let dir = std::env::temp_dir().join(format!("runity_embedded_presets_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let scene_path = dir.join("scene.json");
+    save_scene(&game.scene, &scene_path).unwrap();
+    let scene_text = std::fs::read_to_string(&scene_path).unwrap();
+    assert!(scene_text.contains("\"audio_downmix_presets\""));
+    assert!(scene_text.contains("Embedded"));
+    assert!(!scene_text.contains("\"Cinema\""));
+
+    // A fresh engine with no custom library loads and applies the embedded scene preset.
+    let restored_scene = load_scene(&scene_path).unwrap();
+    assert!(restored_scene.audio_downmix_presets().is_empty() == false);
+    assert_eq!(
+        restored_scene.audio_downmix_presets().get("Embedded"),
+        Some(clean)
+    );
+    let mut fresh = Engine::new();
+    assert!(!fresh.audio.downmix_presets().contains("Embedded"));
+    fresh.scene = restored_scene;
+    assert!(fresh.apply_scene_audio_downmix_preset());
+    assert_eq!(fresh.audio_downmix_options(), clean);
+    assert_eq!(fresh.audio.downmix_presets().get("Embedded"), Some(clean));
+    assert_eq!(fresh.scene_audio.downmix_options(), clean);
+
+    // Project settings likewise carry the definition and resolve in a fresh engine.
+    let settings_path = dir.join("ProjectSettings.json");
+    settings.save(&settings_path).unwrap();
+    let settings_text = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(settings_text.contains("\"audio_downmix_presets\""));
+    assert!(settings_text.contains("Embedded"));
+    let loaded_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(
+        loaded_settings.audio_downmix_presets().get("Embedded"),
+        Some(clean)
+    );
+    let mut fresh_project = Engine::new();
+    assert!(fresh_project.apply_project_audio_downmix_preset(&loaded_settings));
+    assert_eq!(fresh_project.audio_downmix_options(), clean);
+    assert_eq!(
+        fresh_project.audio.downmix_presets().get("Embedded"),
+        Some(clean)
+    );
+
+    // Old scene files with only a preset name still resolve from the engine library.
+    let mut legacy_scene_value: serde_json::Value = serde_json::from_str(&scene_text).unwrap();
+    legacy_scene_value
+        .as_object_mut()
+        .unwrap()
+        .remove("audio_downmix_presets");
+    legacy_scene_value["audio_downmix_preset"] = serde_json::json!("Legacy");
+    let legacy_scene = Scene::from_json(&legacy_scene_value.to_string()).unwrap();
+    assert!(legacy_scene.audio_downmix_presets().is_empty());
+    assert_eq!(legacy_scene.audio_downmix_preset(), Some("Legacy"));
+    let mut legacy_engine = Engine::new();
+    legacy_engine.define_audio_downmix_preset("Legacy", custom);
+    legacy_engine.scene = legacy_scene;
+    assert!(legacy_engine.apply_scene_audio_downmix_preset());
+    assert_eq!(legacy_engine.audio_downmix_options(), clean);
+
+    // Old project files with only a preset name still resolve from the engine library.
+    let mut legacy_settings_value: serde_json::Value =
+        serde_json::from_str(&settings_text).unwrap();
+    legacy_settings_value
+        .as_object_mut()
+        .unwrap()
+        .remove("audio_downmix_presets");
+    legacy_settings_value["audio_downmix_preset"] = serde_json::json!("Legacy");
+    let legacy_settings = ProjectSettings::from_json(&legacy_settings_value.to_string()).unwrap();
+    assert!(legacy_settings.audio_downmix_presets().is_empty());
+    let mut legacy_project = Engine::new();
+    legacy_project.define_audio_downmix_preset("Legacy", custom);
+    assert!(legacy_project.apply_project_audio_downmix_preset(&legacy_settings));
+    assert_eq!(legacy_project.audio_downmix_options(), clean);
+
+    // Embedded definitions reject duplicate or blank names.
+    let mut bad_scene: serde_json::Value = serde_json::from_str(&scene_text).unwrap();
+    bad_scene["audio_downmix_presets"] = serde_json::json!([
+        {"name": "A", "options": {}},
+        {"name": " A ", "options": {}}
+    ]);
+    assert!(Scene::from_json(&bad_scene.to_string()).is_err());
+    let mut bad_settings: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+    bad_settings["audio_downmix_presets"] = serde_json::json!([
+        {"name": "  ", "options": {}}
+    ]);
+    assert!(ProjectSettings::from_json(&bad_settings.to_string()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

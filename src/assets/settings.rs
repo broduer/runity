@@ -3,11 +3,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{DownmixOptions, DownmixPresetLibrary};
+
 use super::record::AssetResult;
 use super::{DEFAULT_SCENE_PATH, PROJECT_SETTINGS_VERSION, PROJECT_TEMPLATES};
 
 /// Project-level settings saved as a JSON file next to the asset catalog.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
     /// Format version; must equal [`PROJECT_SETTINGS_VERSION`].
@@ -23,6 +25,11 @@ pub struct ProjectSettings {
     /// Name of the downmix preset selected for this project, or empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audio_downmix_preset: String,
+    /// Named downmix preset definitions saved with this project. Empty in older project files,
+    /// which stored only `audio_downmix_preset` and resolve that name against the engine
+    /// library.
+    #[serde(default, skip_serializing_if = "DownmixPresetLibrary::is_empty")]
+    pub audio_downmix_presets: DownmixPresetLibrary,
 }
 
 impl Default for ProjectSettings {
@@ -34,6 +41,7 @@ impl Default for ProjectSettings {
             template: "3d".to_string(),
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             audio_downmix_preset: String::new(),
+            audio_downmix_presets: DownmixPresetLibrary::new(),
         }
     }
 }
@@ -63,6 +71,32 @@ impl ProjectSettings {
         } else {
             Some(name)
         }
+    }
+
+    /// Returns the downmix preset definitions stored with this project.
+    pub fn audio_downmix_presets(&self) -> &DownmixPresetLibrary {
+        &self.audio_downmix_presets
+    }
+
+    /// Replaces the downmix preset definitions stored with this project.
+    pub fn set_audio_downmix_presets(&mut self, presets: DownmixPresetLibrary) {
+        self.audio_downmix_presets = presets;
+    }
+
+    /// Adds or replaces a named downmix preset definition in this project and returns the
+    /// previous options, if any. Options are sanitized before storing.
+    pub fn define_audio_downmix_preset(
+        &mut self,
+        name: impl Into<String>,
+        options: DownmixOptions,
+    ) -> Option<DownmixOptions> {
+        self.audio_downmix_presets.insert(name, options)
+    }
+
+    /// Removes all downmix preset definitions from this project without changing the selected
+    /// preset name.
+    pub fn clear_audio_downmix_presets(&mut self) {
+        self.audio_downmix_presets = DownmixPresetLibrary::new();
     }
 
     /// Checks version, non-empty project name and template membership.

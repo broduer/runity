@@ -59,8 +59,14 @@ pub struct AudioEngine {
     pub mixer: AudioMixer,
     /// Final linear gain applied after the Master bus.
     pub master_volume: f32,
-    /// Per-speaker gains and low-frequency handling for masked mono/stereo folds.
+    /// Per-speaker gains, delays and bass management for masked downmixes and wide LFE
+    /// outputs.
     pub downmix: DownmixOptions,
+    /// Optional target WAVE speaker mask for output layouts wider than stereo. Zero means
+    /// unspecified: 6-channel output uses 5.1 (`0x3F`), 8-channel output uses 7.1 (`0x63F`),
+    /// and other wide outputs keep positional channel order. An explicitly set mask applies
+    /// only when valid for the output channel count.
+    channel_mask: u32,
     buffer: Vec<f32>,
     /// Active one-shot voices; finished voices are removed as they are mixed.
     pub one_shots: Vec<OneShot>,
@@ -94,6 +100,7 @@ impl AudioEngine {
             mixer: AudioMixer::new(),
             master_volume: 1.0,
             downmix: DownmixOptions::default(),
+            channel_mask: 0,
             buffer: Vec::new(),
             one_shots: Vec::new(),
             filter_state: MixerRuntime::default(),
@@ -117,6 +124,54 @@ impl AudioEngine {
     pub fn with_channels(mut self, channels: u16) -> Self {
         self.channels = channels.clamp(1, 8);
         self
+    }
+
+    /// Sets the target WAVE speaker mask used for output layouts wider than stereo and
+    /// returns the engine.
+    ///
+    /// With a valid mask that includes the low-frequency lane (bit `3`), wide output runs the
+    /// shared wide LFE processor: matching source speakers map to their target lanes and the
+    /// processed low-frequency path goes to the target low-frequency lane. Six-channel output
+    /// with no mask defaults to 5.1 (`0x3F`) and eight-channel output defaults to 7.1 (`0x63F`).
+    /// A non-zero mask that is invalid for the output channel count disables wide LFE
+    /// processing.
+    pub fn with_channel_mask(mut self, mask: u32) -> Self {
+        self.channel_mask = mask;
+        self
+    }
+
+    /// Replaces the target WAVE speaker mask for output layouts wider than stereo.
+    pub fn set_channel_mask(&mut self, mask: u32) {
+        self.channel_mask = mask;
+    }
+
+    /// Returns the active WAVE speaker mask for output layouts wider than stereo.
+    ///
+    /// This is the explicit mask when valid for the output channel count, or the default 5.1
+    /// (`0x3F`) / 7.1 (`0x63F`) mask for 6 / 8 output channels. Returns `None` for mono/stereo
+    /// output, other channel counts without an explicit mask, or an invalid non-zero mask.
+    pub fn channel_mask(&self) -> Option<u32> {
+        let out_channels = self.channels.clamp(1, 8) as usize;
+        let mask = self.effective_output_mask(out_channels);
+        (mask != 0).then_some(mask)
+    }
+
+    fn effective_output_mask(&self, channels: usize) -> u32 {
+        if channels <= 2 {
+            return 0;
+        }
+        if self.channel_mask != 0 {
+            return if ::audio::is_valid_channel_mask(self.channel_mask, channels as u16) {
+                self.channel_mask
+            } else {
+                0
+            };
+        }
+        match channels {
+            6 => 0x3F,
+            8 => 0x63F,
+            _ => 0,
+        }
     }
 
     /// Sets the downmix options used for masked multichannel folds and returns the engine.
@@ -348,6 +403,7 @@ impl AudioEngine {
         }
         let sr = self.sample_rate.max(1);
         let out_channels = self.channels.clamp(1, 8) as usize;
+        let out_mask = self.effective_output_mask(out_channels);
         let frames = ((dt as f64 * sr as f64).round() as usize).min(sr as usize * 30);
         if frames == 0 {
             return 0;
@@ -461,6 +517,7 @@ impl AudioEngine {
                 frames,
                 sr,
                 out_channels,
+                out_mask,
                 listener,
                 buf,
                 &mut voice_state,
@@ -514,6 +571,7 @@ impl AudioEngine {
                 frames,
                 sr,
                 out_channels,
+                out_mask,
                 listener,
                 buf,
                 &mut voice_state,
@@ -590,6 +648,7 @@ impl AudioEngine {
             mixer: self.mixer.clone(),
             master_volume: self.master_volume,
             downmix: self.downmix,
+            channel_mask: self.channel_mask,
             buffer: Vec::new(),
             one_shots: self.one_shots.clone(),
             filter_state: MixerRuntime::default(),
@@ -642,7 +701,13 @@ impl AudioEngine {
             out.extend_from_slice(&buf);
             remaining = remaining.saturating_sub(chunk);
         }
-        Ok(AudioClip::new("OfflineRender", sr, offline.channels, out))
+        let rendered = AudioClip::new("OfflineRender", sr, offline.channels, out);
+        let mask = offline.effective_output_mask(offline.channels.clamp(1, 8) as usize);
+        Ok(if mask != 0 {
+            rendered.with_channel_mask(mask)
+        } else {
+            rendered
+        })
     }
 
     /// Renders `duration` seconds of the scene to a 16-bit WAV file.

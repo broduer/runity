@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{DownmixOptions, DownmixPresetLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 
 use super::{Component, Entity, GameObject, Prefab};
@@ -25,6 +26,11 @@ pub struct Scene {
     /// Optional name of the audio downmix preset selected for this scene.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_downmix_preset: Option<String>,
+    /// Named downmix preset definitions saved with this scene. Empty in older scene files,
+    /// which stored only `audio_downmix_preset` and resolve that name against the engine
+    /// library.
+    #[serde(default, skip_serializing_if = "DownmixPresetLibrary::is_empty")]
+    pub audio_downmix_presets: DownmixPresetLibrary,
     next_id: Entity,
 }
 
@@ -42,6 +48,7 @@ impl Scene {
             objects: BTreeMap::new(),
             roots: Vec::new(),
             audio_downmix_preset: None,
+            audio_downmix_presets: DownmixPresetLibrary::new(),
             next_id: 1,
         }
     }
@@ -787,6 +794,32 @@ impl Scene {
     /// Returns the scene's named audio downmix preset, if one is set.
     pub fn audio_downmix_preset(&self) -> Option<&str> {
         self.audio_downmix_preset.as_deref()
+    }
+
+    /// Returns the downmix preset definitions stored with this scene.
+    pub fn audio_downmix_presets(&self) -> &DownmixPresetLibrary {
+        &self.audio_downmix_presets
+    }
+
+    /// Replaces the downmix preset definitions stored with this scene.
+    pub fn set_audio_downmix_presets(&mut self, presets: DownmixPresetLibrary) {
+        self.audio_downmix_presets = presets;
+    }
+
+    /// Adds or replaces a named downmix preset definition in this scene and returns the
+    /// previous options, if any. Options are sanitized before storing.
+    pub fn define_audio_downmix_preset(
+        &mut self,
+        name: impl Into<String>,
+        options: DownmixOptions,
+    ) -> Option<DownmixOptions> {
+        self.audio_downmix_presets.insert(name, options)
+    }
+
+    /// Removes all downmix preset definitions from this scene without changing the selected
+    /// preset name.
+    pub fn clear_audio_downmix_presets(&mut self) {
+        self.audio_downmix_presets = DownmixPresetLibrary::new();
     }
 
     /// Serializes the scene to pretty-printed JSON. Errors are returned as strings.

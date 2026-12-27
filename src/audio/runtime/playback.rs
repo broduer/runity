@@ -33,14 +33,22 @@ struct PlaybackKey {
     probe: [u32; 3],
     output_rate: u32,
     output_channels: u16,
+    output_mask: u32,
 }
 
-/// Persisted low-frequency filter and delay state for one rendered clip voice.
+/// Processor kind kept for one rendered clip voice: mono/stereo fold or wide LFE bus.
+#[derive(Clone, Debug)]
+pub(crate) enum DownmixProcessorState {
+    Narrow(::audio::DownmixProcessor),
+    Wide(::audio::WideDownmixProcessor),
+}
+
+/// Persisted filter and delay state for one rendered clip voice.
 #[derive(Clone, Debug)]
 pub(crate) struct DownmixVoiceState {
     key: PlaybackKey,
     expected_time: f32,
-    processor: ::audio::DownmixProcessor,
+    processor: DownmixProcessorState,
 }
 
 fn time_matches(expected: f32, actual: f32) -> bool {
@@ -72,12 +80,15 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
 /// Mono and stereo output fold source channels through the shared
 /// [`DownmixProcessor`](::audio::DownmixProcessor) built from the clip's channel mask, sample
 /// rate and options, matching the core mixer including low-frequency filter and delay state.
-/// The caller keeps the returned state per voice and passes it back on the next call; media,
-/// options, output format or a playback time that does not match the expected position resets
-/// the state. Wider output formats keep the clip's speaker order and ignore fold options,
-/// clamping extra output channels to the last source channel. Source positions interpolate
-/// between neighboring frames, wrapping to frame zero while looping and clamping to the last
-/// frame otherwise, which matches the core mixer at fractional playback rates.
+/// Wider output with a valid target mask containing the low-frequency lane runs the shared
+/// [`WideDownmixProcessor`](::audio::WideDownmixProcessor): matching source speakers go to their
+/// target lanes and the processed low-frequency path goes to the target low-frequency lane.
+/// Other wider outputs keep the clip's speaker order and ignore fold options, clamping extra
+/// output channels to the last source channel. The caller keeps the returned state per voice
+/// and passes it back on the next call; media, options, output format, target mask or a
+/// playback time that does not match the expected position resets the state. Source positions
+/// interpolate between neighboring frames, wrapping to frame zero while looping and clamping to
+/// the last frame otherwise, which matches the core mixer at fractional playback rates.
 pub(super) fn render_clip_into(
     clip: &AudioClip,
     start_time: f32,
@@ -85,6 +96,7 @@ pub(super) fn render_clip_into(
     frames: usize,
     sample_rate: u32,
     out_channels: usize,
+    out_channel_mask: u32,
     listener: Option<ListenerInfo>,
     buffer: &mut [f32],
     state: &mut Option<DownmixVoiceState>,
@@ -128,6 +140,11 @@ pub(super) fn render_clip_into(
     let src_rate = clip.sample_rate as f64;
     let frames_f = src_frames as f64;
     let step = pitch as f64 * src_rate / sr as f64;
+    let target_mask = if out_channels > 2 {
+        out_channel_mask
+    } else {
+        0
+    };
     let state_key = PlaybackKey {
         frames: src_frames,
         sample_rate: clip.sample_rate,
@@ -136,33 +153,69 @@ pub(super) fn render_clip_into(
         probe: clip_probe(clip),
         output_rate: sample_rate.max(1),
         output_channels: out_channels as u16,
+        output_mask: target_mask,
     };
     let mut processor = if out_channels <= 2 {
         let reusable = state.take().filter(|existing| {
             existing.key == state_key
                 && time_matches(existing.expected_time, start)
-                && existing.processor.matches(
-                    clip.channel_mask,
-                    src_channels,
-                    sample_rate.max(1),
-                    params.downmix,
-                )
+                && match &existing.processor {
+                    DownmixProcessorState::Narrow(processor) => processor.matches(
+                        clip.channel_mask,
+                        src_channels,
+                        sample_rate.max(1),
+                        params.downmix,
+                    ),
+                    DownmixProcessorState::Wide(_) => false,
+                }
         });
-        Some(match reusable {
-            Some(existing) => existing.processor,
+        let narrow = match reusable {
+            Some(existing) => match existing.processor {
+                DownmixProcessorState::Narrow(processor) => processor,
+                DownmixProcessorState::Wide(_) => unreachable!("narrow reuse checked above"),
+            },
             None => ::audio::DownmixProcessor::new(
                 clip.channel_mask,
                 src_channels,
                 sample_rate.max(1),
                 params.downmix,
             ),
-        })
+        };
+        Some(DownmixProcessorState::Narrow(narrow))
     } else {
-        *state = None;
-        None
+        let reusable = state.take().filter(|existing| {
+            existing.key == state_key
+                && time_matches(existing.expected_time, start)
+                && match &existing.processor {
+                    DownmixProcessorState::Wide(processor) => processor.matches(
+                        clip.channel_mask,
+                        src_channels,
+                        target_mask,
+                        out_channels,
+                        sample_rate.max(1),
+                        params.downmix,
+                    ),
+                    DownmixProcessorState::Narrow(_) => false,
+                }
+        });
+        let wide = match reusable {
+            Some(existing) => match existing.processor {
+                DownmixProcessorState::Wide(processor) => Some(processor),
+                DownmixProcessorState::Narrow(_) => unreachable!("wide reuse checked above"),
+            },
+            None => ::audio::WideDownmixProcessor::new(
+                clip.channel_mask,
+                src_channels,
+                target_mask,
+                out_channels,
+                sample_rate.max(1),
+                params.downmix,
+            ),
+        };
+        wide.map(DownmixProcessorState::Wide)
     };
     let mut frame = vec![0.0f32; src_channels];
-    let mut folded = [0.0f32; 2];
+    let mut folded = [0.0f32; 32];
     let mut cursor = start as f64 * src_rate;
     if params.looping {
         cursor = cursor.rem_euclid(frames_f);
@@ -189,7 +242,14 @@ pub(super) fn render_clip_into(
         }
         let base = n * out_channels;
         if let Some(proc) = processor.as_mut() {
-            proc.fold_frame(&frame, out_channels, &mut folded);
+            match proc {
+                DownmixProcessorState::Narrow(processor) => {
+                    processor.fold_frame(&frame, out_channels, &mut folded);
+                }
+                DownmixProcessorState::Wide(processor) => {
+                    processor.fold_frame(&frame, &mut folded);
+                }
+            }
         }
         let folding = processor.is_some();
         for ch in 0..out_channels {
@@ -202,7 +262,7 @@ pub(super) fn render_clip_into(
                 continue;
             }
             let sample = if folding {
-                folded[ch.min(1)]
+                folded[ch]
             } else if src_channels == 1 {
                 frame[0]
             } else {
@@ -221,7 +281,7 @@ pub(super) fn render_clip_into(
     } else {
         new_time
     };
-    if !finished && out_channels <= 2 {
+    if !finished {
         if let Some(processor) = processor.take() {
             *state = Some(DownmixVoiceState {
                 key: state_key,

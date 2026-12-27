@@ -1887,13 +1887,15 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     assert_eq!(one_shot.mix(&mut empty, 1.0 / 8_000.0), 1);
     assert_samples(&one_shot.take_buffer(), &[left, right]);
 
-    // Output wider than stereo keeps speaker order and ignores fold options.
+    // Six-channel output defaults to 5.1: wide bass management applies the center gain to
+    // its lane, keeps the dedicated LFE lane, and ignores the stereo lfe_gain mix-in level.
     let mut wide = AudioEngine::new(8_000)
         .with_channels(6)
         .with_downmix_options(options);
+    assert_eq!(wide.channel_mask(), Some(0x3F));
     wide.play_one_shot(clip, 1.0, 1.0);
     assert_eq!(wide.mix(&mut empty, 1.0 / 8_000.0), 1);
-    assert_samples(&wide.take_buffer(), &[0.1, 0.2, 0.3, 0.9, 0.4, 0.5]);
+    assert_samples(&wide.take_buffer(), &[0.1, 0.2, 0.15, 0.9, 0.4, 0.5]);
 }
 
 #[test]
@@ -1993,10 +1995,11 @@ fn bass_management_options() -> DownmixOptions {
         .with_center_gain(0.5)
         .with_surround_gain(0.5)
         .with_lfe_crossover_hz(200.0)
-        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
         .with_lfe_delay_ms(2.0)
         .with_bass_redirect(180.0, 0.6)
         .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_back_highpass(220.0, CrossoverFilter::LinkwitzRiley4)
         .with_speaker_delay_ms(0, 1.0)
         .with_speaker_delay_ms(4, 1.0)
         .with_speaker_delay_ms(3, 1.0)
@@ -2112,4 +2115,96 @@ fn bass_management_stop_restart_and_long_offline_renders_match_backends() {
         .samples
         .iter()
         .any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
+fn builtin_engine_wide_lfe_bus_applies_bass_management_and_matches_clip_bounce() {
+    let mut samples = Vec::new();
+    for (tone, lfe) in [(0.1f32, 0.8f32), (0.2, 0.0), (0.3, 0.6), (0.4, 0.0)] {
+        samples.extend_from_slice(&[tone, tone * 0.5, tone * 0.25, lfe, tone * 0.75, tone]);
+    }
+    let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.4)
+        .with_lfe_crossover_hz(220.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_hz(180.0)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_gain(0.6)
+        .with_surround_highpass(140.0, CrossoverFilter::LinkwitzRiley4)
+        .with_speaker_highpass_hz(0, Some(0.0))
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(4, 1.0)
+        .with_lfe_delay_ms(1.0);
+
+    for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
+        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let mut scene = Scene::new("wide-bass");
+        let entity = scene.create_game_object("Surround");
+        scene
+            .get_mut(entity)
+            .unwrap()
+            .add(AudioSource::new(clip.clone()));
+        let dt = 2.0 / 1_000.0;
+        let mut builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_downmix_options(options);
+        assert_eq!(builtin.channel_mask(), Some(mask));
+        assert_eq!(builtin.mix(&mut scene, dt), 2);
+        let mut output = builtin.take_buffer();
+        assert_eq!(builtin.mix(&mut scene, dt), 2);
+        output.extend_from_slice(&builtin.take_buffer());
+        assert_eq!(output.len(), expected.samples.len());
+        for (actual, want) in output.iter().zip(&expected.samples) {
+            assert!(
+                approx(*actual, *want),
+                "wide built-in {channels}ch: {actual} vs {want}"
+            );
+        }
+        let offline = builtin.render_to_buffer(&scene, 4.0 / 1_000.0).unwrap();
+        assert_eq!(offline.channels, channels);
+        assert_eq!(offline.channel_mask, mask);
+        assert_eq!(offline.samples.len(), expected.samples.len());
+        for (actual, want) in offline.samples.iter().zip(&expected.samples) {
+            assert!(
+                approx(*actual, *want),
+                "wide offline {channels}ch: {actual} vs {want}"
+            );
+        }
+    }
+
+    // Explicit masks override defaults, and an invalid explicit mask disables wide handling.
+    let mut explicit_71 = AudioEngine::new(1_000)
+        .with_channels(8)
+        .with_channel_mask(0x63F);
+    assert_eq!(explicit_71.channel_mask(), Some(0x63F));
+    assert_eq!(
+        AudioEngine::new(1_000)
+            .with_channels(8)
+            .with_channel_mask(0x3F)
+            .channel_mask(),
+        None
+    );
+    assert_eq!(
+        AudioEngine::new(1_000)
+            .with_channels(6)
+            .with_channel_mask(0x63F)
+            .channel_mask(),
+        None
+    );
+
+    // One-shots use the same wide LFE bus and keep state across mix calls.
+    explicit_71.set_downmix_options(options);
+    let expected = clip.downmix_to_with_options(8, 0x63F, options);
+    explicit_71.play_one_shot(clip, 1.0, 1.0);
+    let mut empty = Scene::new("wide-shot");
+    let mut shot_out = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(explicit_71.mix(&mut empty, 2.0 / 1_000.0), 2);
+        shot_out.extend_from_slice(&explicit_71.take_buffer());
+    }
+    assert_eq!(shot_out.len(), expected.samples.len());
+    for (actual, want) in shot_out.iter().zip(&expected.samples) {
+        assert!(approx(*actual, *want), "wide one-shot {actual} vs {want}");
+    }
 }
