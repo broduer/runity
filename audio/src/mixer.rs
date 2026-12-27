@@ -1,5 +1,5 @@
-//! Offline mixer that sums playing sources into one clipped buffer, with optional spatial
-//! attenuation and stereo panning.
+//! Offline mixer that sums playing sources into one clipped buffer for mono, stereo and wide
+//! output, with optional spatial attenuation and lane-aware panning.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,11 +34,14 @@ use crate::stream::WavStream;
 /// and missing tagged voices reset their state. Sources can hold either an in-memory clip or a
 /// [`WavStream`]; streaming sources decode only the frames the mixer requests.
 ///
-/// [`AudioMixer::mix_with_listener`] adds spatial attenuation and stereo panning for sources
-/// with a position and a non-zero `spatial_blend`: attenuation falls linearly from full volume
-/// at `min_distance` to silence at `max_distance`, stereo panning moves gain toward the side
+/// [`AudioMixer::mix_with_listener`] adds spatial attenuation and lane-aware panning for
+/// sources with a position and a non-zero `spatial_blend`: attenuation falls linearly from full
+/// volume at `min_distance` to silence at `max_distance`, panning moves gain toward the side
 /// of the listener's right axis where the source lies, and `spatial_blend` mixes the 2D and
-/// spatial results. Mono output applies attenuation without panning. [`AudioMixer::mix`]
+/// spatial results. Mono output applies attenuation without panning. Wide masked output uses a
+/// per-lane gain table: left-side speakers use the left gain, right-side speakers use the right
+/// gain, center and low-frequency speakers use the center gain, and unmasked or invalid-mask
+/// wide output falls back to lane 0 left, lane 1 right and the rest center. [`AudioMixer::mix`]
 /// mixes without a listener, so every source keeps full volume and center pan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioMixer {

@@ -196,8 +196,9 @@ fn sanitize_matrix_gain(gain: f32) -> f32 {
 /// the plain fold: category gains `1.0`, all speaker trims `1.0`, low-frequency channels
 /// omitted (`lfe_gain` is `0.0`), filters bypassed, no delays and bass redirection off. Options
 /// apply to masked folds and to wide targets whose valid mask includes a low-frequency lane;
-/// positional folds for clips without a valid mask ignore them. A `channel_matrix` overrides
-/// routing, gains and bass management with explicit source-to-lane gains. `DownmixPlan::sample` is
+/// positional folds for clips without a valid mask ignore them unless a `channel_matrix` is set.
+/// A `channel_matrix` overrides routing, gains and bass management with explicit source-to-lane
+/// gains for mono, stereo and wide targets. `DownmixPlan::sample` is
 /// stateless and applies only gains and the low-frequency level; use [`DownmixProcessor`] for
 /// stereo or mono folds and [`WideDownmixProcessor`] for wide targets to run the time-domain
 /// controls: per-speaker delays and high-pass overrides, bass redirection (including the
@@ -641,8 +642,12 @@ pub(crate) fn speaker_side(bit: u32) -> Option<SpeakerSide> {
 /// falls back to the overall average. A
 /// layout with only low-frequency channels keeps its average so it does not fall silent. With
 /// an unspecified or invalid mask, or a channel count above 32, the plan folds positionally and
-/// ignores the options: all channels average for mono output, and even channels feed the left
-/// output while odd channels feed the right output.
+/// ignores the non-matrix options: all channels average for mono output, and even channels feed
+/// the left output while odd channels feed the right output. When `channel_matrix` is set,
+/// `sample` bypasses mask routing and positional folding and returns the matrix row for the
+/// requested output lane (row `0` for mono output, otherwise `output_channel` clamped below
+/// `output_channels`), reading the available frame channels up to 32 regardless of frame
+/// length.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DownmixPlan {
     sides: [SpeakerSide; MAX_DOWNMIX_CHANNELS],
@@ -703,7 +708,7 @@ impl DownmixPlan {
     /// Returns `true` when the plan routes channels by speaker mask.
     ///
     /// A `false` result means [`DownmixPlan::sample`] folds by channel position and ignores
-    /// the downmix options.
+    /// the downmix options, except for a configured `channel_matrix`, which always applies.
     pub fn is_masked(&self) -> bool {
         self.masked
     }
@@ -721,11 +726,18 @@ impl DownmixPlan {
     ///
     /// `output_channels` of `1` produces mono output; `2` or more uses the stereo left mix for
     /// channel `0` and the stereo right mix for any other channel index. A frame whose length
-    /// differs from the planned channel count falls back to positional folding. Empty frames
-    /// return `0.0`.
+    /// differs from the planned channel count falls back to positional folding. When
+    /// `channel_matrix` is set, the matrix row for the output lane applies instead: row `0`
+    /// for mono, otherwise `output_channel` clamped below `output_channels`, without frame
+    /// length checks. Empty frames return `0.0`.
     pub fn sample(&self, frame: &[f32], output_channel: usize, output_channels: usize) -> f32 {
         if let Some(matrix) = self.options.channel_matrix.as_ref() {
-            return matrix.mix_row(frame, output_channel);
+            let row = if output_channels <= 1 {
+                0
+            } else {
+                output_channel.min(output_channels - 1)
+            };
+            return matrix.mix_row(frame, row);
         }
         if frame.is_empty() {
             return 0.0;
@@ -790,8 +802,9 @@ impl DownmixPlan {
 /// `Q = 1 / sqrt(2)` (24 dB per octave, -6 dB at cutoff). Cutoffs at or above half the sample
 /// rate bypass the filter. Delays round to the nearest frame and start silent; filters and
 /// delays start silent too. Call [`DownmixProcessor::reset`] to clear every filter and delay
-/// state. Positional folds (unspecified or invalid masks) ignore options and do not use the
-/// time state. A layout with only low-frequency channels returns the processed low-frequency
+/// state. Positional folds (unspecified or invalid masks) ignore non-matrix options and do not
+/// use the time state; a `channel_matrix` overrides routing and time controls for every target
+/// layout. A layout with only low-frequency channels returns the processed low-frequency
 /// average (ignoring `lfe_gain`), so a positive delay can produce leading silence but the
 /// layout does not mix away.
 #[derive(Clone, Debug, PartialEq)]
@@ -844,8 +857,9 @@ impl DownmixProcessor {
     /// stereo left mix to channel `0` and the stereo right mix to channel `1` and any higher
     /// index. Writes at most `output_channels.min(output.len())` entries. A frame whose length
     /// differs from the planned channel count, or a positional plan, uses positional folding
-    /// and ignores options and time state. Call once per frame to keep filter and delay
-    /// history.
+    /// and ignores non-matrix options and time state. A configured `channel_matrix` writes the
+    /// matrix row for each output lane directly and ignores time state and frame length. Call
+    /// once per frame to keep filter and delay history.
     pub fn fold_frame(&mut self, frame: &[f32], output_channels: usize, output: &mut [f32]) {
         let count = output_channels.min(output.len());
         if count == 0 {
@@ -918,8 +932,10 @@ impl DownmixProcessor {
 /// high-passed) source speaker multiplied by its category gain and per-speaker bit trim. The
 /// target low-frequency lane receives the processed low-frequency path (source LFE average plus
 /// redirected bass, after the LFE crossover and LFE delay) and does not apply `lfe_gain`;
-/// `lfe_gain` is the mono/stereo mix-in level. Target layouts without a low-frequency lane,
-/// invalid masks, unmasked sources and positional layouts are not handled by this processor.
+/// `lfe_gain` is the mono/stereo mix-in level. Without a `channel_matrix`, target layouts
+/// without a low-frequency lane, invalid masks, unmasked sources and positional layouts are not
+/// handled by this processor; with a matrix, its rows route every source channel to output
+/// lanes directly for any valid layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WideDownmixProcessor {
     state: DownmixState,
@@ -1028,8 +1044,9 @@ impl WideDownmixProcessor {
     /// Processes one interleaved source frame and writes target lanes into `output`.
     ///
     /// The first `target_channels.min(output.len())` lanes are zeroed and then written; lanes
-    /// missing from the target layout or `output` are skipped. A frame whose length differs
-    /// from the source channel count writes silence without changing the time state.
+    /// missing from the target layout or `output` are skipped. A `channel_matrix` writes matrix
+    /// rows for those lanes directly. Otherwise, a frame whose length differs from the source
+    /// channel count writes silence without changing the time state.
     pub fn fold_frame(&mut self, frame: &[f32], output: &mut [f32]) {
         let count = self.target_channels.min(output.len());
         if count == 0 {
@@ -1111,6 +1128,21 @@ impl DownmixState {
         let sample_rate = sample_rate.max(1);
         let plan = DownmixPlan::with_options(channel_mask, channels, options);
         let options = plan.options_ref().clone();
+        if options.channel_matrix.is_some() {
+            return Self {
+                plan,
+                source_mask: channel_mask,
+                source_channels: channels,
+                sample_rate,
+                lfe_filter: CrossoverState::new(CrossoverFilter::OnePole, 0.0, 1.0),
+                bass_filters: Vec::new(),
+                redirect_enabled: false,
+                redirected_count: 0,
+                lfe_delay: DelayLine::new(0),
+                speaker_delays: Vec::new(),
+                delayed: Vec::new(),
+            };
+        }
         let masked = plan.is_masked();
         let rate = sample_rate as f64;
         let has_non_lfe =

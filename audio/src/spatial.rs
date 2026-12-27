@@ -1,5 +1,6 @@
 //! Spatial listener settings and gain math for the offline mixer.
 
+use crate::mask::{speaker_side, SpeakerSide};
 use crate::source::normalize_spatial;
 
 /// Listener position and facing used for spatial mixing.
@@ -138,9 +139,9 @@ pub fn spatial_lane_gains(
                 continue;
             }
             if lane < gains.len() {
-                gains[lane] = match bit {
-                    0 | 4 | 6 | 9 | 12 | 15 => left_gain,
-                    1 | 5 | 7 | 10 | 14 | 17 => right_gain,
+                gains[lane] = match speaker_side(bit) {
+                    Some(SpeakerSide::Left) => left_gain,
+                    Some(SpeakerSide::Right) => right_gain,
                     _ => center_gain,
                 };
             }

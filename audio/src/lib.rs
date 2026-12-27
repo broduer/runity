@@ -4,8 +4,9 @@
 //! speaker-mask metadata, a progressive [`WavStream`] WAV handle that decodes frames on
 //! demand, an [`AudioSource`] component, an
 //! [`AudioEngine`] trait with a device-free [`NullAudioEngine`], and an offline [`AudioMixer`]
-//! that sums playing sources into one clipped output buffer, including spatial attenuation and
-//! stereo panning against an optional [`SpatialListener`].
+//! that sums playing sources into one clipped output buffer for mono, stereo and wide 5.1/7.1
+//! output, including spatial attenuation and lane-aware panning against an optional
+//! [`SpatialListener`].
 //!
 //! ```
 //! use audio::{AudioClip, AudioEngine, AudioMixer, AudioSource, NullAudioEngine};

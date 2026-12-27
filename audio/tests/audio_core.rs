@@ -3241,7 +3241,15 @@ fn channel_matrix_routes_overrides_and_serializes() {
     let plan = DownmixPlan::with_options(0x3F, 6, options);
     assert!((plan.sample(&frame, 0, 2) - expected_left).abs() < 1e-6);
     assert!((plan.sample(&frame, 1, 2) - expected_right).abs() < 1e-6);
+    // Mono output always uses matrix row 0, and rows clamp below the output channel count.
     assert!((plan.sample(&frame, 0, 1) - expected_left).abs() < 1e-6);
+    assert!((plan.sample(&frame, 1, 1) - expected_left).abs() < 1e-6);
+    let wide_plan = DownmixPlan::with_options(0x3F, 6, options);
+    assert!((wide_plan.sample(&frame, 0, 4) - expected_left).abs() < 1e-6);
+    assert!((wide_plan.sample(&frame, 1, 4) - expected_right).abs() < 1e-6);
+    // A mismatched frame length still uses matrix rows instead of positional folding.
+    assert!((plan.sample(&frame[..2], 0, 2) - 0.5 * 0.25).abs() < 1e-6);
+    assert_eq!(plan.sample(&frame, 9, 2), plan.sample(&frame, 1, 2));
 
     // The matrix also applies to unmasked positional sources and to wide targets, including
     // targets without an LFE lane and zero target masks.

@@ -267,8 +267,9 @@ impl AudioClip {
     /// Routing and validation match [`AudioClip::downmix_to`]; the options, including
     /// per-speaker trims, delays, high-pass crossovers, bass redirection, crossover shapes and
     /// the low-frequency crossover and delay, apply to masked mono and stereo folds and to
-    /// wider targets with a low-frequency lane. Other wider targets and positional folds ignore
-    /// the options.
+    /// wider targets with a low-frequency lane. Without a `channel_matrix`, other wider targets
+    /// and positional folds ignore the options; a matrix routes every target layout directly and
+    /// bypasses automatic routing and bass management.
     pub fn downmix_to_with_options(
         &self,
         channels: u16,
