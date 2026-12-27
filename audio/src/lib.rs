@@ -37,7 +37,7 @@ pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mask::{
     is_valid_channel_mask, speaker_lane_map, CrossoverFilter, DownmixOptions, DownmixPlan,
-    DownmixProcessor,
+    DownmixProcessor, WideDownmixProcessor,
 };
 pub use mixer::{mix_sources, AudioMixer};
 pub use preset::{DownmixPreset, DownmixPresetLibrary, DOWNMIX_PRESET_VERSION};

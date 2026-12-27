@@ -4,7 +4,8 @@ use audio::{
     decode_wav, encode_wav, encode_wav_with, load_wav, mix_sources, speaker_lane_map, write_wav,
     write_wav_with, AudioClip, AudioEngine, AudioMixer, AudioSource, ClipHandle, CrossoverFilter,
     DownmixOptions, DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor,
-    NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream, DOWNMIX_PRESET_VERSION,
+    NullAudioEngine, PlayState, SpatialListener, WavEncoding, WavStream, WideDownmixProcessor,
+    DOWNMIX_PRESET_VERSION,
 };
 
 fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -2548,7 +2549,11 @@ fn linkwitz_riley_lfe_crossover_math_bypass_and_reset() {
     assert!((redirected.sample(0, 1) - low / 2.0).abs() < 1e-6);
 
     // A cutoff at half the sample rate bypasses either filter shape.
-    for filter in [CrossoverFilter::OnePole, CrossoverFilter::LinkwitzRiley2] {
+    for filter in [
+        CrossoverFilter::OnePole,
+        CrossoverFilter::LinkwitzRiley2,
+        CrossoverFilter::LinkwitzRiley4,
+    ] {
         let bypass = clip.to_stereo_with_options(
             options
                 .with_lfe_crossover_hz(rate as f32 * 0.5)
@@ -2754,6 +2759,19 @@ fn downmix_presets_round_trip_save_load_and_validate() {
     assert!(json.contains(&format!("\"version\": {DOWNMIX_PRESET_VERSION}")));
     assert!(json.contains("linkwitz_riley_2"));
     assert_eq!(DownmixPresetLibrary::from_json(&json).unwrap(), library);
+    let plain_json = serde_json::to_string(&library).unwrap();
+    assert!(plain_json.starts_with('['));
+    assert_eq!(
+        serde_json::from_str::<DownmixPresetLibrary>(&plain_json).unwrap(),
+        library
+    );
+    assert!(serde_json::from_str::<DownmixPresetLibrary>(
+        r#"[{"name":"A","options":{}},{"name":" A ","options":{}}]"#
+    )
+    .is_err());
+    assert!(
+        serde_json::from_str::<DownmixPresetLibrary>(r#"[{"name":"  ","options":{}}]"#).is_err()
+    );
 
     // Older option JSON without the new fields loads with defaults, and names are trimmed.
     let legacy = DownmixPresetLibrary::from_json(
@@ -2775,6 +2793,8 @@ fn downmix_presets_round_trip_save_load_and_validate() {
         CrossoverFilter::OnePole
     );
     assert!(legacy_options.bass_redirect_highpass);
+    assert_eq!(legacy_options.speaker_highpass_hz, [None; 18]);
+    assert_eq!(legacy_options.speaker_highpass_filter, [None; 18]);
     assert_eq!(legacy_options.speaker_delays_ms, [0.0; 18]);
 
     let full = DownmixOptions::new()
@@ -2861,4 +2881,312 @@ fn delay_lines_share_a_bounded_memory_budget_at_high_sample_rates() {
     full.reset();
     full.fold_frame(&[1.0; 18], 2, &mut full_out);
     assert_eq!(full_out, [0.0, 0.0]);
+}
+
+#[test]
+fn linkwitz_riley4_and_per_speaker_highpass_choices_work() {
+    let rate = 4_000u32;
+    let cutoff = 250.0f32;
+    let omega = std::f64::consts::TAU * cutoff as f64 / rate as f64;
+    let cos = omega.cos();
+    let sin = omega.sin();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let alpha_bq = sin / (2.0 * q);
+    let a0 = 1.0 + alpha_bq;
+    let lp_b0 = ((1.0 - cos) * 0.5 / a0) as f32;
+    let hp_b0 = ((1.0 + cos) * 0.5 / a0) as f32;
+    let first_low = lp_b0 * lp_b0;
+    let first_high = hp_b0 * hp_b0;
+
+    // LFE-only LR4 crossover: first frame is two cascaded Butterworth low-pass sections.
+    let lfe_clip = AudioClip::new(vec![1.0], rate, 1).with_channel_mask(0x8);
+    let lfe_options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_lfe_crossover_hz(cutoff)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4);
+    let lfe_lr4 = lfe_clip.to_stereo_with_options(lfe_options);
+    assert!((lfe_lr4.sample(0, 0) - first_low).abs() < 1e-6);
+    assert!((lfe_lr4.sample(0, 1) - first_low).abs() < 1e-6);
+
+    // LR4 bass redirection uses cascaded Butterworth high-pass sections for the mains.
+    let stereo = AudioClip::new(vec![0.5, 0.0], rate, 2).with_channel_mask(0x3);
+    let split_options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_bass_redirect_hz(cutoff)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4);
+    let lr4 = stereo.to_stereo_with_options(split_options);
+    let low = first_low * 0.5;
+    let high = first_high * 0.5;
+    assert!((lr4.sample(0, 0) - (high + low / 2.0)).abs() < 1e-6);
+    assert!((lr4.sample(0, 1) - low / 2.0).abs() < 1e-6);
+
+    // LR4 bypasses at half the sample rate and reset restores the first-frame response.
+    let bypass = lfe_clip.to_stereo_with_options(
+        lfe_options
+            .with_lfe_crossover_hz(rate as f32 * 0.5)
+            .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4),
+    );
+    assert!((bypass.sample(0, 0) - 1.0).abs() < 1e-6);
+    assert_eq!(bypass.sample(0, 1), 1.0);
+    let mut processor = DownmixProcessor::new(0x3, 2, rate, split_options);
+    let mut out = [0.0f32; 2];
+    processor.fold_frame(&[0.5, 0.0], 2, &mut out);
+    processor.reset();
+    processor.fold_frame(&[0.5, 0.0], 2, &mut out);
+    assert!((out[0] - lr4.sample(0, 0)).abs() < 1e-6);
+    assert!((out[1] - lr4.sample(0, 1)).abs() < 1e-6);
+
+    // LR4 reaches unity at DC for low-pass and drives the complementary high-pass to zero.
+    let dc_samples: Vec<f32> = (0..rate as usize).flat_map(|_| [1.0f32, 0.0]).collect();
+    let dc = AudioClip::new(dc_samples, rate, 2).with_channel_mask(0x3);
+    let steady = dc.to_stereo_with_options(
+        DownmixOptions::new()
+            .with_lfe_gain(1.0)
+            .with_bass_redirect_hz(cutoff)
+            .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4),
+    );
+    let last = steady.frames() - 1;
+    assert!((steady.sample(last, 0) - 0.5).abs() < 1e-2);
+    assert!((steady.sample(last, 1) - 0.5).abs() < 1e-2);
+
+    // Per-speaker and group builders populate the 18-bit crossover tables.
+    let grouped = DownmixOptions::new()
+        .with_bass_redirect_hz(250.0)
+        .with_front_highpass(80.0, CrossoverFilter::LinkwitzRiley2)
+        .with_center_highpass(120.0, CrossoverFilter::LinkwitzRiley4)
+        .with_side_highpass(100.0, CrossoverFilter::OnePole)
+        .with_back_highpass(90.0, CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_highpass(1, 60.0, CrossoverFilter::LinkwitzRiley4);
+    assert_eq!(grouped.speaker_highpass_hz[0], Some(80.0));
+    assert_eq!(
+        grouped.speaker_highpass_filter[0],
+        Some(CrossoverFilter::LinkwitzRiley2)
+    );
+    assert_eq!(grouped.speaker_highpass_hz[1], Some(60.0));
+    assert_eq!(
+        grouped.speaker_highpass_filter[1],
+        Some(CrossoverFilter::LinkwitzRiley4)
+    );
+    assert_eq!(grouped.speaker_highpass_hz[2], Some(120.0));
+    assert_eq!(
+        grouped.speaker_highpass_filter[2],
+        Some(CrossoverFilter::LinkwitzRiley4)
+    );
+    assert_eq!(grouped.speaker_highpass_hz[3], None);
+    assert_eq!(grouped.speaker_highpass_filter[3], None);
+    for bit in [4, 5, 8, 15, 16, 17] {
+        assert_eq!(grouped.speaker_highpass_hz[bit], Some(90.0), "bit {bit}");
+        assert_eq!(
+            grouped.speaker_highpass_filter[bit],
+            Some(CrossoverFilter::LinkwitzRiley2),
+            "bit {bit}"
+        );
+    }
+    for bit in [6, 7, 12, 14] {
+        assert_eq!(grouped.speaker_highpass_hz[bit], Some(80.0), "bit {bit}");
+        assert_eq!(
+            grouped.speaker_highpass_filter[bit],
+            Some(CrossoverFilter::LinkwitzRiley2),
+            "bit {bit}"
+        );
+    }
+    for bit in [9, 10] {
+        assert_eq!(grouped.speaker_highpass_hz[bit], Some(100.0), "bit {bit}");
+        assert_eq!(
+            grouped.speaker_highpass_filter[bit],
+            Some(CrossoverFilter::OnePole),
+            "bit {bit}"
+        );
+    }
+    assert_eq!(grouped.speaker_highpass_hz[11], Some(120.0));
+    assert_eq!(grouped.speaker_highpass_hz[13], Some(120.0));
+    assert_eq!(grouped.speaker_highpass_hz[12], Some(80.0));
+    assert_eq!(grouped.speaker_highpass_hz[14], Some(80.0));
+    let cleared = grouped.clone().clear_speaker_highpass(0);
+    assert_eq!(cleared.speaker_highpass_hz[0], None);
+    assert_eq!(cleared.speaker_highpass_filter[0], None);
+
+    // A Some(0.0) override disables one speaker while another speaker keeps bass management.
+    let alpha = (-std::f32::consts::TAU * cutoff / rate as f32).exp();
+    let partial = AudioClip::new(vec![0.5, 0.25], rate, 2).with_channel_mask(0x3);
+    let partial_out = partial.to_stereo_with_options(
+        DownmixOptions::new()
+            .with_lfe_gain(1.0)
+            .with_bass_redirect_hz(cutoff)
+            .with_speaker_highpass_hz(0, Some(0.0)),
+    );
+    let low_fr = (1.0 - alpha) * 0.25;
+    let high_fr = alpha * 0.25;
+    assert!((partial_out.sample(0, 0) - (0.5 + low_fr)).abs() < 1e-6);
+    assert!((partial_out.sample(0, 1) - (high_fr + low_fr)).abs() < 1e-6);
+
+    // Different active speakers use their own cutoffs and shapes; global redirection is off.
+    let per_speaker = AudioClip::new(vec![0.4, 0.6], rate, 2).with_channel_mask(0x3);
+    let alpha_fl = (-std::f32::consts::TAU * 250.0 / rate as f32).exp();
+    let alpha_fr = (-std::f32::consts::TAU * 125.0 / rate as f32).exp();
+    let mixed_out = per_speaker.to_stereo_with_options(
+        DownmixOptions::new()
+            .with_lfe_gain(1.0)
+            .with_speaker_highpass(0, 250.0, CrossoverFilter::OnePole)
+            .with_speaker_highpass(1, 125.0, CrossoverFilter::LinkwitzRiley2),
+    );
+    let low_fl = (1.0 - alpha_fl) * 0.4;
+    let high_fl = 0.4 - low_fl;
+    let low_fr = (1.0 - alpha_fr) * (1.0 - alpha_fr) * 0.6;
+    let high_fr = alpha_fr * alpha_fr * 0.6;
+    let redirect = (low_fl + low_fr) / 2.0;
+    assert!((mixed_out.sample(0, 0) - (high_fl + redirect)).abs() < 1e-5);
+    assert!((mixed_out.sample(0, 1) - (high_fr + redirect)).abs() < 1e-5);
+
+    // Sanitizing clears non-finite per-speaker cutoffs and preserves overrides and filters.
+    let dirty = DownmixOptions::new()
+        .with_speaker_highpass_hz(0, Some(f32::NAN))
+        .with_speaker_highpass_filter(1, Some(CrossoverFilter::LinkwitzRiley4));
+    let clean = dirty.sanitized();
+    assert_eq!(clean.speaker_highpass_hz[0], Some(0.0));
+    assert_eq!(clean.speaker_highpass_hz[1], None);
+    assert_eq!(
+        clean.speaker_highpass_filter[1],
+        Some(CrossoverFilter::LinkwitzRiley4)
+    );
+}
+
+#[test]
+fn wide_lfe_output_bus_applies_bass_management_and_layout_mapping() {
+    let rate = 1_000u32;
+    let frame = [0.5f32, 0.2, 0.1, 0.3, 0.4, 0.0];
+    let clip = AudioClip::new(frame.to_vec(), rate, 6).with_channel_mask(0x3F);
+
+    // Default options keep the 5.1 lanes and add silent 7.1 side lanes when widening.
+    let defaults = clip.downmix_to_with_options(6, 0x3F, DownmixOptions::default());
+    assert_eq!(
+        (defaults.channels, defaults.channel_mask()),
+        (6, Some(0x3F))
+    );
+    for (ch, expected) in frame.iter().enumerate() {
+        assert!((defaults.sample(0, ch) - expected).abs() < 1e-6);
+    }
+    let widened = clip.downmix_to_with_options(8, 0x63F, DownmixOptions::default());
+    assert_eq!((widened.channels, widened.channel_mask()), (8, Some(0x63F)));
+    for (ch, expected) in [0.5, 0.2, 0.1, 0.3, 0.4, 0.0, 0.0, 0.0].iter().enumerate() {
+        assert!((widened.sample(0, ch) - expected).abs() < 1e-6);
+    }
+
+    // Bass management writes the processed LFE path to the dedicated LFE lane. lfe_gain is
+    // a mono/stereo mix-in level and does not mute or scale the wide LFE lane.
+    let cutoff = 250.0f32;
+    let alpha = (-std::f32::consts::TAU * cutoff / rate as f32).exp();
+    let omega = std::f64::consts::TAU * cutoff as f64 / rate as f64;
+    let cos = omega.cos();
+    let sin = omega.sin();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let alpha_bq = sin / (2.0 * q);
+    let a0 = 1.0 + alpha_bq;
+    let lp_b0 = ((1.0 - cos) * 0.5 / a0) as f32;
+    let lfe_first = lp_b0 * lp_b0;
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.37)
+        .with_lfe_crossover_hz(cutoff)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_hz(cutoff)
+        .with_bass_redirect_filter(CrossoverFilter::OnePole)
+        .with_bass_redirect_gain(0.5);
+    let wide = clip.downmix_to_with_options(6, 0x3F, options);
+    let sum_active = 0.5 + 0.2 + 0.1 + 0.4 + 0.0;
+    let redirect = 0.5 * (1.0 - alpha) * sum_active / 5.0;
+    let lfe_expected = lfe_first * (0.3 + redirect);
+    assert!((wide.sample(0, 0) - alpha * 0.5).abs() < 1e-5);
+    assert!((wide.sample(0, 1) - alpha * 0.2).abs() < 1e-5);
+    assert!((wide.sample(0, 2) - alpha * 0.1).abs() < 1e-5);
+    assert!((wide.sample(0, 3) - lfe_expected).abs() < 1e-6);
+    assert!((wide.sample(0, 4) - alpha * 0.4).abs() < 1e-5);
+    assert_eq!(wide.sample(0, 5), 0.0);
+
+    // A 5.0 source with no LFE lane still feeds the target 7.1 LFE lane with redirected bass.
+    let five_zero = AudioClip::new(vec![0.5, 0.2, 0.1, 0.4, 0.0], rate, 5).with_channel_mask(0x37);
+    let to_71 = five_zero.downmix_to_with_options(8, 0x63F, options);
+    assert_eq!((to_71.channels, to_71.channel_mask()), (8, Some(0x63F)));
+    let redirect_only = 0.5 * (1.0 - alpha) * sum_active / 5.0;
+    assert!((to_71.sample(0, 0) - alpha * 0.5).abs() < 1e-5);
+    assert!((to_71.sample(0, 3) - lfe_first * redirect_only).abs() < 1e-6);
+    assert!(to_71.sample(0, 3) > 0.0);
+    assert_eq!(to_71.sample(0, 6), 0.0);
+    assert_eq!(to_71.sample(0, 7), 0.0);
+
+    // 7.1 to 5.1 drops side mains while their redirected bass still joins the LFE lane.
+    let side_clip = AudioClip::new(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0], rate, 8)
+        .with_channel_mask(0x63F);
+    let narrowed = side_clip.downmix_to_with_options(6, 0x3F, options);
+    let side_redirect = 0.5 * (1.0 - alpha) * 0.4 / 7.0;
+    assert_eq!(
+        (narrowed.channels, narrowed.channel_mask()),
+        (6, Some(0x3F))
+    );
+    assert!((narrowed.sample(0, 3) - lfe_first * side_redirect).abs() < 1e-6);
+    assert_eq!(narrowed.sample(0, 0), 0.0);
+    assert_eq!(narrowed.sample(0, 4), 0.0);
+
+    // Per-speaker high-pass overrides and delays work on wide outputs too.
+    let delayed = AudioClip::new(
+        vec![0.5, 0.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        rate,
+        6,
+    )
+    .with_channel_mask(0x3F);
+    let delay_options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_bass_redirect_hz(cutoff)
+        .with_speaker_highpass_hz(0, Some(0.0))
+        .with_speaker_delay_ms(4, 1.0);
+    let delayed_wide = delayed.downmix_to_with_options(6, 0x3F, delay_options);
+    // FL is disabled from bass management and stays raw; BL is delayed by one frame.
+    assert!((delayed_wide.sample(0, 0) - 0.5).abs() < 1e-6);
+    assert_eq!(delayed_wide.sample(0, 4), 0.0);
+    assert!((delayed_wide.sample(1, 4) - alpha * 0.3).abs() < 1e-5);
+
+    // The stateful wide processor keeps filter and delay history across fields and matches
+    // the full clip bounce.
+    let two_frames = AudioClip::new(
+        vec![0.5, 0.2, 0.1, 0.3, 0.4, 0.0, 0.2, 0.1, 0.0, 0.4, 0.0, 0.3],
+        rate,
+        6,
+    )
+    .with_channel_mask(0x3F);
+    let bounce = two_frames.downmix_to_with_options(8, 0x63F, options);
+    let mut processor =
+        WideDownmixProcessor::new(0x3F, 6, 0x63F, 8, rate, options).expect("wide processor");
+    assert_eq!(processor.target_mask(), 0x63F);
+    assert_eq!(processor.target_channels(), 8);
+    assert_eq!(processor.options(), options.sanitized());
+    assert!(processor.is_masked());
+    assert!(processor.matches(0x3F, 6, 0x63F, 8, rate, options));
+    assert!(!processor.matches(0x3F, 6, 0x3F, 6, rate, options));
+    let mut out = [0.0f32; 8];
+    for frame_index in 0..two_frames.frames() {
+        let mut source = [0.0f32; 6];
+        for (ch, slot) in source.iter_mut().enumerate() {
+            *slot = two_frames.sample(frame_index, ch);
+        }
+        processor.fold_frame(&source, &mut out);
+        for (ch, sample) in out.iter().enumerate() {
+            let expected = bounce.sample(frame_index, ch);
+            assert!(
+                (*sample - expected).abs() < 1e-6,
+                "frame {frame_index} ch {ch}: {sample} vs {expected}"
+            );
+        }
+    }
+    processor.reset();
+    processor.fold_frame(&[0.5, 0.2, 0.1, 0.3, 0.4, 0.0], &mut out);
+    for (ch, sample) in out.iter().enumerate() {
+        assert!((sample - bounce.sample(0, ch)).abs() < 1e-6);
+    }
+    processor.fold_frame(&[0.5], &mut out);
+    assert_eq!(out, [0.0; 8]);
+
+    // Wide processing requires a valid source mask and a target with a low-frequency lane.
+    assert!(WideDownmixProcessor::new(0x3F, 6, 0x33, 4, rate, options).is_none());
+    assert!(WideDownmixProcessor::new(0, 6, 0x3F, 6, rate, options).is_none());
+    assert!(WideDownmixProcessor::new(0x3F, 6, 0x3F, 7, rate, options).is_none());
+    assert!(WideDownmixProcessor::new(0x3F, 6, 0x3F, 6, 0, options).is_some());
 }

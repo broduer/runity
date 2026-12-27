@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::mask::{is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixProcessor};
+use crate::mask::{
+    is_valid_channel_mask, speaker_lane_map, DownmixOptions, DownmixProcessor, WideDownmixProcessor,
+};
 use crate::wav::{self, WavEncoding, WavError};
 
 /// A shared handle to an [`AudioClip`].
@@ -245,13 +247,16 @@ impl AudioClip {
     /// Mono and stereo targets fold frames through [`DownmixProcessor`] built from the source
     /// mask and sample rate, so wide masked clips render to mono or stereo with speaker routing,
     /// per-speaker delays, bass redirection, crossover shape and low-frequency filter and delay
-    /// controls. Wider targets map
-    /// source speakers to target lanes by matching speaker bits when both masks are valid,
-    /// dropping source speakers the target layout lacks. Without two valid masks, wider
-    /// targets copy channels by index, duplicate a mono source to every channel, duplicate the
-    /// last source channel when the target is wider, and drop extra source channels when the
-    /// target is narrower. Samples are clamped to `-1.0..=1.0` and non-finite values become
-    /// `0.0`. Default [`DownmixOptions`] are used.
+    /// controls. Wider targets with a valid low-frequency lane (WAVE speaker bit `3`, such as
+    /// 5.1 mask `0x3F` or 7.1 mask `0x63F`) and a valid source mask run the same bass
+    /// management through [`WideDownmixProcessor`], writing each source speaker to its matching
+    /// target lane and the processed low-frequency path to the target low-frequency lane. Other
+    /// wider targets map source speakers to target lanes by matching speaker bits when both
+    /// masks are valid, dropping source speakers the target layout lacks. Without two valid
+    /// masks, wider targets copy channels by index, duplicate a mono source to every channel,
+    /// duplicate the last source channel when the target is wider, and drop extra source
+    /// channels when the target is narrower. Samples are clamped to `-1.0..=1.0` and non-finite
+    /// values become `0.0`. Default [`DownmixOptions`] are used.
     pub fn downmix_to(&self, channels: u16, channel_mask: u32) -> Self {
         self.downmix_to_with_options(channels, channel_mask, DownmixOptions::default())
     }
@@ -260,9 +265,10 @@ impl AudioClip {
     /// [`DownmixOptions`].
     ///
     /// Routing and validation match [`AudioClip::downmix_to`]; the options, including
-    /// per-speaker trims and delays, bass redirection, crossover shape and the low-frequency
-    /// crossover and delay, apply to masked mono and stereo folds and are ignored for wider
-    /// targets and positional folds.
+    /// per-speaker trims, delays, high-pass crossovers, bass redirection, crossover shapes and
+    /// the low-frequency crossover and delay, apply to masked mono and stereo folds and to
+    /// wider targets with a low-frequency lane. Other wider targets and positional folds ignore
+    /// the options.
     pub fn downmix_to_with_options(
         &self,
         channels: u16,
@@ -302,7 +308,19 @@ impl AudioClip {
         } else {
             None
         };
-        let route = if dst_ch <= 2 {
+        let mut wide = if dst_ch > 2 && src_mask != 0 && channel_mask != 0 {
+            WideDownmixProcessor::new(
+                src_mask,
+                src_ch,
+                channel_mask,
+                dst_ch,
+                self.sample_rate,
+                options,
+            )
+        } else {
+            None
+        };
+        let route = if dst_ch <= 2 || wide.is_some() {
             None
         } else if src_mask != 0 && channel_mask != 0 {
             match speaker_lane_map(src_mask, channel_mask, self.channels) {
@@ -315,12 +333,20 @@ impl AudioClip {
             Some(DownmixRoute::Positional)
         };
         let mut frame = vec![0.0f32; src_ch];
+        let mut wide_frame = vec![0.0f32; dst_ch];
         for frame_index in 0..src_frames {
             let src_base = frame_index * src_ch;
             for (source, slot) in frame.iter_mut().enumerate() {
                 *slot = sanitize_sample(self.samples[src_base + source]);
             }
             let dst = &mut samples[frame_index * dst_ch..(frame_index + 1) * dst_ch];
+            if let Some(processor) = wide.as_mut() {
+                processor.fold_frame(&frame, &mut wide_frame);
+                for (slot, sample) in dst.iter_mut().zip(wide_frame.iter()) {
+                    *slot = sanitize_sample(*sample);
+                }
+                continue;
+            }
             if let Some(processor) = fold.as_mut() {
                 let mut folded = [0.0f32; 2];
                 processor.fold_frame(&frame, dst_ch, &mut folded);

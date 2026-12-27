@@ -65,6 +65,9 @@ const SIDE_SPEAKER_BITS: [u32; 2] = [9, 10];
 /// WAVE speaker bits in the back group: back left, back right, back center and the top back
 /// speakers.
 const BACK_SPEAKER_BITS: [u32; 6] = [4, 5, 8, 15, 16, 17];
+/// WAVE speaker bits in the center group: front center, back center, top center, top front
+/// center and top back center.
+const CENTER_SPEAKER_BITS: [u32; 5] = [2, 8, 11, 13, 16];
 
 /// Low-pass filter shape used by the LFE crossover and bass-redirection filters.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,10 +76,15 @@ pub enum CrossoverFilter {
     /// One-pole low-pass filter (6 dB per octave). This is the default.
     #[default]
     OnePole,
-    /// Second-order Linkwitz-Riley low-pass filter: two cascaded one-pole sections (12 dB per
-    /// octave, -6 dB at cutoff).
+    /// Second-order Linkwitz-Riley filter: two cascaded one-pole sections (12 dB per octave,
+    /// -6 dB at cutoff).
     #[serde(rename = "linkwitz_riley_2")]
     LinkwitzRiley2,
+    /// Fourth-order Linkwitz-Riley filter: two cascaded second-order Butterworth sections
+    /// (24 dB per octave, -6 dB at cutoff). Low-pass and high-pass outputs are in phase at
+    /// cutoff.
+    #[serde(rename = "linkwitz_riley_4")]
+    LinkwitzRiley4,
 }
 
 /// Per-speaker gains, delays and low-frequency handling used when a masked clip folds to
@@ -130,10 +138,21 @@ pub struct DownmixOptions {
     /// Low-pass filter shape for `bass_redirect_hz`. Default [`CrossoverFilter::OnePole`].
     pub bass_redirect_filter: CrossoverFilter,
     /// When `true` (the default), the same low-passed redirected bass is removed from non-LFE
-    /// main speakers with a complementary high-pass before folding, so bass moves to the LFE
-    /// path instead of doubling in the main fold. Set `false` for additive redirection that
-    /// keeps the main speakers unchanged.
+    /// main speakers with a complementary high-pass before folding or lane routing, so bass
+    /// moves to the LFE path instead of doubling in the main outputs. Set `false` for additive
+    /// redirection that keeps the main speakers unchanged.
     pub bass_redirect_highpass: bool,
+    /// Per-speaker bass-management crossover cutoffs in Hz indexed by WAVE speaker bit
+    /// (`0..18`). `None` inherits `bass_redirect_hz`. `Some(cutoff)` overrides the cutoff for
+    /// that non-LFE speaker and uses it for both bass-redirection low-pass and complementary
+    /// high-pass removal; `Some(0.0)` disables bass management for that speaker even when
+    /// `bass_redirect_hz` is positive. Entries for the low-frequency bit are ignored. All
+    /// entries default to `None`.
+    pub speaker_highpass_hz: [Option<f32>; 18],
+    /// Per-speaker crossover filter shapes indexed by WAVE speaker bit (`0..18`). `None`
+    /// inherits `bass_redirect_filter`; `Some` overrides it for that speaker when its
+    /// effective high-pass cutoff is positive. All entries default to `None`.
+    pub speaker_highpass_filter: [Option<CrossoverFilter>; 18],
     /// Per-speaker delays in milliseconds indexed by WAVE speaker bit (`0..18`). Each speaker
     /// channel is delayed by whole frames at the processor sample rate before folding and
     /// before bass redirection. Sanitizing clamps entries to `0.0..=500.0`; all entries
@@ -156,6 +175,8 @@ impl Default for DownmixOptions {
             bass_redirect_gain: 1.0,
             bass_redirect_filter: CrossoverFilter::OnePole,
             bass_redirect_highpass: true,
+            speaker_highpass_hz: [None; 18],
+            speaker_highpass_filter: [None; 18],
             speaker_delays_ms: [0.0; 18],
         }
     }
@@ -285,6 +306,95 @@ impl DownmixOptions {
         self
     }
 
+    /// Sets one speaker's bass-management crossover cutoff in Hz (`None` inherits
+    /// `bass_redirect_hz`, `Some(0.0)` disables that speaker's crossover). Bits above `17`
+    /// are ignored.
+    pub fn with_speaker_highpass_hz(mut self, bit: u32, cutoff_hz: Option<f32>) -> Self {
+        if (bit as usize) < self.speaker_highpass_hz.len() {
+            self.speaker_highpass_hz[bit as usize] = cutoff_hz;
+        }
+        self
+    }
+
+    /// Sets one speaker's crossover filter shape (`None` inherits `bass_redirect_filter`).
+    /// Bits above `17` are ignored.
+    pub fn with_speaker_highpass_filter(
+        mut self,
+        bit: u32,
+        filter: Option<CrossoverFilter>,
+    ) -> Self {
+        if (bit as usize) < self.speaker_highpass_filter.len() {
+            self.speaker_highpass_filter[bit as usize] = filter;
+        }
+        self
+    }
+
+    /// Sets one speaker's crossover cutoff and filter shape together.
+    pub fn with_speaker_highpass(
+        mut self,
+        bit: u32,
+        cutoff_hz: f32,
+        filter: CrossoverFilter,
+    ) -> Self {
+        if (bit as usize) < self.speaker_highpass_hz.len() {
+            self.speaker_highpass_hz[bit as usize] = Some(cutoff_hz);
+            self.speaker_highpass_filter[bit as usize] = Some(filter);
+        }
+        self
+    }
+
+    /// Resets one speaker's crossover cutoff and filter override so it inherits the global
+    /// `bass_redirect_hz` and `bass_redirect_filter` again. Bits above `17` are ignored.
+    pub fn clear_speaker_highpass(mut self, bit: u32) -> Self {
+        if (bit as usize) < self.speaker_highpass_hz.len() {
+            self.speaker_highpass_hz[bit as usize] = None;
+            self.speaker_highpass_filter[bit as usize] = None;
+        }
+        self
+    }
+
+    /// Sets the crossover cutoff and filter for the front speaker group (front left, front
+    /// right, front center, front left/right of center and top front speakers). A zero cutoff
+    /// disables bass management for the group even when the global redirection cutoff is set.
+    pub fn with_front_highpass(mut self, cutoff_hz: f32, filter: CrossoverFilter) -> Self {
+        for bit in FRONT_SPEAKER_BITS {
+            self = self.with_speaker_highpass(bit, cutoff_hz, filter);
+        }
+        self
+    }
+
+    /// Sets the crossover cutoff and filter for the center speaker group (front center, back
+    /// center, top center, top front center and top back center).
+    pub fn with_center_highpass(mut self, cutoff_hz: f32, filter: CrossoverFilter) -> Self {
+        for bit in CENTER_SPEAKER_BITS {
+            self = self.with_speaker_highpass(bit, cutoff_hz, filter);
+        }
+        self
+    }
+
+    /// Sets the crossover cutoff and filter for the side speakers.
+    pub fn with_side_highpass(mut self, cutoff_hz: f32, filter: CrossoverFilter) -> Self {
+        for bit in SIDE_SPEAKER_BITS {
+            self = self.with_speaker_highpass(bit, cutoff_hz, filter);
+        }
+        self
+    }
+
+    /// Sets the crossover cutoff and filter for the back speaker group (back left, back right,
+    /// back center and top back speakers).
+    pub fn with_back_highpass(mut self, cutoff_hz: f32, filter: CrossoverFilter) -> Self {
+        for bit in BACK_SPEAKER_BITS {
+            self = self.with_speaker_highpass(bit, cutoff_hz, filter);
+        }
+        self
+    }
+
+    /// Sets the crossover cutoff and filter for all surround speakers (side and back groups).
+    pub fn with_surround_highpass(self, cutoff_hz: f32, filter: CrossoverFilter) -> Self {
+        self.with_side_highpass(cutoff_hz, filter)
+            .with_back_highpass(cutoff_hz, filter)
+    }
+
     /// Sets one speaker-bit delay in milliseconds (`0.0` adds no delay; sanitized to
     /// `0.0..=500.0`). Bits above `17` are ignored.
     pub fn with_speaker_delay_ms(mut self, bit: u32, delay_ms: f32) -> Self {
@@ -330,6 +440,13 @@ impl DownmixOptions {
         for (slot, &value) in speaker_gains.iter_mut().zip(self.speaker_gains.iter()) {
             *slot = gain(value);
         }
+        let mut speaker_highpass_hz = [None; 18];
+        for (slot, &value) in speaker_highpass_hz
+            .iter_mut()
+            .zip(self.speaker_highpass_hz.iter())
+        {
+            *slot = value.map(cutoff);
+        }
         let mut speaker_delays_ms = [0.0f32; 18];
         for (slot, &value) in speaker_delays_ms
             .iter_mut()
@@ -350,6 +467,8 @@ impl DownmixOptions {
             bass_redirect_gain: gain(self.bass_redirect_gain),
             bass_redirect_filter: self.bass_redirect_filter,
             bass_redirect_highpass: self.bass_redirect_highpass,
+            speaker_highpass_hz,
+            speaker_highpass_filter: self.speaker_highpass_filter,
             speaker_delays_ms,
         }
     }
@@ -508,48 +627,45 @@ impl DownmixPlan {
 
 /// Stateful mono/stereo downmix processor for one voice.
 ///
-/// Folds frames with the same speaker-mask routing and gains as [`DownmixPlan`], including the
-/// per-speaker bit trims, and applies the time-domain controls from [`DownmixOptions`] at the
-/// processor sample rate in this order:
+/// Folds frames with the same speaker-mask routing and gains as [`DownmixPlan`], including
+/// the per-speaker bit trims, and applies the time-domain controls from [`DownmixOptions`] at
+/// the processor sample rate in this order:
 ///
 /// 1. Per-speaker delays from `speaker_delays_ms` delay each source speaker by whole frames
-///    before folding and before bass redirection.
-/// 2. Bass redirection low-passes every delayed non-LFE speaker with `bass_redirect_filter`
-///    at `bass_redirect_hz`. The weighted average of those low-passed speakers (category gain
-///    times bit trim) is scaled by `bass_redirect_gain` and added to the low-frequency path.
-///    With `bass_redirect_highpass` enabled (the default), each non-LFE main speaker is
-///    replaced by a complementary high-pass output: `x - low` for a one-pole filter, or two
-///    cascaded one-pole high-pass sections for Linkwitz-Riley. With it disabled, main speakers
-///    keep the raw signal and redirection is additive. Redirection works for layouts without
-///    an LFE channel as well as layouts with one.
+///    before folding, lane routing and bass redirection.
+/// 2. Bass redirection low-passes every delayed non-LFE speaker whose effective cutoff is
+///    positive. The effective cutoff is the per-speaker `speaker_highpass_hz` override when it
+///    is `Some`, otherwise `bass_redirect_hz`; a `Some(0.0)` override disables that speaker.
+///    The effective filter shape is the per-speaker `speaker_highpass_filter` override when it
+///    is `Some`, otherwise `bass_redirect_filter`. The gain-weighted average of the low-passed
+///    active speakers (category gain times bit trim) is scaled by `bass_redirect_gain` and
+///    added to the low-frequency path. With `bass_redirect_highpass` enabled (the default),
+///    each active non-LFE speaker is replaced by its complementary high-pass output: `x - low`
+///    for a one-pole filter, two cascaded one-pole high-pass sections for Linkwitz-Riley 2, or
+///    two cascaded second-order Butterworth high-pass sections for Linkwitz-Riley 4. With it
+///    disabled, main speakers keep the raw signal and redirection is additive. Redirection
+///    works for layouts without an LFE channel as well as layouts with one.
 /// 3. The low-frequency path (LFE average plus redirected bass) passes through the LFE low-pass
-/// filter (`lfe_crossover_filter` at `lfe_crossover_hz`) and then the whole-frame LFE delay
-/// (`lfe_delay_ms`) before the `lfe_gain` mix-in. Delay lines share a per-processor budget of
-/// 524,288 frames; when the requested per-speaker and LFE delays exceed it (for example 18
-/// speakers at 500 ms near 1.5 MHz), all delays scale down proportionally.
+///    filter (`lfe_crossover_filter` at `lfe_crossover_hz`) and then the whole-frame LFE delay
+///    (`lfe_delay_ms`) before the `lfe_gain` mix-in. Delay lines share a per-processor budget
+///    of 524,288 frames; when the requested per-speaker and LFE delays exceed it (for example
+///    18 speakers at 500 ms near 1.5 MHz), all delays scale down proportionally.
 ///
 /// A filter with cutoff above zero and below half the sample rate uses coefficient
-/// `alpha = exp(-2 * pi * cutoff / sample_rate)`. [`CrossoverFilter::OnePole`] updates
-/// `y = (1 - alpha) * x + alpha * y` once; [`CrossoverFilter::LinkwitzRiley2`] passes that
-/// section through a second identical section (12 dB per octave, -6 dB at cutoff). Cutoffs at
-/// or above half the sample rate bypass the filter. Delays round to the nearest frame and start
-/// silent; filters and delays start silent too. Call [`DownmixProcessor::reset`] to clear every
-/// filter and delay state. Positional folds (unspecified or invalid masks) ignore options and
-/// do not use the time state. A layout with only low-frequency channels returns the processed
-/// low-frequency average (ignoring `lfe_gain`), so a positive delay can produce leading silence
-/// but the layout does not mix away.
+/// `alpha = exp(-2 * pi * cutoff / sample_rate)` for one-pole sections. [`CrossoverFilter::OnePole`]
+/// updates `y = (1 - alpha) * x + alpha * y` once; [`CrossoverFilter::LinkwitzRiley2`] passes
+/// that section through a second identical section (12 dB per octave, -6 dB at cutoff);
+/// [`CrossoverFilter::LinkwitzRiley4`] cascades two second-order Butterworth sections with
+/// `Q = 1 / sqrt(2)` (24 dB per octave, -6 dB at cutoff). Cutoffs at or above half the sample
+/// rate bypass the filter. Delays round to the nearest frame and start silent; filters and
+/// delays start silent too. Call [`DownmixProcessor::reset`] to clear every filter and delay
+/// state. Positional folds (unspecified or invalid masks) ignore options and do not use the
+/// time state. A layout with only low-frequency channels returns the processed low-frequency
+/// average (ignoring `lfe_gain`), so a positive delay can produce leading silence but the
+/// layout does not mix away.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownmixProcessor {
-    plan: DownmixPlan,
-    source_mask: u32,
-    source_channels: usize,
-    sample_rate: u32,
-    lfe_filter: LowPassState,
-    bass_filters: Vec<BassRedirectFilter>,
-    redirect_enabled: bool,
-    lfe_delay: DelayLine,
-    speaker_delays: Vec<DelayLine>,
-    delayed: Vec<f32>,
+    state: DownmixState,
 }
 
 impl DownmixProcessor {
@@ -562,16 +678,289 @@ impl DownmixProcessor {
         sample_rate: u32,
         options: DownmixOptions,
     ) -> Self {
-        let options = options.sanitized();
+        Self {
+            state: DownmixState::new(channel_mask, channels, sample_rate, options),
+        }
+    }
+
+    /// Returns the sanitized options used by this processor.
+    pub fn options(&self) -> DownmixOptions {
+        self.state.plan.options()
+    }
+
+    /// Returns `true` when this processor can continue for the given source layout, sample
+    /// rate and options without resetting its filter and delay history.
+    pub fn matches(
+        &self,
+        channel_mask: u32,
+        channels: usize,
+        sample_rate: u32,
+        options: DownmixOptions,
+    ) -> bool {
+        self.state
+            .matches(channel_mask, channels, sample_rate, options)
+    }
+
+    /// Clears every low-pass and bass-redirection filter state and fills all delay lines with
+    /// silence.
+    pub fn reset(&mut self) {
+        self.state.reset();
+    }
+
+    /// Folds one interleaved source frame into `output`.
+    ///
+    /// `output_channels` of `1` or less writes mono to every entry; `2` or more writes the
+    /// stereo left mix to channel `0` and the stereo right mix to channel `1` and any higher
+    /// index. Writes at most `output_channels.min(output.len())` entries. A frame whose length
+    /// differs from the planned channel count, or a positional plan, uses positional folding
+    /// and ignores options and time state. Call once per frame to keep filter and delay
+    /// history.
+    pub fn fold_frame(&mut self, frame: &[f32], output_channels: usize, output: &mut [f32]) {
+        let count = output_channels.min(output.len());
+        if count == 0 {
+            return;
+        }
+        if !self.state.plan.masked || frame.len() != self.state.plan.channels {
+            for (channel, slot) in output.iter_mut().take(count).enumerate() {
+                *slot = self.state.plan.sample(frame, channel, output_channels);
+            }
+            return;
+        }
+        let options = self.state.plan.options();
+        let processed = self.state.process(frame);
+        let sums = processed.sums;
+        self.state.delayed.clear();
+        if sums.non_lfe_count() == 0 {
+            for slot in output.iter_mut().take(count) {
+                *slot = processed.lfe;
+            }
+            return;
+        }
+        let lfe_mix = options.lfe_gain * processed.lfe;
+        let full_average = sums.full_average(lfe_mix);
+        let (left_value, right_value) = if output_channels <= 1 {
+            (full_average, full_average)
+        } else {
+            let left = if sums.side_count(0) > 0 {
+                sums.side_average(0, lfe_mix)
+            } else {
+                full_average
+            };
+            let right = if sums.side_count(1) > 0 {
+                sums.side_average(1, lfe_mix)
+            } else {
+                full_average
+            };
+            (left, right)
+        };
+        for (channel, slot) in output.iter_mut().take(count).enumerate() {
+            *slot = if channel == 0 {
+                left_value
+            } else {
+                right_value
+            };
+        }
+    }
+
+    /// Returns `true` when the plan routes channels by speaker mask.
+    pub fn is_masked(&self) -> bool {
+        self.state.plan.is_masked()
+    }
+}
+
+/// Stateful wide-target downmix processor with a dedicated low-frequency output lane.
+///
+/// Widens or remaps a masked source clip into a wider target layout that has a low-frequency
+/// lane (WAVE speaker bit `3`, for example 5.1 mask `0x3F` or 7.1 mask `0x63F`). It runs the
+/// same per-speaker delays, bass-redirection filters, high-pass removal, LFE crossover and LFE
+/// delay as [`DownmixProcessor`], then writes each source speaker to the target lane with the
+/// same WAVE speaker bit. Source speakers missing from the target are dropped (their redirected
+/// bass still joins the low-frequency path); target lanes with no source stay silent.
+///
+/// Main target lanes receive the delayed (and, when `bass_redirect_highpass` is enabled,
+/// high-passed) source speaker multiplied by its category gain and per-speaker bit trim. The
+/// target low-frequency lane receives the processed low-frequency path (source LFE average plus
+/// redirected bass, after the LFE crossover and LFE delay) and does not apply `lfe_gain`;
+/// `lfe_gain` is the mono/stereo mix-in level. Target layouts without a low-frequency lane,
+/// invalid masks, unmasked sources and positional layouts are not handled by this processor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WideDownmixProcessor {
+    state: DownmixState,
+    target_mask: u32,
+    target_channels: usize,
+    lanes: Vec<Option<usize>>,
+    lfe_lane: usize,
+}
+
+impl WideDownmixProcessor {
+    /// Builds a wide-target processor, or returns `None` when the source or target mask is
+    /// invalid, the source is unmasked or positional, the target has two or fewer channels, or
+    /// the target mask has no low-frequency lane (bit `3`). Options are sanitized.
+    pub fn new(
+        source_mask: u32,
+        source_channels: usize,
+        target_mask: u32,
+        target_channels: usize,
+        sample_rate: u32,
+        options: DownmixOptions,
+    ) -> Option<Self> {
+        if source_channels == 0
+            || source_channels > MAX_DOWNMIX_CHANNELS
+            || target_channels <= 2
+            || target_channels > MAX_DOWNMIX_CHANNELS
+        {
+            return None;
+        }
+        let source_channels_u16 = source_channels as u16;
+        let target_channels_u16 = target_channels as u16;
+        if source_mask == 0
+            || !is_valid_channel_mask(source_mask, source_channels_u16)
+            || target_mask == 0
+            || !is_valid_channel_mask(target_mask, target_channels_u16)
+            || target_mask & (1 << 3) == 0
+        {
+            return None;
+        }
+        let lanes = speaker_lane_map(source_mask, target_mask, source_channels_u16)?;
+        let state = DownmixState::new(source_mask, source_channels, sample_rate, options);
+        if !state.plan.is_masked() {
+            return None;
+        }
+        let lfe_lane = (target_mask & ((1u32 << 3) - 1)).count_ones() as usize;
+        Some(Self {
+            state,
+            target_mask,
+            target_channels,
+            lanes,
+            lfe_lane,
+        })
+    }
+
+    /// Returns the sanitized options used by this processor.
+    pub fn options(&self) -> DownmixOptions {
+        self.state.plan.options()
+    }
+
+    /// Target WAVE speaker-position mask.
+    pub fn target_mask(&self) -> u32 {
+        self.target_mask
+    }
+
+    /// Target channel count.
+    pub fn target_channels(&self) -> usize {
+        self.target_channels
+    }
+
+    /// Returns `true` when this processor can continue for the given source and target layouts,
+    /// sample rate and options without resetting its filter and delay history.
+    pub fn matches(
+        &self,
+        source_mask: u32,
+        source_channels: usize,
+        target_mask: u32,
+        target_channels: usize,
+        sample_rate: u32,
+        options: DownmixOptions,
+    ) -> bool {
+        self.target_mask == target_mask
+            && self.target_channels == target_channels
+            && self
+                .state
+                .matches(source_mask, source_channels, sample_rate, options)
+    }
+
+    /// Clears every filter state and fills all delay lines with silence.
+    pub fn reset(&mut self) {
+        self.state.reset();
+    }
+
+    /// Processes one interleaved source frame and writes target lanes into `output`.
+    ///
+    /// The first `target_channels.min(output.len())` lanes are zeroed and then written; lanes
+    /// missing from the target layout or `output` are skipped. A frame whose length differs
+    /// from the source channel count writes silence without changing the time state.
+    pub fn fold_frame(&mut self, frame: &[f32], output: &mut [f32]) {
+        let count = self.target_channels.min(output.len());
+        if count == 0 {
+            return;
+        }
+        for slot in output.iter_mut().take(count) {
+            *slot = 0.0;
+        }
+        if !self.state.plan.masked || frame.len() != self.state.plan.channels {
+            return;
+        }
+        let processed = self.state.process(frame);
+        if self.lfe_lane < count {
+            output[self.lfe_lane] = processed.lfe;
+        }
+        let plan = &self.state.plan;
+        let options = plan.options();
+        for (index, lane) in self.lanes.iter().enumerate() {
+            let side = plan.sides[index];
+            if side == SpeakerSide::LowFrequency {
+                continue;
+            }
+            let Some(lane) = *lane else {
+                continue;
+            };
+            if lane >= count {
+                continue;
+            }
+            let bit = plan.bits[index] as usize;
+            let gain = speaker_category_gain(side, options) * options.speaker_gains[bit];
+            output[lane] += self.state.delayed[index] * gain;
+        }
+        self.state.delayed.clear();
+    }
+
+    /// Returns `true` when the source plan routes channels by speaker mask.
+    pub fn is_masked(&self) -> bool {
+        self.state.plan.is_masked()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DownmixState {
+    plan: DownmixPlan,
+    source_mask: u32,
+    source_channels: usize,
+    sample_rate: u32,
+    lfe_filter: CrossoverState,
+    bass_filters: Vec<Option<CrossoverState>>,
+    redirect_enabled: bool,
+    redirected_count: usize,
+    lfe_delay: DelayLine,
+    speaker_delays: Vec<DelayLine>,
+    delayed: Vec<f32>,
+}
+
+struct ProcessedFrame {
+    sums: MaskedSums,
+    lfe: f32,
+}
+
+fn speaker_category_gain(side: SpeakerSide, options: DownmixOptions) -> f32 {
+    match side {
+        SpeakerSide::Left => options.left_gain,
+        SpeakerSide::Right => options.right_gain,
+        SpeakerSide::Center => options.center_gain,
+        SpeakerSide::LowFrequency => 1.0,
+    }
+}
+
+impl DownmixState {
+    fn new(channel_mask: u32, channels: usize, sample_rate: u32, options: DownmixOptions) -> Self {
         let sample_rate = sample_rate.max(1);
         let plan = DownmixPlan::with_options(channel_mask, channels, options);
+        let options = plan.options();
         let masked = plan.is_masked();
         let rate = sample_rate as f64;
         let has_non_lfe =
             masked && (0..channels).any(|index| plan.sides[index] != SpeakerSide::LowFrequency);
         let has_lfe =
             masked && (0..channels).any(|index| plan.sides[index] == SpeakerSide::LowFrequency);
-        let lfe_filter = LowPassState::new(
+        let lfe_filter = CrossoverState::new(
             options.lfe_crossover_filter,
             if masked {
                 options.lfe_crossover_hz
@@ -580,23 +969,28 @@ impl DownmixProcessor {
             },
             rate,
         );
-        let redirect_enabled = masked
-            && has_non_lfe
-            && options.bass_redirect_hz > 0.0
-            && options.bass_redirect_gain > 0.0;
-        let bass_filters = if redirect_enabled {
-            (0..channels)
-                .map(|_| {
-                    BassRedirectFilter::new(
-                        options.bass_redirect_filter,
-                        options.bass_redirect_hz,
-                        rate,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut bass_filters = Vec::new();
+        let mut redirected_count = 0usize;
+        if masked {
+            bass_filters.reserve(channels);
+            for index in 0..channels {
+                let side = plan.sides[index];
+                let mut filter = None;
+                if side != SpeakerSide::LowFrequency && options.bass_redirect_gain > 0.0 {
+                    let bit = plan.bits[index] as usize;
+                    let cutoff_hz =
+                        options.speaker_highpass_hz[bit].unwrap_or(options.bass_redirect_hz);
+                    if cutoff_hz > 0.0 {
+                        let kind = options.speaker_highpass_filter[bit]
+                            .unwrap_or(options.bass_redirect_filter);
+                        redirected_count += 1;
+                        filter = Some(CrossoverState::new(kind, cutoff_hz, rate));
+                    }
+                }
+                bass_filters.push(filter);
+            }
+        }
+        let redirect_enabled = masked && has_non_lfe && redirected_count > 0;
         let raw_lfe_delay = if masked && (has_lfe || redirect_enabled) {
             delay_frames(options.lfe_delay_ms, rate)
         } else {
@@ -629,20 +1023,14 @@ impl DownmixProcessor {
             lfe_filter,
             bass_filters,
             redirect_enabled,
+            redirected_count,
             lfe_delay,
             speaker_delays,
             delayed: Vec::new(),
         }
     }
 
-    /// Returns the sanitized options used by this processor.
-    pub fn options(&self) -> DownmixOptions {
-        self.plan.options()
-    }
-
-    /// Returns `true` when this processor can continue for the given source layout, sample
-    /// rate and options without resetting its filter and delay history.
-    pub fn matches(
+    fn matches(
         &self,
         channel_mask: u32,
         channels: usize,
@@ -655,11 +1043,9 @@ impl DownmixProcessor {
             && self.plan.options() == options.sanitized()
     }
 
-    /// Clears every low-pass and bass-redirection filter state and fills all delay lines with
-    /// silence.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.lfe_filter.reset();
-        for filter in &mut self.bass_filters {
+        for filter in self.bass_filters.iter_mut().flatten() {
             filter.reset();
         }
         self.lfe_delay.reset();
@@ -669,106 +1055,53 @@ impl DownmixProcessor {
         self.delayed.clear();
     }
 
-    /// Folds one interleaved source frame into `output`.
-    ///
-    /// `output_channels` of `1` or less writes mono to every entry; `2` or more writes the
-    /// stereo left mix to channel `0` and the stereo right mix to channel `1` and any higher
-    /// index. Writes at most `output_channels.min(output.len())` entries. A frame whose length
-    /// differs from the planned channel count, or a positional plan, uses positional folding
-    /// and ignores options and time state. Call once per frame to keep filter and delay
-    /// history.
-    pub fn fold_frame(&mut self, frame: &[f32], output_channels: usize, output: &mut [f32]) {
-        let count = output_channels.min(output.len());
-        if count == 0 {
-            return;
-        }
-        if !self.plan.masked || frame.len() != self.plan.channels {
-            for (channel, slot) in output.iter_mut().take(count).enumerate() {
-                *slot = self.plan.sample(frame, channel, output_channels);
-            }
-            return;
-        }
+    fn process(&mut self, frame: &[f32]) -> ProcessedFrame {
         let options = self.plan.options();
         self.delayed.clear();
-        self.delayed.extend_from_slice(frame);
+        for &sample in frame {
+            self.delayed
+                .push(if sample.is_finite() { sample } else { 0.0 });
+        }
         for (sample, delay) in self.delayed.iter_mut().zip(self.speaker_delays.iter_mut()) {
             *sample = delay.process(*sample);
         }
         let mut redirect_sum = 0.0f32;
         if self.redirect_enabled {
             for index in 0..self.delayed.len() {
-                let side = self.plan.sides[index];
-                if side == SpeakerSide::LowFrequency {
+                let sample = self.delayed[index];
+                let Some(filter) = self.bass_filters[index].as_mut() else {
                     continue;
-                }
-                let (low, high) = self.bass_filters[index].process(self.delayed[index]);
+                };
+                let (low, high) = filter.process_crossover(sample);
                 if options.bass_redirect_highpass {
                     self.delayed[index] = high;
                 }
+                let side = self.plan.sides[index];
                 let bit = self.plan.bits[index] as usize;
-                let trim = options.speaker_gains[bit];
-                let gain = match side {
-                    SpeakerSide::Left => options.left_gain,
-                    SpeakerSide::Right => options.right_gain,
-                    SpeakerSide::Center => options.center_gain,
-                    SpeakerSide::LowFrequency => 0.0,
-                };
-                redirect_sum += low * gain * trim;
+                let gain = speaker_category_gain(side, options) * options.speaker_gains[bit];
+                redirect_sum += low * gain;
             }
         }
         let sums = MaskedSums::gather(&self.plan.sides, &self.plan.bits, options, &self.delayed);
-        self.delayed.clear();
-        let lfe_present = sums.lfe_count > 0;
-        let mut lfe_input = if lfe_present { sums.lfe_average() } else { 0.0 };
-        if self.redirect_enabled && sums.non_lfe_count() > 0 {
-            let bass = redirect_sum / sums.non_lfe_count() as f32;
-            lfe_input += options.bass_redirect_gain * bass;
+        let mut lfe_input = if sums.lfe_count > 0 {
+            sums.lfe_average()
+        } else {
+            0.0
+        };
+        if self.redirect_enabled && self.redirected_count > 0 {
+            lfe_input += options.bass_redirect_gain * (redirect_sum / self.redirected_count as f32);
         }
-        let processed_lfe = if lfe_present || self.redirect_enabled {
+        let lfe = if sums.lfe_count > 0 || self.redirect_enabled {
             self.process_lfe(lfe_input)
         } else {
             0.0
         };
-        if sums.non_lfe_count() == 0 {
-            for slot in output.iter_mut().take(count) {
-                *slot = processed_lfe;
-            }
-            return;
-        }
-        let lfe_mix = options.lfe_gain * processed_lfe;
-        let full_average = sums.full_average(lfe_mix);
-        let (left_value, right_value) = if output_channels <= 1 {
-            (full_average, full_average)
-        } else {
-            let left = if sums.side_count(0) > 0 {
-                sums.side_average(0, lfe_mix)
-            } else {
-                full_average
-            };
-            let right = if sums.side_count(1) > 0 {
-                sums.side_average(1, lfe_mix)
-            } else {
-                full_average
-            };
-            (left, right)
-        };
-        for (channel, slot) in output.iter_mut().take(count).enumerate() {
-            *slot = if channel == 0 {
-                left_value
-            } else {
-                right_value
-            };
-        }
+        ProcessedFrame { sums, lfe }
     }
 
     fn process_lfe(&mut self, sample: f32) -> f32 {
-        let filtered = self.lfe_filter.process(sample);
+        let filtered = self.lfe_filter.process_lowpass(sample);
         self.lfe_delay.process(filtered)
-    }
-
-    /// Returns `true` when the plan routes channels by speaker mask.
-    pub fn is_masked(&self) -> bool {
-        self.plan.is_masked()
     }
 }
 
@@ -804,103 +1137,173 @@ fn budgeted_delays(requests: &[usize]) -> Vec<usize> {
     scaled
 }
 
-/// Per-speaker bass-redirection crossover state: low-pass for the LFE path and complementary
-/// high-pass for the main speakers.
-#[derive(Clone, Debug, PartialEq)]
-struct BassRedirectFilter {
-    kind: CrossoverFilter,
-    alpha: f32,
-    lowpass: [f32; 2],
-    highpass: [f32; 2],
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
 }
 
-impl BassRedirectFilter {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadState {
+    fn process(&mut self, coeffs: BiquadCoeffs, input: f32) -> f32 {
+        let output = coeffs.b0 * input + self.z1;
+        self.z1 = coeffs.b1 * input - coeffs.a1 * output + self.z2;
+        self.z2 = coeffs.b2 * input - coeffs.a2 * output;
+        output
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+fn butterworth_biquad(highpass: bool, cutoff_hz: f64, rate: f64) -> Option<BiquadCoeffs> {
+    if cutoff_hz <= 0.0 || cutoff_hz >= rate * 0.5 {
+        return None;
+    }
+    let omega = std::f64::consts::TAU * cutoff_hz / rate;
+    let cos = omega.cos();
+    let sin = omega.sin();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let (b0, b1, b2) = if highpass {
+        let value = 1.0 + cos;
+        (value * 0.5, -value, value * 0.5)
+    } else {
+        let value = 1.0 - cos;
+        (value * 0.5, value, value * 0.5)
+    };
+    Some(BiquadCoeffs {
+        b0: (b0 / a0) as f32,
+        b1: (b1 / a0) as f32,
+        b2: (b2 / a0) as f32,
+        a1: (-2.0 * cos / a0) as f32,
+        a2: ((1.0 - alpha) / a0) as f32,
+    })
+}
+
+/// One-pole, second-order or fourth-order Linkwitz-Riley filter with persistent state.
+#[derive(Clone, Debug, PartialEq)]
+struct CrossoverState {
+    kind: CrossoverFilter,
+    alpha: f32,
+    low_coeffs: Option<BiquadCoeffs>,
+    high_coeffs: Option<BiquadCoeffs>,
+    one_low: [f32; 2],
+    one_high: [f32; 2],
+    bi_low: [BiquadState; 2],
+    bi_high: [BiquadState; 2],
+}
+
+impl CrossoverState {
     fn new(kind: CrossoverFilter, cutoff_hz: f32, rate: f64) -> Self {
         let cutoff = cutoff_hz as f64;
-        let alpha = if cutoff > 0.0 && cutoff < rate * 0.5 {
+        let active = cutoff > 0.0 && cutoff < rate * 0.5;
+        let alpha = if active {
             (-std::f64::consts::TAU * cutoff / rate).exp() as f32
         } else {
             0.0
         };
+        let (low_coeffs, high_coeffs) = if active && kind == CrossoverFilter::LinkwitzRiley4 {
+            (
+                butterworth_biquad(false, cutoff, rate),
+                butterworth_biquad(true, cutoff, rate),
+            )
+        } else {
+            (None, None)
+        };
         Self {
             kind,
             alpha,
-            lowpass: [0.0; 2],
-            highpass: [0.0; 2],
+            low_coeffs,
+            high_coeffs,
+            one_low: [0.0; 2],
+            one_high: [0.0; 2],
+            bi_low: [BiquadState::default(); 2],
+            bi_high: [BiquadState::default(); 2],
         }
     }
 
-    fn process(&mut self, sample: f32) -> (f32, f32) {
+    fn process_lowpass(&mut self, sample: f32) -> f32 {
+        let input = if sample.is_finite() { sample } else { 0.0 };
+        if self.alpha <= 0.0 {
+            return input;
+        }
+        match self.kind {
+            CrossoverFilter::OnePole => {
+                self.one_low[0] = (1.0 - self.alpha) * input + self.alpha * self.one_low[0];
+                self.one_low[0]
+            }
+            CrossoverFilter::LinkwitzRiley2 => {
+                self.one_low[0] = (1.0 - self.alpha) * input + self.alpha * self.one_low[0];
+                self.one_low[1] =
+                    (1.0 - self.alpha) * self.one_low[0] + self.alpha * self.one_low[1];
+                self.one_low[1]
+            }
+            CrossoverFilter::LinkwitzRiley4 => {
+                let Some(coeffs) = self.low_coeffs else {
+                    return input;
+                };
+                let first = self.bi_low[0].process(coeffs, input);
+                self.bi_low[1].process(coeffs, first)
+            }
+        }
+    }
+
+    fn process_crossover(&mut self, sample: f32) -> (f32, f32) {
         let input = if sample.is_finite() { sample } else { 0.0 };
         if self.alpha <= 0.0 {
             return (input, 0.0);
         }
         match self.kind {
             CrossoverFilter::OnePole => {
-                self.lowpass[0] = (1.0 - self.alpha) * input + self.alpha * self.lowpass[0];
-                let low = self.lowpass[0];
+                self.one_low[0] = (1.0 - self.alpha) * input + self.alpha * self.one_low[0];
+                let low = self.one_low[0];
                 (low, input - low)
             }
             CrossoverFilter::LinkwitzRiley2 => {
-                self.lowpass[0] = (1.0 - self.alpha) * input + self.alpha * self.lowpass[0];
-                self.lowpass[1] =
-                    (1.0 - self.alpha) * self.lowpass[0] + self.alpha * self.lowpass[1];
-                let low = self.lowpass[1];
-                self.highpass[0] = (1.0 - self.alpha) * input + self.alpha * self.highpass[0];
-                let high_one = input - self.highpass[0];
-                self.highpass[1] = (1.0 - self.alpha) * high_one + self.alpha * self.highpass[1];
-                (low, high_one - self.highpass[1])
+                self.one_low[0] = (1.0 - self.alpha) * input + self.alpha * self.one_low[0];
+                self.one_low[1] =
+                    (1.0 - self.alpha) * self.one_low[0] + self.alpha * self.one_low[1];
+                let low = self.one_low[1];
+                self.one_high[0] = (1.0 - self.alpha) * input + self.alpha * self.one_high[0];
+                let high_one = input - self.one_high[0];
+                self.one_high[1] = (1.0 - self.alpha) * high_one + self.alpha * self.one_high[1];
+                (low, high_one - self.one_high[1])
+            }
+            CrossoverFilter::LinkwitzRiley4 => {
+                let (Some(low_coeffs), Some(high_coeffs)) = (self.low_coeffs, self.high_coeffs)
+                else {
+                    return (input, 0.0);
+                };
+                let low_one = self.bi_low[0].process(low_coeffs, input);
+                let low = self.bi_low[1].process(low_coeffs, low_one);
+                let high_one = self.bi_high[0].process(high_coeffs, input);
+                let high = self.bi_high[1].process(high_coeffs, high_one);
+                (low, high)
             }
         }
     }
 
     fn reset(&mut self) {
-        self.lowpass = [0.0; 2];
-        self.highpass = [0.0; 2];
-    }
-}
-
-/// One-pole or two-section Linkwitz-Riley low-pass filter with persistent state.
-#[derive(Clone, Debug, PartialEq)]
-struct LowPassState {
-    kind: CrossoverFilter,
-    alpha: f32,
-    sections: [f32; 2],
-}
-
-impl LowPassState {
-    fn new(kind: CrossoverFilter, cutoff_hz: f32, rate: f64) -> Self {
-        let cutoff = cutoff_hz as f64;
-        let alpha = if cutoff > 0.0 && cutoff < rate * 0.5 {
-            (-std::f64::consts::TAU * cutoff / rate).exp() as f32
-        } else {
-            0.0
-        };
-        Self {
-            kind,
-            alpha,
-            sections: [0.0; 2],
+        self.one_low = [0.0; 2];
+        self.one_high = [0.0; 2];
+        for section in &mut self.bi_low {
+            section.reset();
         }
-    }
-
-    fn process(&mut self, sample: f32) -> f32 {
-        let input = if sample.is_finite() { sample } else { 0.0 };
-        if self.alpha <= 0.0 {
-            return input;
+        for section in &mut self.bi_high {
+            section.reset();
         }
-        self.sections[0] = (1.0 - self.alpha) * input + self.alpha * self.sections[0];
-        match self.kind {
-            CrossoverFilter::OnePole => self.sections[0],
-            CrossoverFilter::LinkwitzRiley2 => {
-                self.sections[1] =
-                    (1.0 - self.alpha) * self.sections[0] + self.alpha * self.sections[1];
-                self.sections[1]
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        self.sections = [0.0; 2];
     }
 }
 

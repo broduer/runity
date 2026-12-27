@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use serde::de::Error as DeError;
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
 use crate::mask::{CrossoverFilter, DownmixOptions};
@@ -69,6 +71,42 @@ impl Default for PresetFile {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownmixPresetLibrary {
     presets: BTreeMap<String, DownmixOptions>,
+}
+
+impl Serialize for DownmixPresetLibrary {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(self.presets.len()))?;
+        for (name, options) in &self.presets {
+            sequence.serialize_element(&DownmixPreset::new(name.clone(), *options))?;
+        }
+        sequence.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DownmixPresetLibrary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let presets = Vec::<DownmixPreset>::deserialize(deserializer)?;
+        let mut library = Self::new();
+        for preset in presets {
+            let name = preset.name.trim().to_string();
+            if name.is_empty() {
+                return Err(D::Error::custom("downmix preset name must not be empty"));
+            }
+            if library.presets.contains_key(&name) {
+                return Err(D::Error::custom(format!(
+                    "duplicate downmix preset name '{name}'"
+                )));
+            }
+            library.presets.insert(name, preset.options.sanitized());
+        }
+        Ok(library)
+    }
 }
 
 impl DownmixPresetLibrary {

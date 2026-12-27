@@ -205,6 +205,45 @@ fn main() {
     assert!(redirected.sample(1, 0) > 0.0);
     assert!(redirected.sample(2, 0) > redirected.sample(1, 0));
 
+    // Fourth-order Linkwitz-Riley crossovers and per-speaker high-pass choices let each
+    // speaker use its own bass-management cutoff; Some(0.0) disables a speaker.
+    let advanced = DownmixOptions::new()
+        .with_lfe_gain(0.5)
+        .with_lfe_crossover_hz(200.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect(180.0, 0.5)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_front_highpass(120.0, CrossoverFilter::LinkwitzRiley4)
+        .with_back_highpass(160.0, CrossoverFilter::LinkwitzRiley2)
+        .with_speaker_highpass_hz(0, Some(0.0));
+    let advanced_stereo = redirect_clip.to_stereo_with_options(advanced);
+    println!(
+        "crossover routing: LR4 + per-speaker high-pass -> left frame0={:.3}, frame1={:.3}",
+        advanced_stereo.sample(0, 0),
+        advanced_stereo.sample(1, 0),
+    );
+    assert!(advanced_stereo.sample(1, 0) > 0.0);
+
+    // Wide 5.1/7.1 targets get a real LFE output lane: bass management runs and the LFE lane
+    // carries redirected bass without stereo lfe_gain scaling.
+    let wide_target = redirect_clip.downmix_to_with_options(8, 0x63F, advanced.with_lfe_gain(0.1));
+    let wide_unscaled =
+        redirect_clip.downmix_to_with_options(8, 0x63F, advanced.with_lfe_gain(1.0));
+    println!(
+        "wide LFE bus: 5.1 -> 7.1 mask=0x{:X} lfe frame1={:.3} frame2={:.3}, side lanes={:.3}/{:.3}",
+        wide_target.channel_mask().unwrap_or(0),
+        wide_target.sample(1, 3),
+        wide_target.sample(2, 3),
+        wide_target.sample(0, 6),
+        wide_target.sample(0, 7),
+    );
+    assert_eq!(wide_target.channels, 8);
+    assert_eq!(wide_target.channel_mask(), Some(0x63F));
+    assert!(wide_target.sample(2, 3).abs() > 0.0);
+    assert!((wide_target.sample(1, 3) - wide_unscaled.sample(1, 3)).abs() < 1e-6);
+    assert_eq!(wide_target.sample(0, 6), 0.0);
+    assert_eq!(wide_target.sample(0, 7), 0.0);
+
     // Named bass-management profiles save as versioned JSON and load with defaults intact.
     let mut presets = DownmixPresetLibrary::with_builtins();
     assert_eq!(presets.insert("Example", redirect_options), None);
