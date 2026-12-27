@@ -35,6 +35,10 @@ pub struct ProjectSettings {
     /// library.
     #[serde(default, skip_serializing_if = "DownmixPresetLibrary::is_empty")]
     pub audio_downmix_presets: DownmixPresetLibrary,
+    /// Linked downmix preset definitions resolved from `audio_downmix_preset_file` on load.
+    /// Runtime-only: linked definitions are not saved back into embedded project presets.
+    #[serde(skip)]
+    pub(crate) audio_downmix_linked_presets: DownmixPresetLibrary,
 }
 
 impl Default for ProjectSettings {
@@ -48,6 +52,7 @@ impl Default for ProjectSettings {
             audio_downmix_preset: String::new(),
             audio_downmix_preset_file: None,
             audio_downmix_presets: DownmixPresetLibrary::new(),
+            audio_downmix_linked_presets: DownmixPresetLibrary::new(),
         }
     }
 }
@@ -117,6 +122,33 @@ impl ProjectSettings {
     /// Returns the downmix preset definitions stored with this project.
     pub fn audio_downmix_presets(&self) -> &DownmixPresetLibrary {
         &self.audio_downmix_presets
+    }
+
+    /// Returns downmix preset definitions resolved from the linked preset file on load.
+    ///
+    /// Linked definitions are runtime-only and are not serialized back into the settings,
+    /// so a later save keeps the link and the next load refreshes from the shared file.
+    pub fn audio_downmix_linked_presets(&self) -> &DownmixPresetLibrary {
+        &self.audio_downmix_linked_presets
+    }
+
+    /// Returns embedded definitions plus linked definitions resolved on load; embedded
+    /// definitions win for names present in both.
+    pub fn resolved_audio_downmix_presets(&self) -> DownmixPresetLibrary {
+        let mut resolved = self.audio_downmix_presets.clone();
+        for (name, options) in self.audio_downmix_linked_presets.iter() {
+            if !resolved.contains(name) {
+                let _ = resolved.insert(name, options);
+            }
+        }
+        resolved
+    }
+
+    /// Resolves a preset name against embedded definitions first, then linked definitions.
+    pub fn audio_downmix_preset_options(&self, name: &str) -> Option<DownmixOptions> {
+        self.audio_downmix_presets
+            .get(name)
+            .or_else(|| self.audio_downmix_linked_presets.get(name))
     }
 
     /// Replaces the downmix preset definitions stored with this project.

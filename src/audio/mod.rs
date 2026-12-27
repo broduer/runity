@@ -5,8 +5,9 @@
 //! drains interleaved samples with [`AudioEngine::take_buffer`], or bounces deterministically
 //! to WAV with [`AudioEngine::render_to_wav`]. No audio device is required. [`SceneAudioEngine`]
 //! offers a scene-driven playback path through the `audio` crate's [`CoreAudioSource`],
-//! [`CoreAudioEngine`] trait and [`CoreAudioMixer`], including spatial attenuation and stereo
-//! panning from the active [`AudioListener`] and scene spatial fields. [`CoreWavStream`]
+//! [`CoreAudioEngine`] trait and [`CoreAudioMixer`], including spatial attenuation and
+//! lane-aware panning on mono, stereo and wide 5.1/7.1 output from the active [`AudioListener`]
+//! and scene spatial fields. [`CoreWavStream`]
 //! re-exports the core progressive WAV stream handle for direct on-demand playback; scene
 //! [`AudioSource`] components with a stream play on demand through [`SceneAudioEngine`].
 //! ECS systems control
@@ -21,11 +22,11 @@ mod runtime;
 mod scene;
 
 pub use ::audio::{
-    AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer,
-    AudioSource as CoreAudioSource, ChannelMatrix, ClipHandle, CrossoverFilter, DownmixOptions,
-    DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor, NullAudioEngine, PlayState,
-    SpatialListener, WavEncoding, WavStream as CoreWavStream, WideDownmixProcessor,
-    CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
+    spatial_lane_gains, AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine,
+    AudioMixer as CoreAudioMixer, AudioSource as CoreAudioSource, ChannelMatrix, ClipHandle,
+    CrossoverFilter, DownmixOptions, DownmixPlan, DownmixPreset, DownmixPresetLibrary,
+    DownmixProcessor, NullAudioEngine, PlayState, SpatialListener, WavEncoding,
+    WavStream as CoreWavStream, WideDownmixProcessor, CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
 };
 pub use clip::{
     adsr_envelope, mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options,

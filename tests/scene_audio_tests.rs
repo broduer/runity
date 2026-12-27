@@ -4,9 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use runity::audio::{
-    AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource, CoreAudioClip,
-    CoreAudioEngine, CoreAudioSource, CoreWavStream, CrossoverFilter, DownmixOptions,
-    NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
+    spatial_lane_gains, AudioClip, AudioCommands, AudioEngine, AudioListener, AudioSource,
+    CoreAudioClip, CoreAudioEngine, CoreAudioSource, CoreWavStream, CrossoverFilter,
+    DownmixOptions, NullAudioEngine, SceneAudioBackend, SceneAudioEngine,
 };
 use runity::core::{Entity, Scene};
 use runity::ecs::{
@@ -2334,6 +2334,25 @@ fn scene_audio_core_wide_spatial_lanes_match_builtin() {
 
     // Halfway attenuation 0.5; full right pan gives left 0.25, right 0.75, center/LFE 0.5.
     // Front left, front right, center, LFE, back left, back right.
+    let direct = spatial_lane_gains(
+        1.0,
+        Some([6.0, 0.0, 0.0]),
+        1.0,
+        1.0,
+        11.0,
+        Some(runity::audio::SpatialListener::new(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        )),
+        6,
+        0x3F,
+    );
+    assert!(approx(direct[0], 0.25));
+    assert!(approx(direct[1], 0.75));
+    assert!(approx(direct[2], 0.5));
+    assert!(approx(direct[3], 0.5));
+    assert!(approx(direct[4], 0.25));
+    assert!(approx(direct[5], 0.75));
     let expected = [0.025f32, 0.15, 0.15, 0.2, 0.125, 0.45];
     let mut core_scene = make_scene(surround.clone());
     let mut core = SceneAudioEngine::new(1_000, 6);

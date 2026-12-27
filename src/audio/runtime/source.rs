@@ -212,7 +212,7 @@ pub(crate) enum SceneMedia<'a> {
 crate::impl_component!(AudioSource, "AudioSource");
 
 /// Marks the GameObject as the audio listener (the first active listener is used for spatial
-/// mix). Its position and right direction drive spatial attenuation and stereo panning.
+/// mix). Its position and right direction drive spatial attenuation and lane-aware panning.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AudioListener {
     /// Overall listener volume multiplier. Both the built-in engine and the core scene bridge

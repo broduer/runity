@@ -1258,19 +1258,25 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
             loaded.audio_downmix_preset_file(),
             Some("../presets/shared.json")
         );
+        assert!(loaded.audio_downmix_presets().is_empty());
+        let resolved = loaded.resolved_audio_downmix_presets();
+        assert_eq!(resolved.get("Shared A"), Some(clean_a));
+        assert_eq!(resolved.get("Shared B"), Some(clean_b));
+        assert_eq!(resolved.get("Shared Matrix"), Some(clean_matrix));
         assert_eq!(
-            loaded.audio_downmix_presets().get("Shared A"),
+            loaded.audio_downmix_linked_presets().get("Shared A"),
             Some(clean_a)
         );
         assert_eq!(
-            loaded.audio_downmix_presets().get("Shared B"),
-            Some(clean_b)
-        );
-        assert_eq!(
-            loaded.audio_downmix_presets().get("Shared Matrix"),
-            Some(clean_matrix)
+            loaded.audio_downmix_preset_options("Shared A"),
+            Some(clean_a)
         );
     }
+    // Saving a loaded scene keeps linked definitions runtime-only and preserves the link.
+    save_scene(&loaded_core, &scene_path).unwrap();
+    let saved_scene_text = std::fs::read_to_string(&scene_path).unwrap();
+    assert!(!saved_scene_text.contains("\"audio_downmix_presets\""));
+    assert!(saved_scene_text.contains("\"audio_downmix_preset_file\": \"../presets/shared.json\""));
     let mut fresh = Engine::new();
     fresh.scene = loaded_core;
     assert!(fresh.apply_scene_audio_downmix_preset());
@@ -1294,19 +1300,36 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
     updated_library.insert("Shared C", updated_c);
     save_downmix_presets(&updated_library, &shared).unwrap();
     let reloaded = load_scene(&scene_path).unwrap();
-    assert_eq!(
-        reloaded.audio_downmix_presets().get("Shared A"),
-        Some(clean_updated_a)
-    );
-    assert_eq!(reloaded.audio_downmix_presets().get("Shared B"), None);
-    assert_eq!(
-        reloaded.audio_downmix_presets().get("Shared C"),
-        Some(clean_updated_c)
-    );
+    assert!(reloaded.audio_downmix_presets().is_empty());
+    let reloaded_resolved = reloaded.resolved_audio_downmix_presets();
+    assert_eq!(reloaded_resolved.get("Shared A"), Some(clean_updated_a));
+    assert_eq!(reloaded_resolved.get("Shared B"), None);
+    assert_eq!(reloaded_resolved.get("Shared C"), Some(clean_updated_c));
     let mut fresh = Engine::new();
     fresh.scene = reloaded;
     assert!(fresh.apply_scene_audio_downmix_preset());
     assert_eq!(fresh.audio_downmix_options(), clean_updated_a);
+    // Applying a linked preset mirrors it to backends but does not embed it in the scene.
+    assert!(fresh.scene.audio_downmix_presets().is_empty());
+    // Reapplying after a shared-file update picks up the new source definition.
+    let synced_a = DownmixOptions::new()
+        .with_lfe_gain(0.33)
+        .with_front_highpass(90.0, CrossoverFilter::LinkwitzRiley4);
+    let clean_synced_a = synced_a.sanitized();
+    let mut synced_library = DownmixPresetLibrary::new();
+    synced_library.insert("Shared A", synced_a);
+    synced_library.insert("Shared C", updated_c);
+    save_downmix_presets(&synced_library, &shared).unwrap();
+    let synced = load_scene(&scene_path).unwrap();
+    assert_eq!(
+        synced.resolved_audio_downmix_presets().get("Shared A"),
+        Some(clean_synced_a)
+    );
+    let mut synced_engine = Engine::new();
+    synced_engine.define_audio_downmix_preset("Shared A", updated_a);
+    synced_engine.scene = synced;
+    assert!(synced_engine.apply_scene_audio_downmix_preset());
+    assert_eq!(synced_engine.audio_downmix_options(), clean_synced_a);
 
     // Embedded definitions win: a selected embedded name skips the linked file on load.
     let embedded_a = DownmixOptions::new()
@@ -1330,6 +1353,18 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
         embedded_loaded.audio_downmix_presets().get("Shared C"),
         None
     );
+    assert_eq!(
+        embedded_loaded
+            .resolved_audio_downmix_presets()
+            .get("Shared C"),
+        None
+    );
+    // Saving the embedded scene keeps only authored definitions, never linked-only names.
+    save_scene(&embedded_loaded, &embedded_scene_path).unwrap();
+    let embedded_saved = std::fs::read_to_string(&embedded_scene_path).unwrap();
+    assert!(embedded_saved.contains("\"audio_downmix_presets\""));
+    assert!(embedded_saved.contains("Shared A"));
+    assert!(!embedded_saved.contains("Shared C"));
 
     // Name-only legacy scenes load unchanged and still resolve from the engine library.
     let mut legacy = Scene::new("legacy-name-only");
@@ -1358,9 +1393,15 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
     let gap_path = dir.join("levels/Gap.json");
     save_scene(&gap, &gap_path).unwrap();
     let gap_loaded = load_scene(&gap_path).unwrap();
-    assert_eq!(gap_loaded.audio_downmix_presets().get("Engine Only"), None);
+    assert!(gap_loaded.audio_downmix_presets().is_empty());
     assert_eq!(
-        gap_loaded.audio_downmix_presets().get("Shared C"),
+        gap_loaded
+            .resolved_audio_downmix_presets()
+            .get("Engine Only"),
+        None
+    );
+    assert_eq!(
+        gap_loaded.resolved_audio_downmix_presets().get("Shared C"),
         Some(clean_updated_c)
     );
     let mut gap_engine = Engine::new();
@@ -1433,20 +1474,56 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
         loaded_settings.audio_downmix_preset_file(),
         Some("presets/shared.json")
     );
+    assert!(loaded_settings.audio_downmix_presets().is_empty());
     assert_eq!(
-        loaded_settings.audio_downmix_presets().get("Shared A"),
-        Some(clean_updated_a)
+        loaded_settings
+            .resolved_audio_downmix_presets()
+            .get("Shared A"),
+        Some(clean_synced_a)
     );
     assert_eq!(
-        loaded_settings.audio_downmix_presets().get("Shared C"),
+        loaded_settings
+            .resolved_audio_downmix_presets()
+            .get("Shared C"),
         Some(clean_updated_c)
     );
     let mut fresh_project = Engine::new();
     assert!(fresh_project.apply_project_audio_downmix_preset(&loaded_settings));
-    assert_eq!(fresh_project.audio_downmix_options(), clean_updated_a);
-    assert_eq!(fresh_project.scene_audio.downmix_options(), clean_updated_a);
+    assert_eq!(fresh_project.audio_downmix_options(), clean_synced_a);
+    assert_eq!(fresh_project.scene_audio.downmix_options(), clean_synced_a);
     let settings_json = loaded_settings.to_json().unwrap();
     assert!(settings_json.contains("\"audio_downmix_preset_file\": \"presets/shared.json\""));
+    assert!(!settings_json.contains("\"audio_downmix_presets\""));
+    // Saving loaded settings keeps linked definitions runtime-only, so a shared-file update
+    // after save flows into the next load and apply.
+    loaded_settings.save(&settings_path).unwrap();
+    let saved_settings = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(!saved_settings.contains("\"audio_downmix_presets\""));
+    let synced_settings_a = DownmixOptions::new()
+        .with_lfe_gain(0.55)
+        .with_bass_redirect(95.0, 0.25);
+    let clean_synced_settings_a = synced_settings_a.sanitized();
+    let mut synced_settings_library = DownmixPresetLibrary::new();
+    synced_settings_library.insert("Shared A", synced_settings_a);
+    synced_settings_library.insert("Shared C", updated_c);
+    save_downmix_presets(&synced_settings_library, &shared).unwrap();
+    let synced_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(
+        synced_settings
+            .resolved_audio_downmix_presets()
+            .get("Shared A"),
+        Some(clean_synced_settings_a)
+    );
+    let mut synced_project = Engine::new();
+    synced_project.define_audio_downmix_preset("Shared A", updated_a);
+    assert!(synced_project.apply_project_audio_downmix_preset(&synced_settings));
+    assert_eq!(
+        synced_project.audio_downmix_options(),
+        clean_synced_settings_a
+    );
+    assert!(
+        synced_project.audio_downmix_presets().get("Shared A") == Some(clean_synced_settings_a)
+    );
 
     // Embedded project definitions win without reading the linked file.
     let mut embedded_settings = ProjectSettings::new("Demo", "3d").unwrap();
@@ -1465,6 +1542,17 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
         loaded_embedded.audio_downmix_presets().get("Shared C"),
         None
     );
+    assert_eq!(
+        loaded_embedded
+            .resolved_audio_downmix_presets()
+            .get("Shared C"),
+        None
+    );
+    loaded_embedded.save(&settings_path).unwrap();
+    let embedded_settings_text = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(embedded_settings_text.contains("\"audio_downmix_presets\""));
+    assert!(embedded_settings_text.contains("Shared A"));
+    assert!(!embedded_settings_text.contains("Shared C"));
 
     // Project linked file failures and legacy name-only settings keep their rules.
     let mut bad_settings = ProjectSettings::new("Demo", "3d").unwrap();
@@ -1489,9 +1577,18 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
     gap_settings.set_audio_downmix_preset_file("presets/shared.json");
     gap_settings.save(&settings_path).unwrap();
     let gap_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert!(gap_settings.audio_downmix_presets().is_empty());
     assert_eq!(
-        gap_settings.audio_downmix_presets().get("Engine Only"),
+        gap_settings
+            .resolved_audio_downmix_presets()
+            .get("Engine Only"),
         None
+    );
+    assert_eq!(
+        gap_settings
+            .resolved_audio_downmix_presets()
+            .get("Shared C"),
+        Some(clean_updated_c)
     );
     let mut gap_project = Engine::new();
     gap_project.define_audio_downmix_preset("Engine Only", updated_c);
@@ -1505,7 +1602,10 @@ fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
     blank_settings.set_audio_downmix_preset_file("");
     blank_settings.set_audio_downmix_preset_file("presets/missing.json");
     blank_settings.save(&settings_path).unwrap();
-    assert!(ProjectSettings::load(&settings_path).is_ok());
+    let loaded_blank_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert!(loaded_blank_settings
+        .resolved_audio_downmix_presets()
+        .is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

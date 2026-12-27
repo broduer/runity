@@ -75,7 +75,7 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
 
 /// Renders a clip into `buffer` (interleaved, `out_channels`) and returns
 /// `(new_clip_time, finished)`. Spatial attenuation is linear between min and max distance,
-/// with stereo panning based on the listener's right vector.
+/// with lane-aware panning based on the listener's right vector and the output mask.
 ///
 /// Mono and stereo output fold source channels through the shared
 /// [`DownmixProcessor`](::audio::DownmixProcessor) built from the clip's channel mask, sample
@@ -83,8 +83,9 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
 /// Wider output with a valid target mask containing the low-frequency lane runs the shared
 /// [`WideDownmixProcessor`](::audio::WideDownmixProcessor): matching source speakers go to their
 /// target lanes and the processed low-frequency path goes to the target low-frequency lane.
-/// Other wider outputs keep the clip's speaker order and ignore fold options, clamping extra
-/// output channels to the last source channel. The caller keeps the returned state per voice
+/// Without a `channel_matrix`, other wider outputs keep the clip's speaker order and ignore
+/// fold options, clamping extra output channels to the last source channel; a matrix routes
+/// every target layout directly. The caller keeps the returned state per voice
 /// and passes it back on the next call; media, options, output format, target mask or a
 /// playback time that does not match the expected position resets the state. Source positions
 /// interpolate between neighboring frames, wrapping to frame zero while looping and clamping to
