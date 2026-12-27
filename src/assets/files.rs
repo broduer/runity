@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::audio::DownmixPresetLibrary;
 use crate::core::{Prefab, Scene};
@@ -7,6 +7,19 @@ use crate::core::{Prefab, Scene};
 use super::obj::{resolve_asset_path, resolve_prefab_assets, resolve_scene_assets};
 use super::record::AssetResult;
 use super::settings::ProjectSettings;
+
+/// Converts a source file path to an absolute path so later refreshes do not depend on the
+/// current working directory. Existing files resolve through the filesystem canonicalizer;
+/// missing relative paths join the current directory.
+pub(crate) fn normalize_source_path(source_file: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(source_file) {
+        return path;
+    }
+    if source_file.is_absolute() {
+        return source_file.to_path_buf();
+    }
+    std::env::current_dir().map_or_else(|_| source_file.to_path_buf(), |cwd| cwd.join(source_file))
+}
 
 fn ensure_file_path(path: &Path, what: &str) -> AssetResult<()> {
     if path.as_os_str().is_empty() {
@@ -54,7 +67,7 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     resolve_scene_downmix_presets(&mut scene, path)?;
     resolve_scene_assets(&mut scene, path)?;
     crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
-    scene.source_file = Some(path.to_path_buf());
+    scene.source_file = Some(normalize_source_path(path));
     Ok(scene)
 }
 

@@ -883,9 +883,9 @@ impl Scene {
         &mut self,
         source_file: impl AsRef<Path>,
     ) -> Result<bool, String> {
-        let source_file = source_file.as_ref();
-        let loaded = crate::assets::resolve_scene_downmix_presets(self, source_file)?;
-        self.source_file = Some(source_file.to_path_buf());
+        let source_file = crate::assets::normalize_source_path(source_file.as_ref());
+        let loaded = crate::assets::resolve_scene_downmix_presets(self, &source_file)?;
+        self.source_file = Some(source_file);
         Ok(loaded)
     }
 
@@ -968,7 +968,7 @@ impl Scene {
         crate::assets::resolve_scene_downmix_presets(&mut scene, path)?;
         crate::assets::resolve_scene_assets(&mut scene, path)?;
         crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
-        scene.source_file = Some(path.to_path_buf());
+        scene.source_file = Some(crate::assets::normalize_source_path(path));
         Ok(scene)
     }
 

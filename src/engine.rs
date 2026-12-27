@@ -484,16 +484,39 @@ impl Engine {
         true
     }
 
+    fn forget_linked_preset_mirror(&mut self, name: &str) {
+        self.audio.downmix_presets_mut().remove(name);
+        self.scene_audio.downmix_presets_mut().remove(name);
+    }
+
     /// Reloads the scene's linked downmix preset file from its saved source path without
     /// reopening the scene, then applies the scene's selected preset again.
     ///
     /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
     /// library was needed (no selection, embedded selection or no link). Returns an error
     /// when the scene has no source path or the linked file cannot be read; on error the
-    /// previous linked cache and backend options stay unchanged.
+    /// previous linked cache and backend options stay unchanged. When the refreshed file no
+    /// longer defines a selected preset that came from the link, stale copies are removed from
+    /// both backend preset libraries and current backend options stay unchanged.
     pub fn refresh_scene_audio_downmix_preset(&mut self) -> Result<bool, String> {
+        let selected = self.scene.audio_downmix_preset().map(str::to_string);
+        let was_linked = selected.as_deref().is_some_and(|name| {
+            self.scene.audio_downmix_presets.get(name).is_none()
+                && self
+                    .scene
+                    .audio_downmix_linked_presets()
+                    .get(name)
+                    .is_some()
+        });
         let loaded = self.scene.refresh_linked_audio_downmix_presets()?;
-        self.apply_scene_audio_downmix_preset();
+        if let Some(name) = selected {
+            let still_available = self.scene.audio_downmix_preset_options(&name).is_some();
+            if was_linked && !still_available {
+                self.forget_linked_preset_mirror(&name);
+            } else {
+                self.apply_scene_audio_downmix_preset();
+            }
+        }
         Ok(loaded)
     }
 
@@ -503,13 +526,27 @@ impl Engine {
     /// Returns `Ok(true)` when a linked library file was loaded, `Ok(false)` when no linked
     /// library was needed (no selection, embedded selection or no link). Returns an error
     /// when the settings have no source path or the linked file cannot be read; on error the
-    /// previous linked cache and backend options stay unchanged.
+    /// previous linked cache and backend options stay unchanged. When the refreshed file no
+    /// longer defines a selected preset that came from the link, stale copies are removed from
+    /// both backend preset libraries and current backend options stay unchanged.
     pub fn refresh_project_audio_downmix_preset(
         &mut self,
         settings: &mut crate::assets::ProjectSettings,
     ) -> Result<bool, String> {
+        let selected = settings.audio_downmix_preset().map(str::to_string);
+        let was_linked = selected.as_deref().is_some_and(|name| {
+            settings.audio_downmix_presets().get(name).is_none()
+                && settings.audio_downmix_linked_presets().get(name).is_some()
+        });
         let loaded = settings.refresh_linked_audio_downmix_presets()?;
-        self.apply_project_audio_downmix_preset(settings);
+        if let Some(name) = selected {
+            let still_available = settings.audio_downmix_preset_options(&name).is_some();
+            if was_linked && !still_available {
+                self.forget_linked_preset_mirror(&name);
+            } else {
+                self.apply_project_audio_downmix_preset(settings);
+            }
+        }
         Ok(loaded)
     }
 

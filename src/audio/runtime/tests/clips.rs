@@ -1859,6 +1859,27 @@ fn linked_downmix_presets_refresh_live_without_reopening_scene_or_project() {
     );
     assert!(engine.scene.audio_downmix_preset_options("Extra").is_none());
 
+    // Removing the selected linked preset clears stale backend mirrors and leaves options.
+    let mut library = DownmixPresetLibrary::new();
+    library.insert("Extra", DownmixOptions::new().with_left_gain(0.25));
+    save_downmix_presets(&library, &shared).unwrap();
+    assert!(engine.refresh_scene_audio_downmix_preset().unwrap());
+    assert!(engine.scene.audio_downmix_preset_options("Live").is_none());
+    assert!(engine.audio.downmix_presets().get("Live").is_none());
+    assert!(engine.scene_audio.downmix_presets().get("Live").is_none());
+    assert_eq!(
+        engine.audio_downmix_options().sanitized(),
+        live_v3.sanitized()
+    );
+    let mut library = DownmixPresetLibrary::new();
+    library.insert("Live", live_v3.clone());
+    save_downmix_presets(&library, &shared).unwrap();
+    assert!(engine.refresh_scene_audio_downmix_preset().unwrap());
+    assert_eq!(
+        engine.scene.audio_downmix_preset_options("Live"),
+        Some(live_v3.sanitized())
+    );
+
     // Broken or missing shared files keep the previous scene cache and backend options.
     std::fs::write(&shared, "{ not json").unwrap();
     let err = engine
@@ -1911,6 +1932,11 @@ fn linked_downmix_presets_refresh_live_without_reopening_scene_or_project() {
             .lfe_gain,
         0.9
     );
+    let mut embedded_engine = Engine::with_scene(embedded.clone());
+    assert!(!embedded_engine
+        .refresh_scene_audio_downmix_preset()
+        .unwrap());
+    assert_eq!(embedded_engine.audio_downmix_options().lfe_gain, 0.9);
     let no_selection_path = dir.join("Scenes/no_selection.runity.json");
     let mut no_selection = Scene::new("NoSelection");
     no_selection.set_audio_downmix_preset_file("../presets/shared.json");

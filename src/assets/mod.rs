@@ -21,10 +21,10 @@ mod tests;
 pub use asset::{Asset, AssetContent};
 pub use bundle::{crc32, fnv1a64, AssetBundle, BundleEntry, BUNDLE_MAGIC, BUNDLE_VERSION};
 pub use database::AssetDatabase;
-pub(crate) use files::resolve_scene_downmix_presets;
 pub use files::{
     load_downmix_presets, load_prefab, load_scene, save_downmix_presets, save_prefab, save_scene,
 };
+pub(crate) use files::{normalize_source_path, resolve_scene_downmix_presets};
 pub use id::AssetId;
 pub use obj::{
     load_obj, resolve_asset_path, resolve_prefab_assets, resolve_scene_assets, ExternalMesh,

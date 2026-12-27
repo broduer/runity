@@ -178,9 +178,9 @@ impl ProjectSettings {
         &mut self,
         source_file: impl AsRef<Path>,
     ) -> AssetResult<bool> {
-        let source_file = source_file.as_ref();
-        let loaded = super::files::resolve_project_downmix_presets(self, source_file)?;
-        self.source_file = Some(source_file.to_path_buf());
+        let source_file = super::files::normalize_source_path(source_file.as_ref());
+        let loaded = super::files::resolve_project_downmix_presets(self, &source_file)?;
+        self.source_file = Some(source_file);
         Ok(loaded)
     }
 
@@ -288,7 +288,7 @@ impl ProjectSettings {
             .map_err(|e| format!("failed to read project settings '{}': {e}", path.display()))?;
         let mut settings = Self::from_json(&text)?;
         super::files::resolve_project_downmix_presets(&mut settings, path)?;
-        settings.source_file = Some(path.to_path_buf());
+        settings.source_file = Some(super::files::normalize_source_path(path));
         Ok(settings)
     }
 }
