@@ -25,6 +25,11 @@ pub struct ProjectSettings {
     /// Name of the downmix preset selected for this project, or empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audio_downmix_preset: String,
+    /// Optional path to a linked external downmix preset library JSON file. Relative paths
+    /// resolve from the project settings folder on load when the selected preset is not
+    /// embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_downmix_preset_file: Option<String>,
     /// Named downmix preset definitions saved with this project. Empty in older project files,
     /// which stored only `audio_downmix_preset` and resolve that name against the engine
     /// library.
@@ -41,6 +46,7 @@ impl Default for ProjectSettings {
             template: "3d".to_string(),
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             audio_downmix_preset: String::new(),
+            audio_downmix_preset_file: None,
             audio_downmix_presets: DownmixPresetLibrary::new(),
         }
     }
@@ -93,6 +99,19 @@ impl ProjectSettings {
         } else {
             Some(name)
         }
+    }
+
+    /// Returns the optional linked external downmix preset library file path.
+    pub fn audio_downmix_preset_file(&self) -> Option<&str> {
+        self.audio_downmix_preset_file.as_deref()
+    }
+
+    /// Sets or clears the linked external downmix preset library file path; a blank path
+    /// clears it. Relative paths resolve from the project settings folder on load when the
+    /// selected preset is not embedded.
+    pub fn set_audio_downmix_preset_file(&mut self, path: impl Into<String>) {
+        let path = path.into().trim().to_string();
+        self.audio_downmix_preset_file = (!path.is_empty()).then_some(path);
     }
 
     /// Returns the downmix preset definitions stored with this project.
@@ -183,6 +202,8 @@ impl ProjectSettings {
         }
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read project settings '{}': {e}", path.display()))?;
-        Self::from_json(&text)
+        let mut settings = Self::from_json(&text)?;
+        super::files::resolve_project_downmix_presets(&mut settings, path)?;
+        Ok(settings)
     }
 }

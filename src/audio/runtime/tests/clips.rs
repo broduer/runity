@@ -1203,3 +1203,416 @@ fn embedded_presets_switch_from_loaded_scene_and_project_without_apply() {
     assert_eq!(fresh_project.audio_downmix_options(), clean_first);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn linked_downmix_preset_files_resolve_on_scene_and_project_load() {
+    use crate::assets::{load_scene, save_downmix_presets, save_scene, ProjectSettings};
+    use crate::audio::{ChannelMatrix, DownmixPresetLibrary};
+    use crate::core::Scene;
+    use crate::engine::Engine;
+
+    let dir = std::env::temp_dir().join(format!("runity_linked_presets_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shared = dir.join("presets/shared.json");
+    let shared_a = DownmixOptions::new()
+        .with_lfe_gain(0.45)
+        .with_bass_redirect(110.0, 0.4);
+    let shared_b = DownmixOptions::new().with_center_gain(0.25);
+    let shared_matrix = DownmixOptions::new().with_channel_matrix(
+        ChannelMatrix::new()
+            .with_gain(0, 0, 0.5)
+            .with_gain(0, 3, 0.25),
+    );
+    let clean_a = shared_a.sanitized();
+    let clean_b = shared_b.sanitized();
+    let clean_matrix = shared_matrix.sanitized();
+    let mut library = DownmixPresetLibrary::new();
+    library.insert("Shared A", shared_a);
+    library.insert("Shared B", shared_b);
+    library.insert("Shared Matrix", shared_matrix);
+    save_downmix_presets(&library, &shared).unwrap();
+
+    let scene_path = dir.join("levels/Level.json");
+    let mut scene = Scene::new("linked");
+    assert_eq!(scene.audio_downmix_preset_file(), None);
+    assert!(!scene
+        .to_json()
+        .unwrap()
+        .contains("audio_downmix_preset_file"));
+    scene.set_audio_downmix_preset(" Shared A ");
+    scene.set_audio_downmix_preset_file(" ../presets/shared.json ");
+    assert_eq!(
+        scene.audio_downmix_preset_file(),
+        Some("../presets/shared.json")
+    );
+    let scene_json = scene.to_json().unwrap();
+    assert!(scene_json.contains("\"audio_downmix_preset_file\": \"../presets/shared.json\""));
+    save_scene(&scene, &scene_path).unwrap();
+
+    // Both asset loading and core Scene::load resolve the relative link and merge definitions.
+    let loaded_assets = load_scene(&scene_path).unwrap();
+    let loaded_core = Scene::load(&scene_path).unwrap();
+    for loaded in [&loaded_assets, &loaded_core] {
+        assert_eq!(loaded.audio_downmix_preset(), Some("Shared A"));
+        assert_eq!(
+            loaded.audio_downmix_preset_file(),
+            Some("../presets/shared.json")
+        );
+        assert_eq!(
+            loaded.audio_downmix_presets().get("Shared A"),
+            Some(clean_a)
+        );
+        assert_eq!(
+            loaded.audio_downmix_presets().get("Shared B"),
+            Some(clean_b)
+        );
+        assert_eq!(
+            loaded.audio_downmix_presets().get("Shared Matrix"),
+            Some(clean_matrix)
+        );
+    }
+    let mut fresh = Engine::new();
+    fresh.scene = loaded_core;
+    assert!(fresh.apply_scene_audio_downmix_preset());
+    assert_eq!(fresh.audio_downmix_options(), clean_a);
+    assert_eq!(fresh.audio.downmix_presets().get("Shared A"), Some(clean_a));
+    assert_eq!(fresh.scene_audio.downmix_options(), clean_a);
+    fresh.scene.set_audio_downmix_preset("Shared Matrix");
+    assert!(fresh.apply_scene_audio_downmix_preset());
+    assert_eq!(fresh.audio_downmix_options(), clean_matrix);
+    assert!(fresh.audio_downmix_options().channel_matrix.is_some());
+
+    // Updating the shared file flows into the next load, because the scene stores only a link.
+    let updated_a = DownmixOptions::new()
+        .with_lfe_gain(0.9)
+        .with_center_gain(0.15);
+    let updated_c = DownmixOptions::new().with_left_gain(0.8);
+    let clean_updated_a = updated_a.sanitized();
+    let clean_updated_c = updated_c.sanitized();
+    let mut updated_library = DownmixPresetLibrary::new();
+    updated_library.insert("Shared A", updated_a);
+    updated_library.insert("Shared C", updated_c);
+    save_downmix_presets(&updated_library, &shared).unwrap();
+    let reloaded = load_scene(&scene_path).unwrap();
+    assert_eq!(
+        reloaded.audio_downmix_presets().get("Shared A"),
+        Some(clean_updated_a)
+    );
+    assert_eq!(reloaded.audio_downmix_presets().get("Shared B"), None);
+    assert_eq!(
+        reloaded.audio_downmix_presets().get("Shared C"),
+        Some(clean_updated_c)
+    );
+    let mut fresh = Engine::new();
+    fresh.scene = reloaded;
+    assert!(fresh.apply_scene_audio_downmix_preset());
+    assert_eq!(fresh.audio_downmix_options(), clean_updated_a);
+
+    // Embedded definitions win: a selected embedded name skips the linked file on load.
+    let embedded_a = DownmixOptions::new()
+        .with_lfe_gain(0.2)
+        .with_front_highpass(150.0, CrossoverFilter::LinkwitzRiley2);
+    let clean_embedded_a = embedded_a.sanitized();
+    let mut embedded_scene = Scene::new("embedded-wins");
+    assert_eq!(
+        embedded_scene.set_audio_downmix_preset_with_options("Shared A", embedded_a),
+        None
+    );
+    embedded_scene.set_audio_downmix_preset_file("../presets/shared.json");
+    let embedded_scene_path = dir.join("levels/EmbeddedWins.json");
+    save_scene(&embedded_scene, &embedded_scene_path).unwrap();
+    let embedded_loaded = load_scene(&embedded_scene_path).unwrap();
+    assert_eq!(
+        embedded_loaded.audio_downmix_presets().get("Shared A"),
+        Some(clean_embedded_a)
+    );
+    assert_eq!(
+        embedded_loaded.audio_downmix_presets().get("Shared C"),
+        None
+    );
+
+    // Name-only legacy scenes load unchanged and still resolve from the engine library.
+    let mut legacy = Scene::new("legacy-name-only");
+    legacy.set_audio_downmix_preset("Engine Only");
+    legacy.set_audio_downmix_preset_file("   ");
+    assert_eq!(legacy.audio_downmix_preset_file(), None);
+    assert!(!legacy
+        .to_json()
+        .unwrap()
+        .contains("audio_downmix_preset_file"));
+    let legacy_path = dir.join("levels/Legacy.json");
+    save_scene(&legacy, &legacy_path).unwrap();
+    let legacy_loaded = load_scene(&legacy_path).unwrap();
+    assert!(legacy_loaded.audio_downmix_presets().is_empty());
+    assert_eq!(legacy_loaded.audio_downmix_preset(), Some("Engine Only"));
+    let mut legacy_engine = Engine::new();
+    legacy_engine.define_audio_downmix_preset("Engine Only", updated_c);
+    legacy_engine.scene = legacy_loaded;
+    assert!(legacy_engine.apply_scene_audio_downmix_preset());
+    assert_eq!(legacy_engine.audio_downmix_options(), clean_updated_c);
+
+    // A linked file without the selected name keeps loading; engine libraries still apply.
+    let mut gap = Scene::new("linked-name-gap");
+    gap.set_audio_downmix_preset("Engine Only");
+    gap.set_audio_downmix_preset_file("../presets/shared.json");
+    let gap_path = dir.join("levels/Gap.json");
+    save_scene(&gap, &gap_path).unwrap();
+    let gap_loaded = load_scene(&gap_path).unwrap();
+    assert_eq!(gap_loaded.audio_downmix_presets().get("Engine Only"), None);
+    assert_eq!(
+        gap_loaded.audio_downmix_presets().get("Shared C"),
+        Some(clean_updated_c)
+    );
+    let mut gap_engine = Engine::new();
+    gap_engine.define_audio_downmix_preset("Engine Only", updated_c);
+    gap_engine.scene = gap_loaded;
+    assert!(gap_engine.apply_scene_audio_downmix_preset());
+    assert_eq!(gap_engine.audio_downmix_options(), clean_updated_c);
+
+    // Missing or malformed linked files error on load when the selected name is not embedded.
+    let mut missing = Scene::new("missing-link");
+    missing.set_audio_downmix_preset("Shared A");
+    missing.set_audio_downmix_preset_file("../presets/missing.json");
+    let missing_path = dir.join("levels/Missing.json");
+    save_scene(&missing, &missing_path).unwrap();
+    for error in [
+        load_scene(&missing_path).unwrap_err(),
+        Scene::load(&missing_path).unwrap_err(),
+    ] {
+        assert!(error.contains("linked downmix presets"), "{error}");
+        assert!(error.contains("missing.json"), "{error}");
+    }
+    std::fs::write(dir.join("presets/bad.json"), "{not valid json").unwrap();
+    let mut bad = Scene::new("bad-link");
+    bad.set_audio_downmix_preset("Shared A");
+    bad.set_audio_downmix_preset_file("../presets/bad.json");
+    let bad_path = dir.join("levels/Bad.json");
+    save_scene(&bad, &bad_path).unwrap();
+    let bad_error = load_scene(&bad_path).unwrap_err();
+    assert!(bad_error.contains("linked downmix presets"), "{bad_error}");
+    // Embedded definitions and blank selections never open a missing linked file.
+    let mut embedded_missing = embedded_scene.clone();
+    embedded_missing.set_audio_downmix_preset_file("../presets/missing.json");
+    let embedded_missing_path = dir.join("levels/EmbeddedMissing.json");
+    save_scene(&embedded_missing, &embedded_missing_path).unwrap();
+    let embedded_missing_loaded = load_scene(&embedded_missing_path).unwrap();
+    assert_eq!(
+        embedded_missing_loaded
+            .audio_downmix_presets()
+            .get("Shared A"),
+        Some(clean_embedded_a)
+    );
+    let mut blank = Scene::new("blank-link");
+    blank.set_audio_downmix_preset_file("../presets/missing.json");
+    let blank_path = dir.join("levels/Blank.json");
+    save_scene(&blank, &blank_path).unwrap();
+    assert!(load_scene(&blank_path)
+        .unwrap()
+        .audio_downmix_presets()
+        .is_empty());
+
+    // Project settings resolve a link relative to the settings file the same way.
+    let settings_path = dir.join("ProjectSettings.json");
+    let mut settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert_eq!(settings.audio_downmix_preset_file(), None);
+    assert!(!settings
+        .to_json()
+        .unwrap()
+        .contains("audio_downmix_preset_file"));
+    settings.set_audio_downmix_preset("Shared A");
+    settings.set_audio_downmix_preset_file(" presets/shared.json ");
+    assert_eq!(
+        settings.audio_downmix_preset_file(),
+        Some("presets/shared.json")
+    );
+    settings.save(&settings_path).unwrap();
+    let settings_text = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(settings_text.contains("\"audio_downmix_preset_file\": \"presets/shared.json\""));
+    let loaded_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(
+        loaded_settings.audio_downmix_preset_file(),
+        Some("presets/shared.json")
+    );
+    assert_eq!(
+        loaded_settings.audio_downmix_presets().get("Shared A"),
+        Some(clean_updated_a)
+    );
+    assert_eq!(
+        loaded_settings.audio_downmix_presets().get("Shared C"),
+        Some(clean_updated_c)
+    );
+    let mut fresh_project = Engine::new();
+    assert!(fresh_project.apply_project_audio_downmix_preset(&loaded_settings));
+    assert_eq!(fresh_project.audio_downmix_options(), clean_updated_a);
+    assert_eq!(fresh_project.scene_audio.downmix_options(), clean_updated_a);
+    let settings_json = loaded_settings.to_json().unwrap();
+    assert!(settings_json.contains("\"audio_downmix_preset_file\": \"presets/shared.json\""));
+
+    // Embedded project definitions win without reading the linked file.
+    let mut embedded_settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert_eq!(
+        embedded_settings.set_audio_downmix_preset_with_options("Shared A", embedded_a),
+        None
+    );
+    embedded_settings.set_audio_downmix_preset_file("presets/shared.json");
+    embedded_settings.save(&settings_path).unwrap();
+    let loaded_embedded = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(
+        loaded_embedded.audio_downmix_presets().get("Shared A"),
+        Some(clean_embedded_a)
+    );
+    assert_eq!(
+        loaded_embedded.audio_downmix_presets().get("Shared C"),
+        None
+    );
+
+    // Project linked file failures and legacy name-only settings keep their rules.
+    let mut bad_settings = ProjectSettings::new("Demo", "3d").unwrap();
+    bad_settings.set_audio_downmix_preset("Shared A");
+    bad_settings.set_audio_downmix_preset_file("presets/missing.json");
+    bad_settings.save(&settings_path).unwrap();
+    let error = ProjectSettings::load(&settings_path).unwrap_err();
+    assert!(error.contains("linked downmix presets"), "{error}");
+    assert!(error.contains("missing.json"), "{error}");
+    let mut legacy_settings = ProjectSettings::new("Demo", "3d").unwrap();
+    legacy_settings.set_audio_downmix_preset("Engine Only");
+    let legacy_settings_path = dir.join("LegacySettings.json");
+    legacy_settings.save(&legacy_settings_path).unwrap();
+    let loaded_legacy_settings = ProjectSettings::load(&legacy_settings_path).unwrap();
+    assert!(loaded_legacy_settings.audio_downmix_presets().is_empty());
+    let mut legacy_project = Engine::new();
+    legacy_project.define_audio_downmix_preset("Engine Only", updated_c);
+    assert!(legacy_project.apply_project_audio_downmix_preset(&loaded_legacy_settings));
+    assert_eq!(legacy_project.audio_downmix_options(), clean_updated_c);
+    let mut gap_settings = ProjectSettings::new("Demo", "3d").unwrap();
+    gap_settings.set_audio_downmix_preset("Engine Only");
+    gap_settings.set_audio_downmix_preset_file("presets/shared.json");
+    gap_settings.save(&settings_path).unwrap();
+    let gap_settings = ProjectSettings::load(&settings_path).unwrap();
+    assert_eq!(
+        gap_settings.audio_downmix_presets().get("Engine Only"),
+        None
+    );
+    let mut gap_project = Engine::new();
+    gap_project.define_audio_downmix_preset("Engine Only", updated_c);
+    assert!(gap_project.apply_project_audio_downmix_preset(&gap_settings));
+    assert_eq!(gap_project.audio_downmix_options(), clean_updated_c);
+    let mut blank_settings = ProjectSettings::new("Demo", "3d").unwrap();
+    assert_eq!(blank_settings.audio_downmix_preset_file(), None);
+    blank_settings.set_audio_downmix_preset_file("  ");
+    assert_eq!(blank_settings.audio_downmix_preset_file(), None);
+    blank_settings.set_audio_downmix_preset_file("presets/missing.json");
+    blank_settings.set_audio_downmix_preset_file("");
+    blank_settings.set_audio_downmix_preset_file("presets/missing.json");
+    blank_settings.save(&settings_path).unwrap();
+    assert!(ProjectSettings::load(&settings_path).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn channel_matrix_routes_through_clip_mix_builtin_and_scene_engines() {
+    use crate::audio::{AudioEngine, ChannelMatrix, SceneAudioEngine};
+    use crate::core::Scene;
+
+    let frame = [0.5f32, 0.2, 0.1, 0.3, 0.4, 0.0];
+    let clip = AudioClip::new("surround", 1_000, 6, frame.to_vec()).with_channel_mask(0x3F);
+    let matrix = ChannelMatrix::new()
+        .with_gain(0, 0, 0.25)
+        .with_gain(0, 3, 0.5)
+        .with_gain(1, 1, 0.75)
+        .with_gain(2, 4, 0.5)
+        .with_gain(3, 5, 0.25);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.0)
+        .with_lfe_gain(0.0)
+        .with_bass_redirect(180.0, 1.0)
+        .with_channel_matrix(matrix);
+    let clean_options = options.sanitized();
+    assert_eq!(clean_options.channel_matrix, Some(matrix.sanitized()));
+
+    for (channels, mask) in [(2u16, 0x3u32), (4, 0x33), (6, 0x3F), (8, 0x63F)] {
+        let expected = clip.downmix_to_with_options(channels, mask, options);
+
+        let mixed = mix_clips_to_with_options(std::slice::from_ref(&clip), channels, mask, options);
+        assert_eq!((mixed.channels, mixed.channel_mask), (channels, mask));
+        for (actual, want) in mixed.samples.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "matrix mix_clips {channels}ch: {actual} vs {want}"
+            );
+        }
+
+        let mut builtin_scene = Scene::new("matrix");
+        let entity = builtin_scene.create_game_object("Surround");
+        builtin_scene
+            .get_mut(entity)
+            .unwrap()
+            .add(AudioSource::new(clip.clone()));
+        let mut builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_channel_mask(mask)
+            .with_downmix_options(options);
+        if channels > 2 {
+            assert_eq!(builtin.channel_mask(), Some(mask));
+        } else {
+            assert_eq!(builtin.channel_mask(), None);
+        }
+        assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+        let builtin_out = builtin.take_buffer();
+        for (actual, want) in builtin_out.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "matrix builtin {channels}ch: {actual} vs {want}"
+            );
+        }
+        let expected_mask = if channels > 2 { mask } else { 0 };
+        let builtin_offline = builtin
+            .render_to_buffer(&builtin_scene, 1.0 / 1_000.0)
+            .unwrap();
+        assert_eq!(builtin_offline.channel_mask, expected_mask);
+        for (actual, want) in builtin_offline.samples.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "matrix builtin offline {channels}ch: {actual} vs {want}"
+            );
+        }
+
+        let mut core_scene = Scene::new("matrix");
+        let entity = core_scene.create_game_object("Surround");
+        core_scene
+            .get_mut(entity)
+            .unwrap()
+            .add(AudioSource::new(clip.clone()));
+        let mut core = SceneAudioEngine::new(1_000, channels)
+            .with_channel_mask(mask)
+            .with_downmix_options(options);
+        if channels > 2 {
+            assert_eq!(core.channel_mask(), Some(mask));
+        } else {
+            assert_eq!(core.channel_mask(), None);
+        }
+        assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+        let core_out = core.take_buffer();
+        assert_eq!(core_out.len(), expected.samples.len());
+        for (actual, want) in core_out.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "matrix core {channels}ch: {actual} vs {want}"
+            );
+        }
+        for (core_sample, builtin_sample) in core_out.iter().zip(&builtin_out) {
+            assert!(
+                (core_sample - builtin_sample).abs() < 1e-5,
+                "matrix parity {channels}ch: {core_sample} vs {builtin_sample}"
+            );
+        }
+        let core_offline = core.render_to_buffer(&core_scene, 1.0 / 1_000.0).unwrap();
+        assert_eq!(core_offline.channel_mask, expected_mask);
+        for (actual, want) in core_offline.samples.iter().zip(&expected.samples) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "matrix core offline {channels}ch: {actual} vs {want}"
+            );
+        }
+    }
+}

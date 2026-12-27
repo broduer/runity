@@ -26,6 +26,10 @@ pub struct Scene {
     /// Optional name of the audio downmix preset selected for this scene.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_downmix_preset: Option<String>,
+    /// Optional path to a linked external downmix preset library JSON file. Relative paths
+    /// resolve from the scene file folder on load when the selected preset is not embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_downmix_preset_file: Option<String>,
     /// Named downmix preset definitions saved with this scene. Empty in older scene files,
     /// which stored only `audio_downmix_preset` and resolve that name against the engine
     /// library.
@@ -48,6 +52,7 @@ impl Scene {
             objects: BTreeMap::new(),
             roots: Vec::new(),
             audio_downmix_preset: None,
+            audio_downmix_preset_file: None,
             audio_downmix_presets: DownmixPresetLibrary::new(),
             next_id: 1,
         }
@@ -818,6 +823,19 @@ impl Scene {
         self.audio_downmix_preset.as_deref()
     }
 
+    /// Returns the optional linked external downmix preset library file path.
+    pub fn audio_downmix_preset_file(&self) -> Option<&str> {
+        self.audio_downmix_preset_file.as_deref()
+    }
+
+    /// Sets or clears the linked external downmix preset library file path; a blank path
+    /// clears it. Relative paths resolve from the scene file folder on load when the selected
+    /// preset is not embedded.
+    pub fn set_audio_downmix_preset_file(&mut self, path: impl Into<String>) {
+        let path = path.into().trim().to_string();
+        self.audio_downmix_preset_file = (!path.is_empty()).then_some(path);
+    }
+
     /// Returns the downmix preset definitions stored with this scene.
     pub fn audio_downmix_presets(&self) -> &DownmixPresetLibrary {
         &self.audio_downmix_presets
@@ -880,6 +898,7 @@ impl Scene {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut scene = Scene::from_json(&text)?;
+        crate::assets::resolve_scene_downmix_presets(&mut scene, path)?;
         crate::assets::resolve_scene_assets(&mut scene, path)?;
         crate::animation::resolve_scene_animation_clips(&mut scene, path)?;
         Ok(scene)
