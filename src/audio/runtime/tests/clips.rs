@@ -805,6 +805,21 @@ fn downmix_presets_apply_to_engines_scenes_and_projects() {
     assert_eq!(game.scene_audio.downmix_options(), clean);
     assert!(!game.use_audio_downmix_preset("Missing"));
 
+    // Presets defined on one backend library are mirrored and visible to top-level Engine.
+    game.scene_audio
+        .define_downmix_preset("Scene Only", scene_options);
+    assert!(game.use_audio_downmix_preset("Scene Only"));
+    assert_eq!(game.audio.downmix_options(), scene_options.sanitized());
+    assert_eq!(
+        game.scene_audio.downmix_options(),
+        scene_options.sanitized()
+    );
+    assert!(game.audio.downmix_presets().contains("Scene Only"));
+    assert_eq!(
+        game.audio.downmix_presets().get("Scene Only"),
+        Some(scene_options.sanitized())
+    );
+
     let mut scene = Scene::new("preset-scene");
     assert_eq!(scene.audio_downmix_preset(), None);
     assert!(!scene.to_json().unwrap().contains("audio_downmix_preset"));
@@ -846,6 +861,7 @@ fn downmix_presets_apply_to_engines_scenes_and_projects() {
         .unwrap();
     assert!(other_game.use_audio_downmix_preset("Room"));
     assert_eq!(other_game.audio_downmix_options(), clean);
+    assert!(other_game.audio_downmix_presets().contains("Scene Only"));
     assert!(other_game.scene_audio.use_downmix_preset("Room"));
     assert_eq!(other_game.scene_audio.downmix_options(), clean);
     let _ = std::fs::remove_dir_all(&dir);

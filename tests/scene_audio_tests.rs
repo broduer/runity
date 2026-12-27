@@ -1903,18 +1903,7 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
         samples.extend_from_slice(&[0.1, 0.2, 0.3, value, 0.4, 0.5]);
     }
     let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
-    let options = DownmixOptions::new()
-        .with_lfe_gain(0.5)
-        .with_center_gain(0.5)
-        .with_surround_gain(0.5)
-        .with_lfe_crossover_hz(200.0)
-        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
-        .with_lfe_delay_ms(2.0)
-        .with_bass_redirect(180.0, 0.6)
-        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
-        .with_speaker_delay_ms(0, 1.0)
-        .with_speaker_delay_ms(4, 1.0)
-        .with_speaker_delay_ms(3, 1.0);
+    let options = bass_management_options();
     let expected = clip.to_stereo_with_options(options);
     let expected_samples = &expected.samples;
     assert_eq!(expected_samples.len(), 8);
@@ -2001,6 +1990,7 @@ fn lfe_management_clip(values: &[f32]) -> AudioClip {
 fn bass_management_options() -> DownmixOptions {
     DownmixOptions::new()
         .with_lfe_gain(0.5)
+        .with_center_gain(0.5)
         .with_surround_gain(0.5)
         .with_lfe_crossover_hz(200.0)
         .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)

@@ -353,20 +353,36 @@ impl Engine {
     }
 
     /// Applies a named downmix preset to both audio backends, returning `true` when it exists.
+    ///
+    /// The preset may be defined on either backend's preset library; when found, it is copied
+    /// to both libraries before applying it so the backend libraries stay in sync.
     pub fn use_audio_downmix_preset(&mut self, name: &str) -> bool {
-        let Some(options) = self.audio.downmix_presets().get(name) else {
+        let options = self
+            .audio
+            .downmix_presets()
+            .get(name)
+            .or_else(|| self.scene_audio.downmix_presets().get(name));
+        let Some(options) = options else {
             return false;
         };
+        self.define_audio_downmix_preset(name, options);
         self.set_audio_downmix_options(options);
         true
     }
 
     /// Saves the audio downmix presets to `path` as versioned JSON.
+    ///
+    /// The saved library is the union of both backend preset libraries, with the built-in
+    /// backend's options winning when the same name exists in both.
     pub fn save_audio_downmix_presets(
         &self,
         path: impl AsRef<std::path::Path>,
     ) -> Result<(), String> {
-        self.audio.save_downmix_presets(path)
+        let mut presets = self.scene_audio.downmix_presets().clone();
+        for (name, options) in self.audio.downmix_presets().iter() {
+            presets.insert(name, options);
+        }
+        presets.save(path)
     }
 
     /// Loads audio downmix presets from `path` and installs them on both backends.
