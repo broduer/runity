@@ -2401,7 +2401,9 @@ fn bass_redirection_extracts_non_lfe_bass_for_every_layout() {
     let alpha = (-std::f64::consts::TAU * 250.0 / 1_000.0).exp() as f32;
     let options = DownmixOptions::new()
         .with_lfe_gain(1.0)
-        .with_bass_redirect(250.0, 1.0);
+        .with_bass_redirect(250.0, 1.0)
+        .with_bass_redirect_highpass(false);
+    assert!(DownmixOptions::new().bass_redirect_highpass);
     assert_eq!(options.sanitized(), options);
     assert_eq!(options.lfe_crossover_filter, CrossoverFilter::OnePole);
     assert_eq!(options.bass_redirect_filter, CrossoverFilter::OnePole);
@@ -2464,6 +2466,26 @@ fn bass_redirection_extracts_non_lfe_bass_for_every_layout() {
     assert!((wide_stereo.sample(0, 1) - lfe_path).abs() < 1e-5);
     assert!((wide_mono.sample(0, 0) - (0.4 / 7.0 + lfe_path)).abs() < 1e-5);
 
+    // Default high-pass mode removes redirected bass from the non-LFE main speakers, so a
+    // one-pole redirect with unity LFE gain and no LFE crossover or delay preserves the mono
+    // fold exactly while moving bass into the LFE path.
+    let split = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_bass_redirect(250.0, 1.0);
+    assert!(split.bass_redirect_highpass);
+    let split_stereo = surround.to_stereo_with_options(split);
+    let split_mono = surround.to_mono_with_options(split);
+    let low = (1.0 - alpha) * 0.5;
+    let high = 0.5 - low;
+    assert!((split_mono.sample(0, 0) - 0.5 / 5.0).abs() < 1e-6);
+    assert!((split_stereo.sample(0, 0) - (high / 3.0 + low / 5.0)).abs() < 1e-5);
+    assert!((split_stereo.sample(0, 1) - low / 5.0).abs() < 1e-5);
+    let added = surround.to_stereo_with_options(options);
+    let added_mono = surround.to_mono_with_options(options);
+    assert!((added_mono.sample(0, 0) - (0.5 / 5.0 + low / 5.0)).abs() < 1e-5);
+    assert!(split_stereo.sample(0, 0) < added.sample(0, 0));
+    assert!((split_stereo.sample(0, 1) - added.sample(0, 1)).abs() < 1e-6);
+
     // Sanitizing clears negative redirect cutoff and clamps speaker delays to 500 ms.
     let dirty = DownmixOptions::new()
         .with_bass_redirect_hz(-10.0)
@@ -2511,6 +2533,19 @@ fn linkwitz_riley_lfe_crossover_math_bypass_and_reset() {
         clip.to_stereo_with_options(options.with_lfe_crossover_filter(CrossoverFilter::OnePole));
     assert!((one_pole.sample(0, 0) - (1.0 - alpha)).abs() < 1e-6);
     assert!(folded.sample(0, 0) < one_pole.sample(0, 0));
+
+    // Linkwitz-Riley bass redirection low-passes with two sections and removes bass from the
+    // main speakers with two complementary high-pass sections.
+    let stereo_clip = AudioClip::new(vec![0.5, 0.0], rate, 2).with_channel_mask(0x3);
+    let split = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_bass_redirect_hz(cutoff)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2);
+    let redirected = stereo_clip.to_stereo_with_options(split);
+    let low = (1.0 - alpha) * (1.0 - alpha) * 0.5;
+    let high = alpha * alpha * 0.5;
+    assert!((redirected.sample(0, 0) - (high + low / 2.0)).abs() < 1e-6);
+    assert!((redirected.sample(0, 1) - low / 2.0).abs() < 1e-6);
 
     // A cutoff at half the sample rate bypasses either filter shape.
     for filter in [CrossoverFilter::OnePole, CrossoverFilter::LinkwitzRiley2] {
@@ -2595,6 +2630,7 @@ fn speaker_delays_bass_redirection_order_and_mixer_chunk_consistency() {
         .with_bass_redirect_hz(250.0)
         .with_bass_redirect_gain(0.5)
         .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_bass_redirect_highpass(false)
         .with_lfe_crossover_hz(125.0)
         .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2)
         .with_lfe_delay_ms(1.0);
@@ -2738,12 +2774,14 @@ fn downmix_presets_round_trip_save_load_and_validate() {
         legacy_options.bass_redirect_filter,
         CrossoverFilter::OnePole
     );
+    assert!(legacy_options.bass_redirect_highpass);
     assert_eq!(legacy_options.speaker_delays_ms, [0.0; 18]);
 
     let full = DownmixOptions::new()
         .with_speaker_delay_ms(5, 2.5)
         .with_bass_redirect(120.0, 0.75)
         .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley2)
+        .with_bass_redirect_highpass(false)
         .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley2);
     let options_json = serde_json::to_string(&full).unwrap();
     assert!(options_json.contains("linkwitz_riley_2"));
@@ -2777,4 +2815,50 @@ fn downmix_presets_round_trip_save_load_and_validate() {
     assert!(library.save("").is_err());
     assert!(DownmixPresetLibrary::load(dir.join("missing.json")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delay_lines_share_a_bounded_memory_budget_at_high_sample_rates() {
+    let rate = 1_536_000u32;
+    let options = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_speaker_delay_ms(0, 500.0)
+        .with_speaker_delay_ms(1, 500.0)
+        .with_lfe_delay_ms(500.0);
+    let mut processor = DownmixProcessor::new(0x3F, 6, rate, options);
+    assert!(processor.matches(0x3F, 6, rate, options));
+    let mut out = [0.0f32; 2];
+    processor.fold_frame(&[0.5, 0.5, 0.0, 0.0, 0.0, 0.0], 2, &mut out);
+    assert_eq!(out, [0.0, 0.0]);
+    let mut first_sound = None;
+    for frame in 1..=768_000usize {
+        processor.fold_frame(&[0.0; 6], 2, &mut out);
+        if out[0].abs() > 0.0 || out[1].abs() > 0.0 {
+            first_sound = Some(frame);
+            break;
+        }
+    }
+    let first_sound = first_sound.expect("scaled speaker delays still deliver audio");
+    assert!(first_sound > 100_000, "delay was {first_sound} frames");
+    assert!(
+        first_sound < 768_000,
+        "delay should be scaled below 500 ms at 1.536 MHz"
+    );
+    assert_eq!(
+        processor.options().speaker_delays_ms[0],
+        500.0,
+        "requested options stay unchanged"
+    );
+    // All 18 speaker bits at 500 ms near 1.5 MHz share the same budget without huge buffers.
+    let all = DownmixOptions::new()
+        .with_lfe_gain(1.0)
+        .with_speaker_delays_ms([500.0; 18])
+        .with_lfe_delay_ms(500.0);
+    let mut full = DownmixProcessor::new(0x3FFFF, 18, rate, all);
+    let mut full_out = [1.0f32; 2];
+    full.fold_frame(&[0.0; 18], 2, &mut full_out);
+    assert_eq!(full_out, [0.0, 0.0]);
+    full.reset();
+    full.fold_frame(&[1.0; 18], 2, &mut full_out);
+    assert_eq!(full_out, [0.0, 0.0]);
 }
