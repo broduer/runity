@@ -53,8 +53,8 @@ fn sanitize_scene_cursor(time: f32) -> f32 {
 pub struct AudioEngine {
     /// Output sample rate in Hz.
     pub sample_rate: u32,
-    /// Output channels (1 = mono, 2 = stereo; wider layouts use `channel_mask`, with 6
-    /// channels defaulting to 5.1 and 8 channels defaulting to 7.1).
+    /// Output channels (`1` = mono, `2` = stereo, `3..=32` = wide; wider layouts use
+    /// `channel_mask`, with 6 channels defaulting to 5.1 and 8 channels defaulting to 7.1).
     pub channels: u16,
     /// Mixer holding the buses and effects used during rendering.
     pub mixer: AudioMixer,
@@ -121,9 +121,10 @@ impl AudioEngine {
         self
     }
 
-    /// Sets the output channel count, clamped to `1..=8`.
+    /// Sets the output channel count, clamped to `1..=32` like the core mixer and
+    /// `SceneAudioEngine`.
     pub fn with_channels(mut self, channels: u16) -> Self {
-        self.channels = channels.clamp(1, 8);
+        self.channels = channels.clamp(1, 32);
         self
     }
 
@@ -132,10 +133,11 @@ impl AudioEngine {
     ///
     /// With a valid mask that includes the low-frequency lane (bit `3`), wide output runs the
     /// shared wide LFE processor: matching source speakers map to their target lanes and the
-    /// processed low-frequency path goes to the target low-frequency lane. Six-channel output
-    /// with no mask defaults to 5.1 (`0x3F`) and eight-channel output defaults to 7.1 (`0x63F`).
-    /// A non-zero mask that is invalid for the output channel count disables wide LFE
-    /// processing.
+    /// processed low-frequency path goes to the target low-frequency lane. Mask resolution is
+    /// shared with the core mixer and `SceneAudioEngine` through `effective_channel_mask`:
+    /// six-channel output with no mask defaults to 5.1 (`0x3F`), eight-channel output defaults
+    /// to 7.1 (`0x63F`), and a non-zero mask that is invalid for the output channel count
+    /// disables wide LFE processing.
     pub fn with_channel_mask(mut self, mask: u32) -> Self {
         self.channel_mask = mask;
         self
@@ -152,27 +154,13 @@ impl AudioEngine {
     /// (`0x3F`) / 7.1 (`0x63F`) mask for 6 / 8 output channels. Returns `None` for mono/stereo
     /// output, other channel counts without an explicit mask, or an invalid non-zero mask.
     pub fn channel_mask(&self) -> Option<u32> {
-        let out_channels = self.channels.clamp(1, 8) as usize;
+        let out_channels = self.channels.clamp(1, 32) as usize;
         let mask = self.effective_output_mask(out_channels);
         (mask != 0).then_some(mask)
     }
 
     fn effective_output_mask(&self, channels: usize) -> u32 {
-        if channels <= 2 {
-            return 0;
-        }
-        if self.channel_mask != 0 {
-            return if ::audio::is_valid_channel_mask(self.channel_mask, channels as u16) {
-                self.channel_mask
-            } else {
-                0
-            };
-        }
-        match channels {
-            6 => 0x3F,
-            8 => 0x63F,
-            _ => 0,
-        }
+        ::audio::effective_channel_mask(channels as u16, self.channel_mask)
     }
 
     /// Sets the downmix options used for masked multichannel folds and returns the engine.
@@ -190,7 +178,7 @@ impl AudioEngine {
 
     /// Returns the downmix options used for masked folds.
     pub fn downmix_options(&self) -> DownmixOptions {
-        self.downmix
+        self.downmix.clone()
     }
 
     /// Returns the named downmix presets known to this engine.
@@ -321,7 +309,7 @@ impl AudioEngine {
 
     /// Number of frames currently waiting in the output buffer.
     pub fn buffered_frames(&self) -> usize {
-        let ch = self.channels.max(1) as usize;
+        let ch = self.channels.clamp(1, 32) as usize;
         self.buffer.len() / ch
     }
 
@@ -403,7 +391,7 @@ impl AudioEngine {
             return 0;
         }
         let sr = self.sample_rate.max(1);
-        let out_channels = self.channels.clamp(1, 8) as usize;
+        let out_channels = self.channels.clamp(1, 32) as usize;
         let out_mask = self.effective_output_mask(out_channels);
         let frames = ((dt as f64 * sr as f64).round() as usize).min(sr as usize * 30);
         if frames == 0 {
@@ -505,7 +493,7 @@ impl AudioEngine {
                 spatial_blend: src.spatial_blend,
                 min_distance: src.min_distance,
                 max_distance: src.max_distance,
-                downmix: self.downmix,
+                downmix: self.downmix.clone(),
             };
             let buf = bus_buffers
                 .entry(bus_name)
@@ -560,7 +548,7 @@ impl AudioEngine {
                 spatial_blend: shot.spatial_blend,
                 min_distance: shot.min_distance,
                 max_distance: shot.max_distance,
-                downmix: self.downmix,
+                downmix: self.downmix.clone(),
             };
             let buf = bus_buffers
                 .entry(bus_name)
@@ -645,10 +633,10 @@ impl AudioEngine {
     fn fresh_offline_engine(&self) -> AudioEngine {
         AudioEngine {
             sample_rate: self.sample_rate,
-            channels: self.channels,
+            channels: self.channels.clamp(1, 32),
             mixer: self.mixer.clone(),
             master_volume: self.master_volume,
-            downmix: self.downmix,
+            downmix: self.downmix.clone(),
             channel_mask: self.channel_mask,
             buffer: Vec::new(),
             one_shots: self.one_shots.clone(),
@@ -703,7 +691,7 @@ impl AudioEngine {
             remaining = remaining.saturating_sub(chunk);
         }
         let rendered = AudioClip::new("OfflineRender", sr, offline.channels, out);
-        let mask = offline.effective_output_mask(offline.channels.clamp(1, 8) as usize);
+        let mask = offline.channel_mask().unwrap_or(0);
         Ok(if mask != 0 {
             rendered.with_channel_mask(mask)
         } else {

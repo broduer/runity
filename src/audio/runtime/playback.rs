@@ -166,7 +166,7 @@ pub(super) fn render_clip_into(
                         clip.channel_mask,
                         src_channels,
                         sample_rate.max(1),
-                        params.downmix,
+                        params.downmix.clone(),
                     ),
                     DownmixProcessorState::Wide(_) => false,
                 }
@@ -180,7 +180,7 @@ pub(super) fn render_clip_into(
                 clip.channel_mask,
                 src_channels,
                 sample_rate.max(1),
-                params.downmix,
+                params.downmix.clone(),
             ),
         };
         Some(DownmixProcessorState::Narrow(narrow))
@@ -195,7 +195,7 @@ pub(super) fn render_clip_into(
                         target_mask,
                         out_channels,
                         sample_rate.max(1),
-                        params.downmix,
+                        params.downmix.clone(),
                     ),
                     DownmixProcessorState::Narrow(_) => false,
                 }
@@ -211,7 +211,7 @@ pub(super) fn render_clip_into(
                 target_mask,
                 out_channels,
                 sample_rate.max(1),
-                params.downmix,
+                params.downmix.clone(),
             ),
         };
         wide.map(DownmixProcessorState::Wide)

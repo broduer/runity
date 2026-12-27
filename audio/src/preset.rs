@@ -80,7 +80,7 @@ impl Serialize for DownmixPresetLibrary {
     {
         let mut sequence = serializer.serialize_seq(Some(self.presets.len()))?;
         for (name, options) in &self.presets {
-            sequence.serialize_element(&DownmixPreset::new(name.clone(), *options))?;
+            sequence.serialize_element(&DownmixPreset::new(name.clone(), options.clone()))?;
         }
         sequence.end()
     }
@@ -166,7 +166,7 @@ impl DownmixPresetLibrary {
 
     /// Returns the sanitized options stored under `name`.
     pub fn get(&self, name: &str) -> Option<DownmixOptions> {
-        self.presets.get(name.trim()).copied()
+        self.presets.get(name.trim()).cloned()
     }
 
     /// Removes preset `name` and returns its options, if it existed.
@@ -198,7 +198,7 @@ impl DownmixPresetLibrary {
     pub fn iter(&self) -> impl Iterator<Item = (&str, DownmixOptions)> + '_ {
         self.presets
             .iter()
-            .map(|(name, options)| (name.as_str(), *options))
+            .map(|(name, options)| (name.as_str(), options.clone()))
     }
 
     /// Serializes the library to versioned pretty JSON with sorted preset entries.
@@ -208,7 +208,7 @@ impl DownmixPresetLibrary {
             presets: self
                 .presets
                 .iter()
-                .map(|(name, options)| DownmixPreset::new(name.clone(), *options))
+                .map(|(name, options)| DownmixPreset::new(name.clone(), options.clone()))
                 .collect(),
         };
         serde_json::to_string_pretty(&file)

@@ -299,27 +299,28 @@ impl AudioClip {
         } else {
             0
         };
-        let mut fold = if dst_ch <= 2 {
-            Some(DownmixProcessor::new(
-                src_mask,
-                src_ch,
-                self.sample_rate,
-                options,
-            ))
-        } else {
-            None
-        };
-        let mut wide = if dst_ch > 2 {
-            WideDownmixProcessor::new(
-                src_mask,
-                src_ch,
-                channel_mask,
-                dst_ch,
-                self.sample_rate,
-                options,
+        let (mut fold, mut wide) = if dst_ch <= 2 {
+            (
+                Some(DownmixProcessor::new(
+                    src_mask,
+                    src_ch,
+                    self.sample_rate,
+                    options,
+                )),
+                None,
             )
         } else {
-            None
+            (
+                None,
+                WideDownmixProcessor::new(
+                    src_mask,
+                    src_ch,
+                    channel_mask,
+                    dst_ch,
+                    self.sample_rate,
+                    options,
+                ),
+            )
         };
         let route = if dst_ch <= 2 || wide.is_some() {
             None

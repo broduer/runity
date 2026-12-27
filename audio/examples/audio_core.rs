@@ -1,9 +1,9 @@
 //! Runnable tour of the deterministic audio core crate.
 
 use audio::{
-    spatial_lane_gains, AudioClip, AudioEngine, AudioMixer, AudioSource, ChannelMatrix,
-    CrossoverFilter, DownmixOptions, DownmixPresetLibrary, NullAudioEngine, PlayState,
-    SpatialListener, WavEncoding, WavStream,
+    effective_channel_mask, spatial_lane_gains, AudioClip, AudioEngine, AudioMixer, AudioSource,
+    ChannelMatrix, CrossoverFilter, DownmixOptions, DownmixPresetLibrary, NullAudioEngine,
+    PlayState, SpatialListener, WavEncoding, WavStream,
 };
 
 fn main() {
@@ -195,7 +195,7 @@ fn main() {
         .with_speaker_delay_ms(0, 1.0)
         .with_speaker_delay_ms(3, 1.0)
         .with_lfe_delay_ms(1.0);
-    let redirected = redirect_clip.to_stereo_with_options(redirect_options);
+    let redirected = redirect_clip.to_stereo_with_options(redirect_options.clone());
     println!(
         "bass redirect: LR2 + delays -> left frame0={:.3}, frame1={:.3}, frame2={:.3}",
         redirected.sample(0, 0),
@@ -217,7 +217,7 @@ fn main() {
         .with_front_highpass(120.0, CrossoverFilter::LinkwitzRiley4)
         .with_back_highpass(160.0, CrossoverFilter::LinkwitzRiley2)
         .with_speaker_highpass_hz(0, Some(0.0));
-    let advanced_stereo = redirect_clip.to_stereo_with_options(advanced);
+    let advanced_stereo = redirect_clip.to_stereo_with_options(advanced.clone());
     println!(
         "crossover routing: LR4 + per-speaker high-pass -> left frame0={:.3}, frame1={:.3}",
         advanced_stereo.sample(0, 0),
@@ -227,7 +227,8 @@ fn main() {
 
     // Wide 5.1/7.1 targets get a real LFE output lane: bass management runs and the LFE lane
     // carries redirected bass without stereo lfe_gain scaling.
-    let wide_target = redirect_clip.downmix_to_with_options(8, 0x63F, advanced.with_lfe_gain(0.1));
+    let wide_target =
+        redirect_clip.downmix_to_with_options(8, 0x63F, advanced.clone().with_lfe_gain(0.1));
     let wide_unscaled =
         redirect_clip.downmix_to_with_options(8, 0x63F, advanced.with_lfe_gain(1.0));
     println!(
@@ -257,8 +258,8 @@ fn main() {
     let matrix_options = DownmixOptions::new()
         .with_center_gain(0.0)
         .with_lfe_gain(0.0)
-        .with_channel_matrix(matrix);
-    let matrix_quad = surround.downmix_to_with_options(4, 0x33, matrix_options);
+        .with_channel_matrix(matrix.clone());
+    let matrix_quad = surround.downmix_to_with_options(4, 0x33, matrix_options.clone());
     println!(
         "gain matrix: 5.1 -> quad mask=0x{:X} lanes={:.3}/{:.3}/{:.3}/{:.3}",
         matrix_quad.channel_mask().unwrap_or(0),
@@ -273,6 +274,17 @@ fn main() {
     assert!((matrix_quad.sample(0, 3) - 0.125).abs() < 1e-4);
     assert_eq!(matrix_quad.channel_mask(), Some(0x33));
     assert_eq!(matrix_options.channel_matrix, Some(matrix.sanitized()));
+    assert_eq!(matrix.len(), 6);
+    assert_eq!(effective_channel_mask(10, 0x3FF), 0x3FF);
+    assert_eq!(effective_channel_mask(6, 0), 0x3F);
+    assert_eq!(effective_channel_mask(8, 0), 0x63F);
+    println!(
+        "shared wide rule: default 5.1={:#X}, 7.1={:#X}, 10ch explicit={:#X}; sparse matrix entries={}",
+        effective_channel_mask(6, 0),
+        effective_channel_mask(8, 0),
+        effective_channel_mask(10, 0x3FF),
+        matrix.len()
+    );
 
     // The core mixer keeps the wide 5.1 LFE output lane with the same category gains.
     let mut wide_target_source = AudioSource::new(surround.clone());
@@ -300,8 +312,8 @@ fn main() {
 
     // Named bass-management profiles save as versioned JSON and load with defaults intact.
     let mut presets = DownmixPresetLibrary::with_builtins();
-    assert_eq!(presets.insert("Example", redirect_options), None);
-    assert_eq!(presets.insert("Matrix", matrix_options), None);
+    assert_eq!(presets.insert("Example", redirect_options.clone()), None);
+    assert_eq!(presets.insert("Matrix", matrix_options.clone()), None);
     let preset_json = presets.to_json().expect("serialize presets");
     let loaded_presets = DownmixPresetLibrary::from_json(&preset_json).expect("parse presets");
     assert_eq!(

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::clip::AudioClip;
-use crate::mask::{is_valid_channel_mask, DownmixOptions, DownmixProcessor, WideDownmixProcessor};
+use crate::mask::{DownmixOptions, DownmixProcessor, WideDownmixProcessor};
 use crate::source::{AudioSource, PlayState};
 use crate::spatial::{spatial_lane_gains, SpatialListener};
 use crate::stream::WavStream;
@@ -104,22 +104,7 @@ impl AudioMixer {
     }
 
     fn effective_channel_mask(&self) -> u32 {
-        let channels = self.channels.clamp(1, 32) as usize;
-        if channels <= 2 {
-            return 0;
-        }
-        if self.channel_mask != 0 {
-            return if is_valid_channel_mask(self.channel_mask, channels as u16) {
-                self.channel_mask
-            } else {
-                0
-            };
-        }
-        match channels {
-            6 => 0x3F,
-            8 => 0x63F,
-            _ => 0,
-        }
+        crate::mask::effective_channel_mask(self.channels, self.channel_mask)
     }
 
     /// Sets the downmix options and returns the mixer.
@@ -137,7 +122,7 @@ impl AudioMixer {
 
     /// Returns the downmix options used by this mixer.
     pub fn downmix_options(&self) -> DownmixOptions {
-        self.downmix
+        self.downmix.clone()
     }
 
     /// Removes stored low-frequency filter and delay state for a stable voice key set with
@@ -234,7 +219,7 @@ impl AudioMixer {
         output.fill(0.0);
         let output_rate = self.sample_rate;
         let target_mask = self.effective_channel_mask();
-        let options = self.downmix;
+        let options = self.downmix.sanitized();
         let mut seen_keys = BTreeSet::new();
         for (index, source) in sources.iter_mut().enumerate() {
             let key = source
@@ -261,7 +246,7 @@ impl AudioMixer {
                     output_rate,
                     target_mask,
                     listener,
-                    options,
+                    &options,
                     &mut state,
                 );
             } else if let Some(stream) = source.cloned_stream() {
@@ -274,7 +259,7 @@ impl AudioMixer {
                     output_rate,
                     target_mask,
                     listener,
-                    options,
+                    &options,
                     &mut state,
                 );
             } else {
@@ -427,7 +412,7 @@ fn mix_source(
     output_rate: u32,
     target_mask: u32,
     listener: Option<SpatialListener>,
-    options: DownmixOptions,
+    options: &DownmixOptions,
     state: &mut Option<VoiceDownmixState>,
 ) {
     let media_frames = media.frames();
@@ -459,7 +444,7 @@ fn mix_source(
     if source.looping {
         cursor = cursor.rem_euclid(media_frames_f);
     }
-    let options = options.sanitized();
+    let options = options.clone();
     let epoch = source.playback_epoch();
     let reusable = state
         .take()
@@ -475,7 +460,7 @@ fn mix_source(
                                 media.channel_mask(),
                                 media_channels,
                                 output_rate,
-                                options,
+                                options.clone(),
                             )
                     }
                     MixerProcessor::Wide(processor) => {
@@ -486,7 +471,7 @@ fn mix_source(
                                 target_mask,
                                 output_channels,
                                 output_rate,
-                                options,
+                                options.clone(),
                             )
                     }
                 }

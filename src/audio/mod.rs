@@ -22,11 +22,12 @@ mod runtime;
 mod scene;
 
 pub use ::audio::{
-    spatial_lane_gains, AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine,
-    AudioMixer as CoreAudioMixer, AudioSource as CoreAudioSource, ChannelMatrix, ClipHandle,
-    CrossoverFilter, DownmixOptions, DownmixPlan, DownmixPreset, DownmixPresetLibrary,
-    DownmixProcessor, NullAudioEngine, PlayState, SpatialListener, WavEncoding,
-    WavStream as CoreWavStream, WideDownmixProcessor, CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
+    effective_channel_mask, spatial_lane_gains, AudioClip as CoreAudioClip,
+    AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer, AudioSource as CoreAudioSource,
+    ChannelMatrix, ClipHandle, CrossoverFilter, DownmixOptions, DownmixPlan, DownmixPreset,
+    DownmixPresetLibrary, DownmixProcessor, NullAudioEngine, PlayState, SpatialListener,
+    WavEncoding, WavStream as CoreWavStream, WideDownmixProcessor, CHANNEL_MATRIX_SIZE,
+    DOWNMIX_PRESET_VERSION,
 };
 pub use clip::{
     adsr_envelope, mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options,

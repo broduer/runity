@@ -21,6 +21,31 @@ pub fn is_valid_channel_mask(mask: u32, channels: u16) -> bool {
     mask == 0 || (mask & !SPEAKER_MASK_BITS == 0 && mask.count_ones() == channels as u32)
 }
 
+/// Resolves the active WAVE speaker mask for an output layout.
+///
+/// `channels` clamps to `1..=32`. Mono and stereo output return `0` (no wide mask). For wider
+/// output, a valid non-zero `requested_mask` wins; an invalid non-zero mask returns `0` and
+/// disables wide processing. Without an explicit mask, six channels default to 5.1 (`0x3F`),
+/// eight channels default to 7.1 (`0x63F`), and other wide counts return `0`.
+pub fn effective_channel_mask(channels: u16, requested_mask: u32) -> u32 {
+    let channels = channels.clamp(1, 32);
+    if channels <= 2 {
+        return 0;
+    }
+    if requested_mask != 0 {
+        return if is_valid_channel_mask(requested_mask, channels) {
+            requested_mask
+        } else {
+            0
+        };
+    }
+    match channels {
+        6 => 0x3F,
+        8 => 0x63F,
+        _ => 0,
+    }
+}
+
 /// Maps each source channel of `source_mask` to the lane of the output speaker with the same
 /// bit in `target_mask`.
 ///
@@ -90,6 +115,14 @@ pub enum CrossoverFilter {
 /// Largest edge of a per-channel [`ChannelMatrix`]: 32 source channels by 32 output lanes.
 pub const CHANNEL_MATRIX_SIZE: usize = 32;
 
+/// One non-zero gain in a [`ChannelMatrix`], stored sparsely.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MatrixGain {
+    output: u8,
+    source: u8,
+    gain: f32,
+}
+
 /// Per-channel downmix gain matrix with up to 32 source and 32 output channels.
 ///
 /// Row index is the output lane and column index is the source channel, so
@@ -97,18 +130,18 @@ pub const CHANNEL_MATRIX_SIZE: usize = 32;
 /// are finite and non-negative after sanitizing, and values above `1.0` are allowed. A matrix
 /// overrides automatic speaker routing, category gains, speaker-bit trims and bass
 /// management for the voice it is applied to.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ChannelMatrix([[f32; CHANNEL_MATRIX_SIZE]; CHANNEL_MATRIX_SIZE]);
-
-impl Default for ChannelMatrix {
-    fn default() -> Self {
-        Self([[0.0; CHANNEL_MATRIX_SIZE]; CHANNEL_MATRIX_SIZE])
-    }
+///
+/// Storage is sparse: only non-zero gains are kept, sorted by output then source. A matrix
+/// with no gains holds no buffer, and cloning copies only the stored entries. JSON uses a
+/// compact array of `[output, source, gain]` entries; deserialization also accepts the older
+/// dense `32 x 32` array form.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelMatrix {
+    entries: Vec<MatrixGain>,
 }
 
 impl ChannelMatrix {
-    /// Creates a silent matrix with every gain at `0.0`.
+    /// Creates a silent matrix with no stored gains.
     pub fn new() -> Self {
         Self::default()
     }
@@ -118,64 +151,173 @@ impl ChannelMatrix {
     pub fn identity(channels: usize) -> Self {
         let mut matrix = Self::new();
         for index in 0..channels.min(CHANNEL_MATRIX_SIZE) {
-            matrix.0[index][index] = 1.0;
+            matrix.set(index, index, 1.0);
         }
         matrix
     }
 
     /// Sets one gain and returns the matrix. Out-of-range indices are ignored. Finite gains
-    /// clamp to non-negative values and non-finite gains become `0.0`.
+    /// clamp to non-negative values and non-finite gains become `0.0`. Setting a gain to
+    /// `0.0` removes its stored entry.
     pub fn with_gain(mut self, output: usize, source: usize, gain: f32) -> Self {
         self.set(output, source, gain);
         self
     }
 
     /// Sets `gains[output][source]`, returning `false` when either index is 32 or higher.
-    /// Finite gains clamp to non-negative values and non-finite gains become `0.0`.
+    /// Finite gains clamp to non-negative values and non-finite gains become `0.0`. Setting a
+    /// gain to `0.0` removes its stored entry.
     pub fn set(&mut self, output: usize, source: usize, gain: f32) -> bool {
         if output >= CHANNEL_MATRIX_SIZE || source >= CHANNEL_MATRIX_SIZE {
             return false;
         }
-        self.0[output][source] = sanitize_matrix_gain(gain);
+        let gain = sanitize_matrix_gain(gain);
+        let key = (output as u8, source as u8);
+        let index = self
+            .entries
+            .partition_point(|entry| (entry.output, entry.source) < key);
+        let existing = self
+            .entries
+            .get(index)
+            .is_some_and(|entry| (entry.output, entry.source) == key);
+        if gain == 0.0 {
+            if existing {
+                self.entries.remove(index);
+            }
+        } else if existing {
+            self.entries[index].gain = gain;
+        } else {
+            self.entries.insert(
+                index,
+                MatrixGain {
+                    output: key.0,
+                    source: key.1,
+                    gain,
+                },
+            );
+        }
         true
     }
 
     /// Returns `gains[output][source]`, or `0.0` when either index is 32 or higher.
     pub fn get(&self, output: usize, source: usize) -> f32 {
         if output >= CHANNEL_MATRIX_SIZE || source >= CHANNEL_MATRIX_SIZE {
-            0.0
-        } else {
-            self.0[output][source]
+            return 0.0;
+        }
+        let key = (output as u8, source as u8);
+        match self
+            .entries
+            .binary_search_by_key(&key, |entry| (entry.output, entry.source))
+        {
+            Ok(index) => self.entries[index].gain,
+            Err(_) => 0.0,
         }
     }
 
-    /// Returns a copy with every gain finite and non-negative.
-    pub fn sanitized(self) -> Self {
-        let mut matrix = Self::default();
-        for output in 0..CHANNEL_MATRIX_SIZE {
-            for source in 0..CHANNEL_MATRIX_SIZE {
-                matrix.0[output][source] = sanitize_matrix_gain(self.0[output][source]);
+    /// Returns a copy with every gain finite and non-negative and zero gains dropped.
+    pub fn sanitized(&self) -> Self {
+        let mut matrix = Self::new();
+        for entry in &self.entries {
+            let gain = sanitize_matrix_gain(entry.gain);
+            if gain != 0.0 {
+                matrix.entries.push(MatrixGain { gain, ..*entry });
             }
         }
         matrix
     }
 
+    /// Returns the number of stored non-zero gains.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no gain is stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Mixes one source frame into output lane `output` using matrix row `output`.
     ///
     /// Returns `0.0` for an out-of-range output lane or an empty frame. Source channels beyond
-    /// 32 are ignored.
+    /// 32 or beyond the frame length are ignored.
     pub fn mix_row(&self, frame: &[f32], output: usize) -> f32 {
         if output >= CHANNEL_MATRIX_SIZE {
             return 0.0;
         }
+        let output = output as u8;
+        let start = self.entries.partition_point(|entry| entry.output < output);
         let mut sum = 0.0f32;
-        for (source, &sample) in frame.iter().enumerate().take(CHANNEL_MATRIX_SIZE) {
-            let gain = self.0[output][source];
-            if gain != 0.0 {
-                sum += sample * gain;
+        for entry in self.entries[start..]
+            .iter()
+            .take_while(|entry| entry.output == output)
+        {
+            if let Some(&sample) = frame.get(entry.source as usize) {
+                sum += sample * entry.gain;
             }
         }
         sum
+    }
+}
+
+impl Serialize for ChannelMatrix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let entries: Vec<(u8, u8, f32)> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.output, entry.source, entry.gain))
+            .collect();
+        entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ChannelMatrix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum MatrixRepr {
+            Sparse(Vec<(u32, u32, f32)>),
+            Dense(Vec<Vec<f32>>),
+        }
+        let repr = MatrixRepr::deserialize(deserializer)?;
+        let mut matrix = Self::new();
+        match repr {
+            MatrixRepr::Sparse(entries) => {
+                for (output, source, gain) in entries {
+                    if output as usize >= CHANNEL_MATRIX_SIZE
+                        || source as usize >= CHANNEL_MATRIX_SIZE
+                    {
+                        return Err(serde::de::Error::custom(format!(
+                            "channel matrix entry ({output}, {source}) is out of range"
+                        )));
+                    }
+                    matrix.set(output as usize, source as usize, gain);
+                }
+            }
+            MatrixRepr::Dense(rows) => {
+                if rows.len() != CHANNEL_MATRIX_SIZE {
+                    return Err(serde::de::Error::custom(format!(
+                        "dense channel matrix must have {CHANNEL_MATRIX_SIZE} rows"
+                    )));
+                }
+                for (output, row) in rows.iter().enumerate() {
+                    if row.len() != CHANNEL_MATRIX_SIZE {
+                        return Err(serde::de::Error::custom(format!(
+                            "dense channel matrix row {output} must have {CHANNEL_MATRIX_SIZE} columns"
+                        )));
+                    }
+                    for (source, &gain) in row.iter().enumerate() {
+                        matrix.set(output, source, gain);
+                    }
+                }
+            }
+        }
+        Ok(matrix)
     }
 }
 
@@ -205,7 +347,7 @@ fn sanitize_matrix_gain(gain: f32) -> f32 {
 /// default complementary high-pass that removes redirected bass from non-LFE main speakers),
 /// LFE low-pass crossover and LFE delay. Options serialize with `serde`, and missing fields
 /// load as their defaults.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownmixOptions {
     /// Gain applied to left-position speakers before the fold. Default `1.0`.
@@ -538,7 +680,7 @@ impl DownmixOptions {
     /// Returns a copy with finite non-negative gains and trims, negative or non-finite
     /// cutoffs set to `0.0`, and delays clamped to `0.0..=500.0` ms. Negative or non-finite
     /// gains and trims become `0.0`.
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(&self) -> Self {
         fn gain(value: f32) -> f32 {
             if value.is_finite() {
                 value.max(0.0)
@@ -584,7 +726,7 @@ impl DownmixOptions {
             center_gain: gain(self.center_gain),
             lfe_gain: gain(self.lfe_gain),
             speaker_gains,
-            channel_matrix: self.channel_matrix.map(ChannelMatrix::sanitized),
+            channel_matrix: self.channel_matrix.as_ref().map(ChannelMatrix::sanitized),
             lfe_crossover_hz: cutoff(self.lfe_crossover_hz),
             lfe_delay_ms: delay(self.lfe_delay_ms),
             lfe_crossover_filter: self.lfe_crossover_filter,
@@ -648,7 +790,7 @@ pub(crate) fn speaker_side(bit: u32) -> Option<SpeakerSide> {
 /// requested output lane (row `0` for mono output, otherwise `output_channel` clamped below
 /// `output_channels`), reading the available frame channels up to 32 regardless of frame
 /// length.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DownmixPlan {
     sides: [SpeakerSide; MAX_DOWNMIX_CHANNELS],
     bits: [u8; MAX_DOWNMIX_CHANNELS],
@@ -715,7 +857,7 @@ impl DownmixPlan {
 
     /// Returns the sanitized options stored in this plan.
     pub fn options(&self) -> DownmixOptions {
-        self.options
+        self.options.clone()
     }
 
     pub(crate) fn options_ref(&self) -> &DownmixOptions {

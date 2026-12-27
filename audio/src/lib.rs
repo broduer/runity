@@ -37,8 +37,9 @@ mod wav;
 pub use clip::{AudioClip, ClipHandle};
 pub use engine::{AudioEngine, NullAudioEngine};
 pub use mask::{
-    is_valid_channel_mask, speaker_lane_map, ChannelMatrix, CrossoverFilter, DownmixOptions,
-    DownmixPlan, DownmixProcessor, WideDownmixProcessor, CHANNEL_MATRIX_SIZE,
+    effective_channel_mask, is_valid_channel_mask, speaker_lane_map, ChannelMatrix,
+    CrossoverFilter, DownmixOptions, DownmixPlan, DownmixProcessor, WideDownmixProcessor,
+    CHANNEL_MATRIX_SIZE,
 };
 pub use mixer::{mix_sources, AudioMixer};
 pub use preset::{DownmixPreset, DownmixPresetLibrary, DOWNMIX_PRESET_VERSION};

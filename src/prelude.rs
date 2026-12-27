@@ -25,10 +25,11 @@ pub use crate::assets::{
     load_obj, Asset, AssetBundle, AssetDatabase, AssetId, ExternalMesh, ObjModel, ProjectSettings,
 };
 pub use crate::audio::{
-    spatial_lane_gains, AudioClip, AudioCommands, AudioEngine, AudioListener, AudioMixer,
-    AudioSource, ChannelMatrix, CrossoverFilter, DownmixOptions, DownmixPlan, DownmixPreset,
-    DownmixPresetLibrary, DownmixProcessor, SceneAudioBackend, SceneAudioEngine, SpatialListener,
-    WavEncoding, WideDownmixProcessor, CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
+    effective_channel_mask, spatial_lane_gains, AudioClip, AudioCommands, AudioEngine,
+    AudioListener, AudioMixer, AudioSource, ChannelMatrix, CrossoverFilter, DownmixOptions,
+    DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor, SceneAudioBackend,
+    SceneAudioEngine, SpatialListener, WavEncoding, WideDownmixProcessor, CHANNEL_MATRIX_SIZE,
+    DOWNMIX_PRESET_VERSION,
 };
 pub use crate::core::{
     CoroutineAction, CoroutineHandle, Entity, EventBus, GameObject, Input, KeyCode, MouseButton,

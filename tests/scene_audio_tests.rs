@@ -1811,7 +1811,7 @@ fn downmix_options_apply_on_both_backends_and_offline_renders() {
         let mut builtin_scene = make();
         let mut builtin = AudioEngine::new(8_000)
             .with_channels(channels)
-            .with_downmix_options(options);
+            .with_downmix_options(options.clone());
         assert_eq!(builtin.downmix_options(), options.sanitized());
         assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 8_000.0), 1);
         assert_samples(&builtin.take_buffer(), &expected);
@@ -1824,7 +1824,7 @@ fn downmix_options_apply_on_both_backends_and_offline_renders() {
         assert_samples(&builtin.take_buffer(), &default);
 
         let mut core_scene = make();
-        let mut core = SceneAudioEngine::new(8_000, channels).with_downmix_options(options);
+        let mut core = SceneAudioEngine::new(8_000, channels).with_downmix_options(options.clone());
         assert_eq!(core.downmix_options(), options.sanitized());
         assert_eq!(core.mix(&mut core_scene, 1.0 / 8_000.0), 1);
         assert_samples(&core.take_buffer(), &expected);
@@ -1838,10 +1838,10 @@ fn downmix_options_apply_on_both_backends_and_offline_renders() {
     let bad = DownmixOptions::new()
         .with_left_gain(-2.0)
         .with_lfe_gain(f32::NAN);
-    let builtin = AudioEngine::new(8_000).with_downmix_options(bad);
+    let builtin = AudioEngine::new(8_000).with_downmix_options(bad.clone());
     assert_eq!(builtin.downmix_options().left_gain, 0.0);
     assert_eq!(builtin.downmix_options().lfe_gain, 0.0);
-    let core = SceneAudioEngine::new(8_000, 2).with_downmix_options(bad);
+    let core = SceneAudioEngine::new(8_000, 2).with_downmix_options(bad.clone());
     assert_eq!(core.downmix_options().left_gain, 0.0);
     assert_eq!(core.downmix_options().lfe_gain, 0.0);
 }
@@ -1860,7 +1860,7 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     engine.audio = AudioEngine::new(8_000).with_channels(2);
     engine.scene_audio = SceneAudioEngine::new(8_000, 2);
     engine.audio_backend = SceneAudioBackend::Builtin;
-    engine.set_audio_downmix_options(options);
+    engine.set_audio_downmix_options(options.clone());
     assert_eq!(engine.audio_downmix_options(), options.sanitized());
     assert_eq!(engine.audio.downmix_options(), options.sanitized());
     assert_eq!(engine.scene_audio.downmix_options(), options.sanitized());
@@ -1881,7 +1881,7 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     // One-shots use the same downmix options in the built-in engine.
     let mut one_shot = AudioEngine::new(8_000)
         .with_channels(2)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     one_shot.play_one_shot(clip.clone(), 1.0, 1.0);
     let mut empty = Scene::new("one-shot");
     assert_eq!(one_shot.mix(&mut empty, 1.0 / 8_000.0), 1);
@@ -1891,7 +1891,7 @@ fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
     // its lane, keeps the dedicated LFE lane, and ignores the stereo lfe_gain mix-in level.
     let mut wide = AudioEngine::new(8_000)
         .with_channels(6)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     assert_eq!(wide.channel_mask(), Some(0x3F));
     wide.play_one_shot(clip, 1.0, 1.0);
     assert_eq!(wide.mix(&mut empty, 1.0 / 8_000.0), 1);
@@ -1906,7 +1906,7 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
     }
     let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
     let options = bass_management_options();
-    let expected = clip.to_stereo_with_options(options);
+    let expected = clip.to_stereo_with_options(options.clone());
     let expected_samples = &expected.samples;
     assert_eq!(expected_samples.len(), 8);
 
@@ -1925,7 +1925,7 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
     let mut builtin_scene = make_scene();
     let mut builtin = AudioEngine::new(1_000)
         .with_channels(2)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
     let mut builtin_out = builtin.take_buffer();
     assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
@@ -1947,7 +1947,7 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
 
     // Core scene bridge keeps the same state through its core mixer.
     let mut core_scene = make_scene();
-    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options.clone());
     assert_eq!(core.mix(&mut core_scene, dt), 2);
     let mut core_out = core.take_buffer();
     assert_eq!(core.mix(&mut core_scene, dt), 2);
@@ -1968,7 +1968,7 @@ fn bass_management_matches_core_clip_bounce_across_backends_and_chunks() {
     // Built-in one-shots keep per-voice filter and delay state across calls too.
     let mut one_shots = AudioEngine::new(1_000)
         .with_channels(2)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     one_shots.play_one_shot(clip, 1.0, 1.0);
     let mut empty = Scene::new("shots");
     assert_eq!(one_shots.mix(&mut empty, dt), 2);
@@ -2029,7 +2029,7 @@ fn bass_management_keeps_filter_state_when_a_source_pauses_or_is_reordered() {
     let (mut builtin_scene, builtin_a) = make_scene();
     let mut builtin = AudioEngine::new(1_000)
         .with_channels(2)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
     let mut builtin_out = builtin.take_buffer();
     assert!(builtin.pause(&mut builtin_scene, builtin_a));
@@ -2040,7 +2040,7 @@ fn bass_management_keeps_filter_state_when_a_source_pauses_or_is_reordered() {
     builtin_out.extend_from_slice(&builtin.take_buffer());
 
     let (mut core_scene, core_a) = make_scene();
-    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options.clone());
     assert_eq!(core.mix(&mut core_scene, dt), 2);
     let mut core_out = core.take_buffer();
     assert!(core.pause(&mut core_scene, core_a));
@@ -2073,7 +2073,7 @@ fn bass_management_stop_restart_and_long_offline_renders_match_backends() {
     let (mut builtin_scene, builtin_entity) = make_scene();
     let mut builtin = AudioEngine::new(1_000)
         .with_channels(2)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     assert_eq!(builtin.mix(&mut builtin_scene, dt), 4);
     let first_builtin = builtin.take_buffer();
     assert!(builtin.stop(&mut builtin_scene, builtin_entity));
@@ -2083,7 +2083,7 @@ fn bass_management_stop_restart_and_long_offline_renders_match_backends() {
     assert_samples(&restarted_builtin, &first_builtin);
 
     let (mut core_scene, core_entity) = make_scene();
-    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options);
+    let mut core = SceneAudioEngine::new(1_000, 2).with_downmix_options(options.clone());
     assert_eq!(core.mix(&mut core_scene, dt), 4);
     let first_core = core.take_buffer();
     assert!(core.stop(&mut core_scene, core_entity));
@@ -2138,7 +2138,7 @@ fn builtin_engine_wide_lfe_bus_applies_bass_management_and_matches_clip_bounce()
         .with_lfe_delay_ms(1.0);
 
     for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
-        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let expected = clip.downmix_to_with_options(channels, mask, options.clone());
         let mut scene = Scene::new("wide-bass");
         let entity = scene.create_game_object("Surround");
         scene
@@ -2148,7 +2148,7 @@ fn builtin_engine_wide_lfe_bus_applies_bass_management_and_matches_clip_bounce()
         let dt = 2.0 / 1_000.0;
         let mut builtin = AudioEngine::new(1_000)
             .with_channels(channels)
-            .with_downmix_options(options);
+            .with_downmix_options(options.clone());
         assert_eq!(builtin.channel_mask(), Some(mask));
         assert_eq!(builtin.mix(&mut scene, dt), 2);
         let mut output = builtin.take_buffer();
@@ -2194,8 +2194,8 @@ fn builtin_engine_wide_lfe_bus_applies_bass_management_and_matches_clip_bounce()
     );
 
     // One-shots use the same wide LFE bus and keep state across mix calls.
-    explicit_71.set_downmix_options(options);
-    let expected = clip.downmix_to_with_options(8, 0x63F, options);
+    explicit_71.set_downmix_options(options.clone());
+    let expected = clip.downmix_to_with_options(8, 0x63F, options.clone());
     explicit_71.play_one_shot(clip, 1.0, 1.0);
     let mut empty = Scene::new("wide-shot");
     let mut shot_out = Vec::new();
@@ -2249,9 +2249,9 @@ fn scene_audio_core_wide_output_matches_builtin_and_clip_bounce() {
 
     let dt = 2.0 / 1_000.0;
     for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
-        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let expected = clip.downmix_to_with_options(channels, mask, options.clone());
         let mut core_scene = make_scene();
-        let mut core = SceneAudioEngine::new(1_000, channels).with_downmix_options(options);
+        let mut core = SceneAudioEngine::new(1_000, channels).with_downmix_options(options.clone());
         assert_eq!(core.channel_mask(), Some(mask));
         assert_eq!(core.mix(&mut core_scene, dt), 2);
         let mut core_out = core.take_buffer();
@@ -2278,7 +2278,7 @@ fn scene_audio_core_wide_output_matches_builtin_and_clip_bounce() {
         let mut builtin_scene = make_scene();
         let mut builtin = AudioEngine::new(1_000)
             .with_channels(channels)
-            .with_downmix_options(options);
+            .with_downmix_options(options.clone());
         assert_eq!(builtin.channel_mask(), Some(mask));
         assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
         let mut builtin_out = builtin.take_buffer();
@@ -2301,14 +2301,14 @@ fn scene_audio_core_wide_output_matches_builtin_and_clip_bounce() {
     let invalid = SceneAudioEngine::new(1_000, 6).with_channel_mask(0x63F);
     assert_eq!(invalid.channel_mask(), None);
     let mut core_scene = make_scene();
-    let mut core_invalid = invalid.with_downmix_options(options);
+    let mut core_invalid = invalid.with_downmix_options(options.clone());
     assert_eq!(core_invalid.mix(&mut core_scene, 1.0 / 1_000.0), 1);
     let core_invalid_out = core_invalid.take_buffer();
     let mut builtin_scene = make_scene();
     let mut builtin_invalid = AudioEngine::new(1_000)
         .with_channels(6)
         .with_channel_mask(0x63F)
-        .with_downmix_options(options);
+        .with_downmix_options(options.clone());
     assert_eq!(builtin_invalid.channel_mask(), None);
     assert_eq!(builtin_invalid.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
     assert_samples(&core_invalid_out, &builtin_invalid.take_buffer());
@@ -2402,4 +2402,134 @@ fn scene_audio_core_wide_spatial_lanes_match_builtin() {
 
 fn make_scene_clip(samples: Vec<f32>, channels: u16, mask: u32) -> AudioClip {
     AudioClip::new("clip", 1_000, channels, samples).with_channel_mask(mask)
+}
+
+#[test]
+fn builtin_and_core_engines_share_wide_masks_up_to_32_channels() {
+    use runity::audio::effective_channel_mask;
+
+    let layouts = [
+        (0u16, 0u32),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (5, 0),
+        (6, 0),
+        (7, 0),
+        (8, 0),
+        (9, 0),
+        (10, 0),
+        (12, 0),
+        (16, 0),
+        (18, 0),
+        (31, 0),
+        (32, 0),
+        (40, 0),
+    ];
+    for (channels, mask) in layouts {
+        let expected = effective_channel_mask(channels, mask);
+        let builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_channel_mask(mask);
+        let core = SceneAudioEngine::new(1_000, channels).with_channel_mask(mask);
+        let want = (expected != 0).then_some(expected);
+        assert_eq!(builtin.channels, channels.clamp(1, 32));
+        assert_eq!(
+            builtin.channel_mask(),
+            want,
+            "builtin {channels}ch mask {mask:#X}"
+        );
+        assert_eq!(
+            core.channel_mask(),
+            want,
+            "core {channels}ch mask {mask:#X}"
+        );
+    }
+    for (channels, mask) in [
+        (6u16, 0x3Fu32),
+        (8, 0x63F),
+        (10, 0x3FF),
+        (12, 0xFFF),
+        (16, 0xFFFF),
+        (18, 0x3FFFF),
+    ] {
+        let expected = effective_channel_mask(channels, mask);
+        assert_eq!(expected, mask);
+        let builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_channel_mask(mask);
+        let core = SceneAudioEngine::new(1_000, channels).with_channel_mask(mask);
+        assert_eq!(builtin.channel_mask(), Some(mask));
+        assert_eq!(core.channel_mask(), Some(mask));
+    }
+    for (channels, mask) in [
+        (6u16, 0x3u32),
+        (8, 0x3F),
+        (10, 0x7F),
+        (16, 0x7F),
+        (32, 0x3F),
+    ] {
+        assert_eq!(effective_channel_mask(channels, mask), 0);
+        let builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_channel_mask(mask);
+        let core = SceneAudioEngine::new(1_000, channels).with_channel_mask(mask);
+        assert_eq!(
+            builtin.channel_mask(),
+            None,
+            "builtin {channels}ch invalid {mask:#X}"
+        );
+        assert_eq!(
+            core.channel_mask(),
+            None,
+            "core {channels}ch invalid {mask:#X}"
+        );
+    }
+
+    // A 10-channel layout with a valid mask mixes identically on both backends.
+    let tones: Vec<f32> = (0..10).map(|index| 0.05 + index as f32 * 0.03).collect();
+    let clip = make_scene_clip(tones.clone(), 10, 0x3FF);
+    let mut builtin_scene = Scene::new("wide");
+    let entity = builtin_scene.create_game_object("Wide");
+    builtin_scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip.clone()));
+    let mut builtin = AudioEngine::new(1_000)
+        .with_channels(10)
+        .with_channel_mask(0x3FF);
+    assert_eq!(builtin.channel_mask(), Some(0x3FF));
+    assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+    assert_eq!(builtin.buffered_frames(), 1);
+    let builtin_out = builtin.take_buffer();
+    assert_eq!(builtin_out, tones);
+
+    let mut core_scene = Scene::new("wide");
+    let entity = core_scene.create_game_object("Wide");
+    core_scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip));
+    let mut core = SceneAudioEngine::new(1_000, 10).with_channel_mask(0x3FF);
+    assert_eq!(core.channel_mask(), Some(0x3FF));
+    assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+    assert_samples(&core.take_buffer(), &tones);
+    assert_samples(&builtin_out, &tones);
+
+    // 32-channel output without a mask renders positionally with the requested channel count.
+    let clip32 = AudioClip::new("wide32", 1_000, 32, vec![0.25; 32]);
+    let mut scene32 = Scene::new("wide32");
+    let entity = scene32.create_game_object("Wide32");
+    scene32
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip32));
+    let mut builtin32 = AudioEngine::new(1_000).with_channels(32);
+    assert_eq!(builtin32.channel_mask(), None);
+    assert_eq!(builtin32.mix(&mut scene32, 1.0 / 1_000.0), 1);
+    assert_eq!(builtin32.buffered_frames(), 1);
+    let out32 = builtin32.take_buffer();
+    assert_eq!(out32.len(), 32);
+    assert!(out32.iter().all(|sample| (*sample - 0.25).abs() < 1e-6));
 }

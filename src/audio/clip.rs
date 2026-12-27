@@ -803,7 +803,7 @@ fn mix_clips_internal(
         }
         // Reuse the core target-layout routing so mix_clips, mix_clips_to and the clip
         // bounce helpers share one implementation of folds, speaker lanes and positional copy.
-        let routed = clip.downmix_to_with_options(channels, channel_mask, options);
+        let routed = clip.downmix_to_with_options(channels, channel_mask, options.clone());
         let src_frames = routed.frames();
         let src_ch = routed.channels as usize;
         let mut frame = vec![0.0f32; src_ch];
