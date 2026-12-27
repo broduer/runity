@@ -1845,3 +1845,53 @@ fn downmix_options_apply_on_both_backends_and_offline_renders() {
     assert_eq!(core.downmix_options().left_gain, 0.0);
     assert_eq!(core.downmix_options().lfe_gain, 0.0);
 }
+
+#[test]
+fn engine_downmix_options_apply_to_both_backends_and_one_shots() {
+    let clip = AudioClip::new("surround", 8_000, 6, vec![0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+        .with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_center_gain(0.5)
+        .with_lfe_gain(0.5);
+    let left = (0.1 + 0.15 + 0.4) / 3.0 + 0.45;
+    let right = (0.2 + 0.15 + 0.5) / 3.0 + 0.45;
+
+    let mut engine = Engine::new();
+    engine.audio = AudioEngine::new(8_000).with_channels(2);
+    engine.scene_audio = SceneAudioEngine::new(8_000, 2);
+    engine.audio_backend = SceneAudioBackend::Builtin;
+    engine.set_audio_downmix_options(options);
+    assert_eq!(engine.audio_downmix_options(), options.sanitized());
+    assert_eq!(engine.audio.downmix_options(), options.sanitized());
+    assert_eq!(engine.scene_audio.downmix_options(), options.sanitized());
+
+    let entity = engine.scene.create_game_object("Surround");
+    engine
+        .scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::new(clip.clone()).with_looping(true));
+    assert_eq!(engine.audio.mix(&mut engine.scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.audio.take_buffer(), &[left, right]);
+    engine.audio_backend = SceneAudioBackend::Core;
+    assert_eq!(engine.audio_downmix_options(), options.sanitized());
+    assert_eq!(engine.scene_audio.mix(&mut engine.scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.scene_audio.take_buffer(), &[left, right]);
+
+    // One-shots use the same downmix options in the built-in engine.
+    let mut one_shot = AudioEngine::new(8_000)
+        .with_channels(2)
+        .with_downmix_options(options);
+    one_shot.play_one_shot(clip.clone(), 1.0, 1.0);
+    let mut empty = Scene::new("one-shot");
+    assert_eq!(one_shot.mix(&mut empty, 1.0 / 8_000.0), 1);
+    assert_samples(&one_shot.take_buffer(), &[left, right]);
+
+    // Output wider than stereo keeps speaker order and ignores fold options.
+    let mut wide = AudioEngine::new(8_000)
+        .with_channels(6)
+        .with_downmix_options(options);
+    wide.play_one_shot(clip, 1.0, 1.0);
+    assert_eq!(wide.mix(&mut empty, 1.0 / 8_000.0), 1);
+    assert_samples(&wide.take_buffer(), &[0.1, 0.2, 0.3, 0.9, 0.4, 0.5]);
+}

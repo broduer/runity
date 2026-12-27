@@ -309,6 +309,25 @@ impl Default for Engine {
 }
 
 impl Engine {
+    /// Returns the downmix options used by the active audio backend.
+    ///
+    /// [`SceneAudioBackend::Builtin`] reads [`AudioEngine::downmix_options`] and
+    /// [`SceneAudioBackend::Core`] reads
+    /// [`SceneAudioEngine::downmix_options`](crate::audio::SceneAudioEngine::downmix_options).
+    pub fn audio_downmix_options(&self) -> crate::audio::DownmixOptions {
+        match self.audio_backend {
+            SceneAudioBackend::Builtin => self.audio.downmix_options(),
+            SceneAudioBackend::Core => self.scene_audio.downmix_options(),
+        }
+    }
+
+    /// Sets downmix options on both audio backends so switching to another
+    /// [`SceneAudioBackend`] keeps the same speaker gains and LFE mix-in level.
+    pub fn set_audio_downmix_options(&mut self, options: crate::audio::DownmixOptions) {
+        self.audio.set_downmix_options(options);
+        self.scene_audio.set_downmix_options(options);
+    }
+
     /// Creates an engine with an empty scene named "Scene" and default services.
     pub fn new() -> Self {
         Self::with_scene(Scene::new("Scene"))

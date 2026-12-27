@@ -1922,6 +1922,16 @@ fn downmix_options_flow_through_the_mixer() {
     );
     mixer.set_downmix_options(DownmixOptions::default());
     assert_eq!(mixer.downmix_options(), DownmixOptions::default());
+
+    // Streaming sources fold decoded frames with the same options.
+    let bytes = encode_wav_with(&clip, WavEncoding::Pcm16).unwrap();
+    let stream = WavStream::from_wav_bytes(&bytes).unwrap();
+    let mut stream_source = AudioSource::from_stream(stream);
+    stream_source.play();
+    let mut stream_mixer = AudioMixer::new(8_000, 2).with_downmix_options(options);
+    let stream_out = stream_mixer.mix(std::slice::from_mut(&mut stream_source), 1);
+    assert!(approx(stream_out[0], (0.1 + 0.15 + 0.4) / 3.0 + 0.45));
+    assert!(approx(stream_out[1], (0.2 + 0.15 + 0.5) / 3.0 + 0.45));
 }
 
 #[test]
@@ -2078,4 +2088,21 @@ fn wav_writer_encodes_8_and_32_bit_pcm_and_round_trips() {
             );
         }
     }
+}
+
+#[test]
+fn wav_encode_and_decode_share_the_sample_rate_limit() {
+    let high = AudioClip::new(vec![0.0, 0.5, 1.0], 1_536_000, 1);
+    let bytes = encode_wav(&high).expect("maximum sample rate encodes");
+    let decoded = decode_wav(&bytes).expect("maximum sample rate decodes");
+    assert_eq!(decoded.sample_rate, 1_536_000);
+    assert_samples(&decoded.samples, &[0.0, 0.5, 1.0]);
+
+    let over = AudioClip::new(vec![0.0], 1_536_001, 1);
+    assert!(encode_wav(&over).is_err());
+    let mut patched = bytes.clone();
+    patched[24..28].copy_from_slice(&1_536_001u32.to_le_bytes());
+    assert!(decode_wav(&patched).is_err());
+    let zero = AudioClip::new(vec![0.0], 0, 1);
+    assert!(encode_wav(&zero).is_err());
 }

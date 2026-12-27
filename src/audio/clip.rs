@@ -139,27 +139,6 @@ impl AudioClip {
         self.sample(frame, channel)
     }
 
-    /// Linear-interpolated sample at a fractional frame index for a clip channel.
-    pub(crate) fn sample_linear_at_frame(&self, frame_pos: f32, channel: usize) -> f32 {
-        let channels = self.channels.max(1) as usize;
-        if self.frames() == 0 || frame_pos < 0.0 || !frame_pos.is_finite() {
-            return 0.0;
-        }
-        let i0 = frame_pos.floor() as usize;
-        if i0 >= self.frames() {
-            return 0.0;
-        }
-        let frac = frame_pos - i0 as f32;
-        let ch = channel.min(channels - 1);
-        let a = self.sample(i0, ch);
-        let b = if i0 + 1 < self.frames() {
-            self.sample(i0 + 1, ch)
-        } else {
-            0.0
-        };
-        a + (b - a) * frac
-    }
-
     /// Generates a tone with the given waveform, frequency in Hz, duration in seconds and
     /// linear amplitude (`0..=1`). Invalid values produce silence.
     pub fn tone(
@@ -406,12 +385,21 @@ impl AudioClip {
     /// Encodes the clip with the requested core WAV encoding.
     ///
     /// Supports 8-bit, 16-bit, 24-bit and 32-bit PCM and 32-bit IEEE float, 1 to 32 channels,
-    /// and WAVE_FORMAT_EXTENSIBLE output carrying this clip's channel mask for multichannel
-    /// clips or clips with a channel mask. Invalid sample rates, channel counts or masks
-    /// return an error.
+    /// sample rates from 1 to 1_536_000 Hz, and WAVE_FORMAT_EXTENSIBLE output carrying this
+    /// clip's channel mask for multichannel clips or clips with a channel mask. Invalid sample
+    /// rates, channel counts or masks return an error; an invalid non-zero channel mask is
+    /// rejected instead of being cleared.
     pub fn to_wav_bytes_with(&self, encoding: ::audio::WavEncoding) -> Result<Vec<u8>, String> {
-        if self.channels == 0 {
-            return Err("unsupported WAV channel count: 0".to_string());
+        if self.channels == 0 || self.channels > 32 {
+            return Err(format!("unsupported WAV channel count: {}", self.channels));
+        }
+        if self.channel_mask != 0
+            && !::audio::is_valid_channel_mask(self.channel_mask, self.channels)
+        {
+            return Err(format!(
+                "invalid channel mask 0x{:08X} for {} channels",
+                self.channel_mask, self.channels
+            ));
         }
         self.to_core()
             .to_wav_bytes_with(encoding)
@@ -683,83 +671,9 @@ pub fn adsr_envelope(
     sustain
 }
 
-/// Route for one source clip inside [`mix_clips`], [`mix_clips_to`] and their options
-/// variants.
-#[derive(Clone, Debug)]
-enum ClipRoute {
-    /// Fold interpolated frames through the shared speaker-mask plan.
-    Fold(::audio::DownmixPlan),
-    /// Copy the mono frame to every output channel.
-    Mono,
-    /// Place each source channel into the output lane with the same speaker bit.
-    Lanes(Vec<Option<usize>>),
-    /// Copy by channel index: duplicate the last channel into extra outputs, or drop extra
-    /// source channels.
-    Positional,
-}
-
-impl ClipRoute {
-    fn new(
-        clip: &AudioClip,
-        src_ch: usize,
-        dst_ch: usize,
-        dst_mask: u32,
-        options: ::audio::DownmixOptions,
-    ) -> Self {
-        let src_mask = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
-            clip.channel_mask
-        } else {
-            0
-        };
-        if dst_ch <= 2 {
-            ClipRoute::Fold(::audio::DownmixPlan::with_options(
-                src_mask, src_ch, options,
-            ))
-        } else if src_mask != 0 && dst_mask != 0 {
-            match ::audio::speaker_lane_map(src_mask, dst_mask, clip.channels) {
-                Some(lanes) => ClipRoute::Lanes(lanes),
-                None => ClipRoute::Positional,
-            }
-        } else if src_ch == 1 {
-            ClipRoute::Mono
-        } else {
-            ClipRoute::Positional
-        }
-    }
-
-    fn add_frame(&self, frame: &[f32], dst: &mut [f32]) {
-        let dst_ch = dst.len();
-        match self {
-            ClipRoute::Fold(plan) => {
-                for (channel, slot) in dst.iter_mut().enumerate() {
-                    *slot += plan.sample(frame, channel, dst_ch);
-                }
-            }
-            ClipRoute::Mono => {
-                for slot in dst {
-                    *slot += frame[0];
-                }
-            }
-            ClipRoute::Lanes(lanes) => {
-                for (source, dest) in lanes.iter().enumerate() {
-                    if let Some(dest) = *dest {
-                        dst[dest] += frame[source];
-                    }
-                }
-            }
-            ClipRoute::Positional => {
-                let last = frame.len().saturating_sub(1);
-                for (channel, slot) in dst.iter_mut().enumerate() {
-                    *slot += frame[channel.min(last)];
-                }
-            }
-        }
-    }
-}
-
 /// Mixes any number of clips by summing them in time with default downmix options. Output
-/// format is the maximum sample rate and channel count among the inputs. Returns an empty
-/// clip for an empty list.
+/// format is the maximum sample rate and channel count among the inputs, with the channel
+/// count clamped to `1..=32`. Returns an empty clip for an empty list.
 ///
 /// Mono and stereo results fold each clip through the shared
 /// [`DownmixPlan`](::audio::DownmixPlan) built from its channel mask, so masked layouts fold
@@ -850,7 +764,12 @@ fn mix_clips_internal(
     let (channels, channel_mask) = match target {
         Some(target) => target,
         None => {
-            let widest = valid.iter().map(|c| c.channels.max(1)).max().unwrap_or(1);
+            let widest = valid
+                .iter()
+                .map(|c| c.channels.max(1))
+                .max()
+                .unwrap_or(1)
+                .min(32);
             (widest, shared_channel_mask(&valid, widest))
         }
     };
@@ -861,27 +780,30 @@ fn mix_clips_internal(
         if clip.is_empty() {
             continue;
         }
-        let src_frames = clip.frames();
-        let src_ch = clip.channels.max(1) as usize;
-        let route = ClipRoute::new(clip, src_ch, channels as usize, channel_mask, options);
-        let mut frame = Vec::with_capacity(src_ch);
+        // Reuse the core target-layout routing so mix_clips, mix_clips_to and the clip
+        // bounce helpers share one implementation of folds, speaker lanes and positional copy.
+        let routed = clip.downmix_to_with_options(channels, channel_mask, options);
+        let src_frames = routed.frames();
+        let src_ch = routed.channels as usize;
+        let mut frame = vec![0.0f32; src_ch];
         for frame_index in 0..frames {
             let t = frame_index as f32 / sample_rate as f32;
-            let src_pos = t * clip.sample_rate as f32;
+            let src_pos = t * routed.sample_rate as f32;
             if src_pos >= src_frames as f32 {
                 continue;
             }
             let i0 = src_pos.floor() as usize;
             let i1 = (i0 + 1).min(src_frames - 1);
             let frac = src_pos - i0 as f32;
-            frame.clear();
-            for sc in 0..src_ch {
-                let a = clip.samples[i0 * src_ch + sc];
-                let b = clip.samples[i1 * src_ch + sc];
-                frame.push(a + (b - a) * frac);
+            for (sc, slot) in frame.iter_mut().enumerate() {
+                let a = routed.samples[i0 * src_ch + sc];
+                let b = routed.samples[i1 * src_ch + sc];
+                *slot = a + (b - a) * frac;
             }
             let dst_base = frame_index * channels as usize;
-            route.add_frame(&frame, &mut samples[dst_base..dst_base + channels as usize]);
+            for (ch, sample) in frame.iter().enumerate() {
+                samples[dst_base + ch] += *sample;
+            }
         }
     }
     for s in &mut samples {
@@ -922,10 +844,4 @@ fn shared_channel_mask(clips: &[&AudioClip], channels: u16) -> u32 {
     } else {
         0
     }
-}
-
-#[allow(dead_code)]
-fn sample_at_time_linear(clip: &AudioClip, time: f32, channel: usize) -> f32 {
-    let pos = time * clip.sample_rate as f32;
-    clip.sample_linear_at_frame(pos, channel)
 }

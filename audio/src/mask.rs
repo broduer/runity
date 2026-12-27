@@ -36,7 +36,6 @@ pub fn speaker_lane_map(
     if source_mask == 0
         || target_mask == 0
         || !is_valid_channel_mask(source_mask, channels)
-        || source_mask & !SPEAKER_MASK_BITS != 0
         || target_mask & !SPEAKER_MASK_BITS != 0
     {
         return None;

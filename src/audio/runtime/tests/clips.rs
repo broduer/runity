@@ -552,6 +552,18 @@ fn runity_clip_downmix_and_wav_format_wrappers() {
     let mut zero_rate = AudioClip::from_mono("rate", 8_000, vec![0.0]);
     zero_rate.sample_rate = 0;
     assert!(zero_rate.to_wav_bytes().is_err());
+    let mut high_rate = AudioClip::from_mono("high", 8_000, vec![0.0]);
+    high_rate.sample_rate = 1_536_001;
+    assert!(high_rate.to_wav_bytes_with(WavEncoding::Pcm16).is_err());
+    high_rate.sample_rate = 1_536_000;
+    let bytes = high_rate.to_wav_bytes_with(WavEncoding::Pcm16).unwrap();
+    assert_eq!(
+        AudioClip::from_wav_bytes(&bytes).unwrap().sample_rate,
+        1_536_000
+    );
+    let mut invalid_mask = AudioClip::new("mask", 8_000, 2, vec![0.0, 0.0]);
+    invalid_mask.channel_mask = 0x7;
+    assert!(invalid_mask.to_wav_bytes_with(WavEncoding::Pcm32).is_err());
 
     // 64-bit IEEE float WAV input decodes and sanitizes samples.
     let data: Vec<u8> = [0.25_f64, -0.5, 2.0, f64::NAN]
@@ -581,4 +593,41 @@ fn runity_clip_downmix_and_wav_format_wrappers() {
     assert!((decoded.sample(0, 1) - -0.5).abs() < 1e-6);
     assert!((decoded.sample(1, 0) - 1.0).abs() < 1e-6);
     assert_eq!(decoded.sample(1, 1), 0.0);
+
+    // WAVE_FORMAT_EXTENSIBLE 64-bit float keeps the speaker mask.
+    let ext_data: Vec<u8> = [0.1_f64, -0.2, 0.3]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let ext_block_align = 24u16;
+    let mut ext_fmt = Vec::new();
+    ext_fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    ext_fmt.extend_from_slice(&3u16.to_le_bytes());
+    ext_fmt.extend_from_slice(&sample_rate.to_le_bytes());
+    ext_fmt.extend_from_slice(&(sample_rate * ext_block_align as u32).to_le_bytes());
+    ext_fmt.extend_from_slice(&ext_block_align.to_le_bytes());
+    ext_fmt.extend_from_slice(&64u16.to_le_bytes());
+    ext_fmt.extend_from_slice(&22u16.to_le_bytes());
+    ext_fmt.extend_from_slice(&64u16.to_le_bytes());
+    ext_fmt.extend_from_slice(&0xBu32.to_le_bytes());
+    ext_fmt.extend_from_slice(&3u32.to_le_bytes());
+    ext_fmt.extend_from_slice(&[
+        0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+    ]);
+    let mut ext = Vec::new();
+    let riff_size = 4 + 8 + ext_fmt.len() + 8 + ext_data.len();
+    ext.extend_from_slice(b"RIFF");
+    ext.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    ext.extend_from_slice(b"WAVE");
+    ext.extend_from_slice(b"fmt ");
+    ext.extend_from_slice(&(ext_fmt.len() as u32).to_le_bytes());
+    ext.extend_from_slice(&ext_fmt);
+    ext.extend_from_slice(b"data");
+    ext.extend_from_slice(&(ext_data.len() as u32).to_le_bytes());
+    ext.extend_from_slice(&ext_data);
+    let ext_decoded = AudioClip::from_wav_bytes(&ext).unwrap();
+    assert_eq!((ext_decoded.channels, ext_decoded.channel_mask), (3, 0xB));
+    assert!((ext_decoded.sample(0, 0) - 0.1).abs() < 1e-6);
+    assert!((ext_decoded.sample(0, 1) - -0.2).abs() < 1e-6);
+    assert!((ext_decoded.sample(0, 2) - 0.3).abs() < 1e-6);
 }

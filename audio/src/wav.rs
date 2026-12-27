@@ -7,8 +7,11 @@ use std::path::Path;
 use crate::clip::AudioClip;
 use crate::mask::is_valid_channel_mask;
 
-/// Maximum channel count accepted by the WAV decoder.
+/// Maximum channel count accepted by the WAV decoder and encoder.
 const MAX_WAV_CHANNELS: u16 = 32;
+
+/// Maximum sample rate accepted by the WAV decoder and encoder.
+const MAX_WAV_SAMPLE_RATE: u32 = 1_536_000;
 
 /// Error returned when a WAV file is malformed or uses an unsupported format.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,8 +134,8 @@ const EXTENSIBLE_GUID_TAIL: [u8; 12] = [
 ///
 /// Supported input is RIFF/WAVE with uncompressed PCM (8, 16, 24 or 32-bit signed/unsigned
 /// samples), 32-bit or 64-bit IEEE float, or WAVE_FORMAT_EXTENSIBLE PCM/float, with 1 to 32
-/// channels. Extra chunks such as `LIST` or `JUNK` are skipped. Malformed headers and
-/// unsupported formats return a [`WavError`].
+/// channels and sample rates from 1 to 1_536_000 Hz. Extra chunks such as `LIST` or `JUNK`
+/// are skipped. Malformed headers and unsupported formats return a [`WavError`].
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, WavError> {
     let header = parse_wav_header(bytes)?;
     let channels = header.channels as usize;
@@ -330,8 +333,10 @@ pub(crate) fn parse_format(body: &[u8]) -> Result<WavFormat, WavError> {
             "unsupported channel count {channels}; expected 1..={MAX_WAV_CHANNELS}"
         )));
     }
-    if sample_rate == 0 {
-        return Err(WavError::new("sample rate must be greater than zero"));
+    if sample_rate == 0 || sample_rate > MAX_WAV_SAMPLE_RATE {
+        return Err(WavError::new(format!(
+            "invalid sample rate {sample_rate}; expected 1..={MAX_WAV_SAMPLE_RATE}"
+        )));
     }
     let format = match audio_format {
         1 => match bits {
@@ -430,12 +435,12 @@ pub fn encode_wav(clip: &AudioClip) -> Result<Vec<u8>, WavError> {
 
 /// Encodes an [`AudioClip`] as a WAV byte buffer with the requested sample `encoding`.
 ///
-/// Clips with 1 to 32 channels and a non-zero sample rate are supported. Mono and stereo clips
-/// without a channel mask use a plain `fmt` chunk; multichannel clips and clips with a channel
-/// mask use WAVE_FORMAT_EXTENSIBLE with the clip's mask (or `0` when unspecified). Samples are
-/// clamped to `-1.0..=1.0` and non-finite values become `0.0` before conversion. Zero or
-/// over-32 channel counts, a zero sample rate, partial frames, an invalid channel mask and data
-/// too large for RIFF return a [`WavError`].
+/// Clips with 1 to 32 channels and a sample rate in `1..=1_536_000` Hz are supported. Mono and
+/// stereo clips without a channel mask use a plain `fmt` chunk; multichannel clips and clips
+/// with a channel mask use WAVE_FORMAT_EXTENSIBLE with the clip's mask (or `0` when
+/// unspecified). Samples are clamped to `-1.0..=1.0` and non-finite values become `0.0` before
+/// conversion. Zero or over-32 channel counts, a zero or over-1_536_000 sample rate, partial
+/// frames, an invalid channel mask and data too large for RIFF return a [`WavError`].
 pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8>, WavError> {
     if clip.channels == 0 || clip.channels > MAX_WAV_CHANNELS {
         return Err(WavError::new(format!(
@@ -443,8 +448,11 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
             clip.channels
         )));
     }
-    if clip.sample_rate == 0 {
-        return Err(WavError::new("cannot encode a clip with sample rate zero"));
+    if clip.sample_rate == 0 || clip.sample_rate > MAX_WAV_SAMPLE_RATE {
+        return Err(WavError::new(format!(
+            "invalid sample rate {}; expected 1..={MAX_WAV_SAMPLE_RATE}",
+            clip.sample_rate
+        )));
     }
     if clip.samples.len() % clip.channels as usize != 0 {
         return Err(WavError::new(
