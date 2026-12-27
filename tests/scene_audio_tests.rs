@@ -2208,3 +2208,179 @@ fn builtin_engine_wide_lfe_bus_applies_bass_management_and_matches_clip_bounce()
         assert!(approx(*actual, *want), "wide one-shot {actual} vs {want}");
     }
 }
+
+#[test]
+fn scene_audio_core_wide_output_matches_builtin_and_clip_bounce() {
+    let mut samples = Vec::new();
+    for (tone, lfe) in [(0.1f32, 0.8f32), (0.2, 0.0), (0.3, 0.6), (0.4, 0.0)] {
+        samples.extend_from_slice(&[tone, tone * 0.5, tone * 0.25, lfe, tone * 0.75, tone]);
+    }
+    let clip = AudioClip::new("surround", 1_000, 6, samples).with_channel_mask(0x3F);
+    let options = DownmixOptions::new()
+        .with_lfe_gain(0.4)
+        .with_lfe_crossover_hz(220.0)
+        .with_lfe_crossover_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_hz(180.0)
+        .with_bass_redirect_filter(CrossoverFilter::LinkwitzRiley4)
+        .with_bass_redirect_gain(0.6)
+        .with_surround_highpass(140.0, CrossoverFilter::LinkwitzRiley4)
+        .with_speaker_highpass_hz(0, Some(0.0))
+        .with_speaker_delay_ms(0, 1.0)
+        .with_speaker_delay_ms(4, 1.0)
+        .with_lfe_delay_ms(1.0);
+    let make_scene = || {
+        let mut scene = Scene::new("core-wide-lfe");
+        let entity = scene.create_game_object("Surround");
+        scene
+            .get_mut(entity)
+            .unwrap()
+            .add(AudioSource::new(clip.clone()));
+        scene
+    };
+
+    // Default masks for both backends and channel clamps.
+    assert_eq!(SceneAudioEngine::new(1_000, 2).channel_mask(), None);
+    assert_eq!(SceneAudioEngine::new(1_000, 6).channel_mask(), Some(0x3F));
+    assert_eq!(SceneAudioEngine::new(1_000, 8).channel_mask(), Some(0x63F));
+    assert_eq!(SceneAudioEngine::new(1_000, 40).channels(), 32);
+    assert_eq!(SceneAudioEngine::new(1_000, 0).channels(), 1);
+    assert_eq!(SceneAudioEngine::new(0, 6).sample_rate(), 1);
+    assert_eq!(SceneAudioEngine::new(0, 6).channels(), 6);
+
+    let dt = 2.0 / 1_000.0;
+    for (channels, mask) in [(6u16, 0x3Fu32), (8, 0x63F)] {
+        let expected = clip.downmix_to_with_options(channels, mask, options);
+        let mut core_scene = make_scene();
+        let mut core = SceneAudioEngine::new(1_000, channels).with_downmix_options(options);
+        assert_eq!(core.channel_mask(), Some(mask));
+        assert_eq!(core.mix(&mut core_scene, dt), 2);
+        let mut core_out = core.take_buffer();
+        assert_eq!(core.mix(&mut core_scene, dt), 2);
+        core_out.extend_from_slice(&core.take_buffer());
+        assert_eq!(core_out.len(), expected.samples.len());
+        for (actual, want) in core_out.iter().zip(&expected.samples) {
+            assert!(
+                approx(*actual, *want),
+                "wide core {channels}ch: {actual} vs {want}"
+            );
+        }
+        let core_offline = core.render_to_buffer(&core_scene, 4.0 / 1_000.0).unwrap();
+        assert_eq!(core_offline.channels, channels);
+        assert_eq!(core_offline.channel_mask, mask);
+        assert_eq!(core_offline.samples.len(), expected.samples.len());
+        for (actual, want) in core_offline.samples.iter().zip(&expected.samples) {
+            assert!(
+                approx(*actual, *want),
+                "wide core offline {channels}ch: {actual} vs {want}"
+            );
+        }
+
+        let mut builtin_scene = make_scene();
+        let mut builtin = AudioEngine::new(1_000)
+            .with_channels(channels)
+            .with_downmix_options(options);
+        assert_eq!(builtin.channel_mask(), Some(mask));
+        assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+        let mut builtin_out = builtin.take_buffer();
+        assert_eq!(builtin.mix(&mut builtin_scene, dt), 2);
+        builtin_out.extend_from_slice(&builtin.take_buffer());
+        assert_samples(&core_out, &builtin_out);
+        let builtin_offline = builtin
+            .render_to_buffer(&builtin_scene, 4.0 / 1_000.0)
+            .unwrap();
+        assert_samples(&core_offline.samples, &builtin_offline.samples);
+    }
+
+    // Explicit masks override defaults, and invalid masks disable wide LFE handling.
+    let mut explicit = SceneAudioEngine::new(1_000, 8).with_channel_mask(0x63F);
+    assert_eq!(explicit.channel_mask(), Some(0x63F));
+    explicit.set_channel_mask(0x3F);
+    assert_eq!(explicit.channel_mask(), None);
+    explicit.set_channel_mask(0x63F);
+    assert_eq!(explicit.channel_mask(), Some(0x63F));
+    let invalid = SceneAudioEngine::new(1_000, 6).with_channel_mask(0x63F);
+    assert_eq!(invalid.channel_mask(), None);
+    let mut core_scene = make_scene();
+    let mut core_invalid = invalid.with_downmix_options(options);
+    assert_eq!(core_invalid.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+    let core_invalid_out = core_invalid.take_buffer();
+    let mut builtin_scene = make_scene();
+    let mut builtin_invalid = AudioEngine::new(1_000)
+        .with_channels(6)
+        .with_channel_mask(0x63F)
+        .with_downmix_options(options);
+    assert_eq!(builtin_invalid.channel_mask(), None);
+    assert_eq!(builtin_invalid.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+    assert_samples(&core_invalid_out, &builtin_invalid.take_buffer());
+}
+
+#[test]
+fn scene_audio_core_wide_spatial_lanes_match_builtin() {
+    let tones = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let surround = AudioClip::new("surround", 1_000, 6, tones.to_vec()).with_channel_mask(0x3F);
+    let make_scene = |clip: AudioClip| {
+        let mut scene = Scene::new("wide-spatial");
+        let listener = scene.create_game_object("Listener");
+        scene.get_mut(listener).unwrap().add(AudioListener::new());
+        let speaker = scene.create_game_object("Speaker");
+        scene.set_position(speaker, Vec3::new(6.0, 0.0, 0.0));
+        scene.get_mut(speaker).unwrap().add(
+            AudioSource::new(clip)
+                .with_volume(1.0)
+                .with_spatial(1.0, 1.0, 11.0),
+        );
+        scene
+    };
+
+    // Halfway attenuation 0.5; full right pan gives left 0.25, right 0.75, center/LFE 0.5.
+    // Front left, front right, center, LFE, back left, back right.
+    let expected = [0.025f32, 0.15, 0.15, 0.2, 0.125, 0.45];
+    let mut core_scene = make_scene(surround.clone());
+    let mut core = SceneAudioEngine::new(1_000, 6);
+    assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+    assert_samples(&core.take_buffer(), &expected);
+    let mut builtin_scene = make_scene(surround.clone());
+    let mut builtin = AudioEngine::new(1_000).with_channels(6);
+    assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+    let builtin_out = builtin.take_buffer();
+    assert_samples(&builtin_out, &expected);
+
+    // 5.1 to 7.1 keeps the same lane gains and leaves the side lanes silent.
+    let mut expected_71 = expected.to_vec();
+    expected_71.extend_from_slice(&[0.0, 0.0]);
+    let mut core_scene = make_scene(surround);
+    let mut core = SceneAudioEngine::new(1_000, 8);
+    assert_eq!(core.channel_mask(), Some(0x63F));
+    assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+    assert_samples(&core.take_buffer(), &expected_71);
+    let mut builtin_scene = make_scene(make_scene_clip(tones.to_vec(), 6, 0x3F));
+    let mut builtin = AudioEngine::new(1_000).with_channels(8);
+    assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+    assert_samples(&builtin.take_buffer(), &expected_71);
+
+    // A 7.1 source uses left gain on front-left, back-left and side-left lanes, right
+    // gain on front-right, back-right and side-right lanes, and center gain on center/LFE.
+    let tones_71 = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+    let clip_71 = AudioClip::new("71", 1_000, 8, tones_71.to_vec()).with_channel_mask(0x63F);
+    let gains_71 = [0.25f32, 0.75, 0.5, 0.5, 0.25, 0.75, 0.25, 0.75];
+    let expected_71: Vec<f32> = tones_71
+        .iter()
+        .zip(gains_71)
+        .map(|(tone, gain)| tone * gain)
+        .collect();
+    let mut core_scene = make_scene(clip_71.clone());
+    let mut core = SceneAudioEngine::new(1_000, 8);
+    assert_eq!(core.mix(&mut core_scene, 1.0 / 1_000.0), 1);
+    let core_out = core.take_buffer();
+    assert_samples(&core_out, &expected_71);
+    let mut builtin_scene = make_scene(clip_71);
+    let mut builtin = AudioEngine::new(1_000).with_channels(8);
+    assert_eq!(builtin.mix(&mut builtin_scene, 1.0 / 1_000.0), 1);
+    let builtin_out = builtin.take_buffer();
+    assert_samples(&core_out, &builtin_out);
+    assert_samples(&builtin_out, &expected_71);
+}
+
+fn make_scene_clip(samples: Vec<f32>, channels: u16, mask: u32) -> AudioClip {
+    AudioClip::new("clip", 1_000, channels, samples).with_channel_mask(mask)
+}

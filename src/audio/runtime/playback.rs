@@ -115,7 +115,12 @@ pub(super) fn render_clip_into(
     } else {
         1.0
     };
-    let (left_gain, right_gain, center_gain) = ::audio::spatial_gains(
+    let target_mask = if out_channels > 2 {
+        out_channel_mask
+    } else {
+        0
+    };
+    let lane_gains = ::audio::spatial_lane_gains(
         params.volume,
         params.position.map(vec_to_array),
         params.spatial_blend,
@@ -125,6 +130,7 @@ pub(super) fn render_clip_into(
             ::audio::SpatialListener::new(vec_to_array(listener.pos), vec_to_array(listener.right))
         }),
         out_channels,
+        target_mask,
     );
 
     let mut start = if start_time.is_finite() {
@@ -140,11 +146,6 @@ pub(super) fn render_clip_into(
     let src_rate = clip.sample_rate as f64;
     let frames_f = src_frames as f64;
     let step = pitch as f64 * src_rate / sr as f64;
-    let target_mask = if out_channels > 2 {
-        out_channel_mask
-    } else {
-        0
-    };
     let state_key = PlaybackKey {
         frames: src_frames,
         sample_rate: clip.sample_rate,
@@ -253,11 +254,7 @@ pub(super) fn render_clip_into(
         }
         let folding = processor.is_some();
         for ch in 0..out_channels {
-            let gain = match ch {
-                0 => left_gain,
-                1 => right_gain,
-                _ => center_gain,
-            };
+            let gain = lane_gains[ch.min(31)];
             if gain <= 0.0 {
                 continue;
             }

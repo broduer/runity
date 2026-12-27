@@ -22,10 +22,10 @@ mod scene;
 
 pub use ::audio::{
     AudioClip as CoreAudioClip, AudioEngine as CoreAudioEngine, AudioMixer as CoreAudioMixer,
-    AudioSource as CoreAudioSource, ClipHandle, CrossoverFilter, DownmixOptions, DownmixPlan,
-    DownmixPreset, DownmixPresetLibrary, DownmixProcessor, NullAudioEngine, PlayState,
+    AudioSource as CoreAudioSource, ChannelMatrix, ClipHandle, CrossoverFilter, DownmixOptions,
+    DownmixPlan, DownmixPreset, DownmixPresetLibrary, DownmixProcessor, NullAudioEngine, PlayState,
     SpatialListener, WavEncoding, WavStream as CoreWavStream, WideDownmixProcessor,
-    DOWNMIX_PRESET_VERSION,
+    CHANNEL_MATRIX_SIZE, DOWNMIX_PRESET_VERSION,
 };
 pub use clip::{
     adsr_envelope, mix_clips, mix_clips_to, mix_clips_to_with_options, mix_clips_with_options,

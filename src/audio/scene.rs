@@ -7,7 +7,8 @@
 //! so the bridge can be enabled or disabled between frames without losing position.
 //!
 //! The core mixer applies volume, pitch resampling, looping, channel conversion with
-//! channel-mask-aware multichannel downmixing, spatial attenuation and stereo panning. During
+//! channel-mask-aware multichannel downmixing, spatial attenuation and lane-aware panning on
+//! mono, stereo and wide 5.1/7.1 output. During
 //! each mix, the first active object with an [`AudioListener`](crate::audio::AudioListener)
 //! supplies the listener position and right direction, and every active scene
 //! [`AudioSource`] contributes its world position plus `spatial_blend`, `min_distance` and
@@ -138,8 +139,9 @@ pub enum SceneAudioBackend {
 /// [`NullAudioEngine`]; use [`Self::with_backend`] to install another engine, then inspect it
 /// with [`Self::backend`] or [`Self::backend_mut`].
 ///
-/// The core mixer handles volume, pitch resampling, looping, mono/stereo conversion,
-/// channel-mask-aware multichannel downmixing, spatial attenuation and stereo panning. Each
+/// The core mixer handles volume, pitch resampling, looping, mono/stereo/wide conversion,
+/// channel-mask-aware multichannel downmixing, the wide LFE bus, spatial attenuation and
+/// lane-aware panning. Each
 /// mix reads the first active [`AudioListener`](crate::audio::AudioListener) for listener
 /// position and right direction, and each active source's world position, `spatial_blend`,
 /// `min_distance` and `max_distance` for attenuation and panning. Scene sources with no clip
@@ -168,8 +170,10 @@ impl SceneAudioEngine<NullAudioEngine> {
     /// Creates an engine with output `sample_rate` and `channels`, and a [`NullAudioEngine`]
     /// backend.
     ///
-    /// A zero sample rate becomes `1` and channels clamp to mono or stereo (`1..=2`), matching
-    /// the core mixer.
+    /// A zero sample rate becomes `1` and channels clamp to `1..=32`, matching the core mixer.
+    /// Six-channel output defaults to 5.1 (`0x3F`) and eight-channel output defaults to 7.1
+    /// (`0x63F`) for wide LFE processing; use [`Self::with_channel_mask`] to choose another
+    /// valid layout.
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         let mixer = CoreAudioMixer::new(sample_rate, channels);
         Self {
@@ -226,12 +230,32 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         self.mixer.sample_rate.max(1)
     }
 
-    /// Effective output channel count (`1` = mono, `2` = stereo).
+    /// Effective output channel count (`1` = mono, `2` = stereo, `3..=32` = wide).
     pub fn channels(&self) -> u16 {
-        self.mixer.channels.clamp(1, 2)
+        self.mixer.channels.clamp(1, 32)
     }
 
-    /// Returns the downmix options used for masked mono and stereo folds.
+    /// Returns the active WAVE speaker mask for output layouts wider than stereo.
+    ///
+    /// This is the explicit mask when valid for the channel count, or the default 5.1
+    /// (`0x3F`) / 7.1 (`0x63F`) mask for 6 / 8 output channels.
+    pub fn channel_mask(&self) -> Option<u32> {
+        self.mixer.channel_mask()
+    }
+
+    /// Replaces the target WAVE speaker mask for output layouts wider than stereo.
+    pub fn set_channel_mask(&mut self, mask: u32) {
+        self.mixer.set_channel_mask(mask);
+    }
+
+    /// Sets the target WAVE speaker mask and returns the engine.
+    pub fn with_channel_mask(mut self, mask: u32) -> Self {
+        self.set_channel_mask(mask);
+        self
+    }
+
+    /// Returns the downmix options used for masked folds and wide targets with an LFE lane or
+    /// channel matrix.
     pub fn downmix_options(&self) -> ::audio::DownmixOptions {
         self.mixer.downmix_options()
     }
@@ -421,7 +445,9 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// [`AudioListener`](crate::audio::AudioListener) supplies spatial listener position and
     /// right direction; sources with a
     /// position and non-zero `spatial_blend` are attenuated between `min_distance` and
-    /// `max_distance` and panned on stereo output. The backend receives one
+    /// `max_distance` and panned per output lane: left-side speakers use the left gain,
+    /// right-side speakers use the right gain, center and low-frequency speakers use the
+    /// center gain, and mono output uses the center gain. The backend receives one
     /// `update(rendered_seconds)` call per mix that produces frames, where
     /// `rendered_seconds` is the produced frame count divided by the output sample rate
     /// (capped at 30 seconds and rounded to whole frames).
@@ -486,8 +512,9 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             }
         }
 
-        let mut offline =
-            SceneAudioEngine::new(sr, channels).with_downmix_options(self.downmix_options());
+        let mut offline = SceneAudioEngine::new(sr, channels)
+            .with_downmix_options(self.downmix_options())
+            .with_channel_mask(self.mixer.channel_mask);
         let mut remaining = total_frames;
         while remaining > 0 {
             let chunk = remaining.min(1024);
@@ -499,7 +526,12 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
             out.extend_from_slice(&buf);
             remaining -= chunk;
         }
-        Ok(CoreAudioClip::new(out, sr, channels))
+        let clip = CoreAudioClip::new(out, sr, channels);
+        Ok(if let Some(mask) = self.channel_mask() {
+            clip.with_channel_mask(mask)
+        } else {
+            clip
+        })
     }
 
     /// Renders `duration` seconds of `scene` from the start to 16-bit PCM WAV bytes using the
@@ -524,14 +556,14 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
 
     fn normalize_mixer(&mut self) {
         self.mixer.sample_rate = self.mixer.sample_rate.max(1);
-        self.mixer.channels = self.mixer.channels.clamp(1, 2);
+        self.mixer.channels = self.mixer.channels.clamp(1, 32);
     }
 
     fn render_scene(&mut self, scene: &mut Scene, frames: usize) -> bool {
         if frames == 0 {
             return false;
         }
-        let channels = self.mixer.channels.clamp(1, 2) as usize;
+        let channels = self.mixer.channels.clamp(1, 32) as usize;
         let Some(expected_len) = frames.checked_mul(channels) else {
             return false;
         };
