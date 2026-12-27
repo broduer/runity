@@ -638,19 +638,89 @@ pub fn adsr_envelope(
     sustain
 }
 
+/// Route for one source clip inside [`mix_clips`].
+#[derive(Clone, Debug)]
+enum ClipRoute {
+    /// Fold interpolated frames through the shared speaker-mask plan.
+    Fold(::audio::DownmixPlan),
+    /// Copy the mono frame to every output channel.
+    Mono,
+    /// Place each source channel into the output lane with the same speaker bit.
+    Lanes(Vec<Option<usize>>),
+    /// Copy each output channel from the matching source channel, clamping extra channels.
+    Clamp,
+}
+
+impl ClipRoute {
+    fn new(clip: &AudioClip, src_ch: usize, dst_ch: usize, dst_mask: u32) -> Self {
+        let src_mask = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
+            clip.channel_mask
+        } else {
+            0
+        };
+        if dst_ch <= 2 {
+            ClipRoute::Fold(::audio::DownmixPlan::new(src_mask, src_ch))
+        } else if src_ch == 1 {
+            ClipRoute::Mono
+        } else if src_ch < dst_ch {
+            match speaker_layout(src_mask, dst_mask, src_ch) {
+                Some(lanes) => ClipRoute::Lanes(lanes),
+                None => ClipRoute::Clamp,
+            }
+        } else {
+            ClipRoute::Clamp
+        }
+    }
+
+    fn add_frame(&self, frame: &[f32], dst: &mut [f32]) {
+        let dst_ch = dst.len();
+        match self {
+            ClipRoute::Fold(plan) => {
+                for (channel, slot) in dst.iter_mut().enumerate() {
+                    *slot += plan.sample(frame, channel, dst_ch);
+                }
+            }
+            ClipRoute::Mono => {
+                for slot in dst {
+                    *slot += frame[0];
+                }
+            }
+            ClipRoute::Lanes(lanes) => {
+                for (source, dest) in lanes.iter().enumerate() {
+                    if let Some(dest) = *dest {
+                        dst[dest] += frame[source];
+                    }
+                }
+            }
+            ClipRoute::Clamp => {
+                let last = frame.len().saturating_sub(1);
+                for (channel, slot) in dst.iter_mut().enumerate() {
+                    *slot += frame[channel.min(last)];
+                }
+            }
+        }
+    }
+}
+
 /// Mixes any number of clips by summing them in time. Output format is the maximum sample
 /// rate and channel count among the inputs. Returns an empty clip for an empty list.
 ///
 /// Mono and stereo results fold each clip through the shared
 /// [`DownmixPlan`](::audio::DownmixPlan) built from its channel mask, so masked layouts fold
-/// like the core mixer and the built-in engine. Wider results map narrower clips into the
-/// widest layout: a mono clip copies to every output channel, and when both the clip and the
-/// result carry WAVE speaker masks each source speaker lands on the output channel with the
-/// same speaker bit. Without matching masks, wider clips clamp extra output channels to the
-/// last source channel. The result keeps a channel mask only when every clip with the widest
-/// channel count carries the same valid non-zero mask and the layout is unambiguous: stereo
-/// keeps only the front-left/front-right mask (`0x3`), and other folded stereo layouts clear
-/// the mask to `0`.
+/// like the core mixer and the built-in engine. The result keeps the widest input channel
+/// count, so a wider clip is not downmixed to stereo here; use the core mixer or the built-in
+/// engine for that.
+///
+/// Wider results map narrower clips into the widest layout: a mono clip copies to every output
+/// channel, and when both the clip and the result carry valid WAVE speaker masks each source
+/// speaker lands on the output channel with the same speaker bit and source speakers missing
+/// from the result layout are dropped (clips with no shared speakers contribute silence).
+/// Without matching masks, wider clips clamp extra output channels to the last source channel.
+/// Source positions interpolate between neighboring frames and clamp to the last frame at the
+/// clip end. The result keeps a channel mask only when every clip with the widest channel
+/// count carries the same valid non-zero mask and the layout is unambiguous: stereo keeps only
+/// the front-left/front-right mask (`0x3`), and other folded stereo layouts clear the mask to
+/// `0`.
 pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
     let valid: Vec<&AudioClip> = clips.iter().collect();
     let Some(first) = valid.first() else {
@@ -679,18 +749,8 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
         }
         let src_frames = clip.frames();
         let src_ch = clip.channels.max(1) as usize;
-        let src_mask = if ::audio::is_valid_channel_mask(clip.channel_mask, clip.channels) {
-            clip.channel_mask
-        } else {
-            0
-        };
-        let fold = (channels <= 2).then(|| ::audio::DownmixPlan::new(src_ch, src_mask));
-        let layout = if fold.is_none() && src_ch > 1 && src_ch < channels as usize {
-            speaker_layout(src_mask, channel_mask, src_ch)
-        } else {
-            None
-        };
-        let mut frame = Vec::new();
+        let route = ClipRoute::new(clip, src_ch, channels as usize, channel_mask);
+        let mut frame = Vec::with_capacity(src_ch);
         for frame_index in 0..frames {
             let t = frame_index as f32 / sample_rate as f32;
             let src_pos = t * clip.sample_rate as f32;
@@ -698,56 +758,16 @@ pub fn mix_clips(clips: &[AudioClip]) -> AudioClip {
                 continue;
             }
             let i0 = src_pos.floor() as usize;
+            let i1 = (i0 + 1).min(src_frames - 1);
             let frac = src_pos - i0 as f32;
-            let dst_base = frame_index * channels as usize;
-            if let Some(plan) = fold.as_ref() {
-                frame.clear();
-                for sc in 0..src_ch {
-                    let a = clip.samples[i0 * src_ch + sc];
-                    let b = if i0 + 1 < src_frames {
-                        clip.samples[(i0 + 1) * src_ch + sc]
-                    } else {
-                        0.0
-                    };
-                    frame.push(a + (b - a) * frac);
-                }
-                for ch in 0..channels as usize {
-                    samples[dst_base + ch] += plan.sample(&frame, ch, channels as usize);
-                }
-            } else if src_ch == 1 {
-                let a = clip.samples[i0];
-                let b = if i0 + 1 < src_frames {
-                    clip.samples[i0 + 1]
-                } else {
-                    0.0
-                };
-                let v = a + (b - a) * frac;
-                for ch in 0..channels as usize {
-                    samples[dst_base + ch] += v;
-                }
-            } else if let Some(layout) = layout.as_ref() {
-                for (sc, dest) in layout.iter().enumerate() {
-                    let Some(dest) = *dest else { continue };
-                    let a = clip.samples[i0 * src_ch + sc];
-                    let b = if i0 + 1 < src_frames {
-                        clip.samples[(i0 + 1) * src_ch + sc]
-                    } else {
-                        0.0
-                    };
-                    samples[dst_base + dest] += a + (b - a) * frac;
-                }
-            } else {
-                for ch in 0..channels as usize {
-                    let sc = ch.min(src_ch - 1);
-                    let a = clip.samples[i0 * src_ch + sc];
-                    let b = if i0 + 1 < src_frames {
-                        clip.samples[(i0 + 1) * src_ch + sc]
-                    } else {
-                        0.0
-                    };
-                    samples[dst_base + ch] += a + (b - a) * frac;
-                }
+            frame.clear();
+            for sc in 0..src_ch {
+                let a = clip.samples[i0 * src_ch + sc];
+                let b = clip.samples[i1 * src_ch + sc];
+                frame.push(a + (b - a) * frac);
             }
+            let dst_base = frame_index * channels as usize;
+            route.add_frame(&frame, &mut samples[dst_base..dst_base + channels as usize]);
         }
     }
     for s in &mut samples {
@@ -792,28 +812,26 @@ fn shared_channel_mask(clips: &[&AudioClip], channels: u16) -> u32 {
 
 /// Maps each source channel index to the output channel with the same speaker bit.
 ///
-/// Returns `None` when either mask is unspecified or no source speaker is present in the output
-/// layout.
+/// Returns `None` when either mask is unspecified. Source speakers missing from the output
+/// layout map to `None` and are dropped from the mix.
 fn speaker_layout(src_mask: u32, dst_mask: u32, src_channels: usize) -> Option<Vec<Option<usize>>> {
     if src_mask == 0 || dst_mask == 0 {
         return None;
     }
     let mut layout = Vec::with_capacity(src_channels);
-    let mut matched = 0usize;
     for bit in 0..18u32 {
         if src_mask & (1 << bit) == 0 {
             continue;
         }
         let dest = if dst_mask & (1 << bit) != 0 {
             let lower = dst_mask & ((1 << bit) - 1);
-            matched += 1;
             Some(lower.count_ones() as usize)
         } else {
             None
         };
         layout.push(dest);
     }
-    (layout.len() == src_channels && matched > 0).then_some(layout)
+    (layout.len() == src_channels).then_some(layout)
 }
 
 #[allow(dead_code)]

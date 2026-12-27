@@ -1572,7 +1572,7 @@ fn wav_extensible_channel_mask_metadata_drives_downmix() {
 
 #[test]
 fn downmix_plan_routes_masked_and_positional_frames() {
-    let plan = DownmixPlan::new(6, 0x3F);
+    let plan = DownmixPlan::new(0x3F, 6);
     assert!(plan.is_masked());
     let frame = [0.1, 0.2, 0.3, 0.9, 0.4, 0.5];
     let left = (0.1 + 0.3 + 0.4) / 3.0;
@@ -1586,10 +1586,10 @@ fn downmix_plan_routes_masked_and_positional_frames() {
     assert!(approx(plan.sample(&[0.2, 0.4], 0, 2), 0.2));
     assert!(approx(plan.sample(&[0.2, 0.4], 1, 2), 0.4));
 
-    let invalid = DownmixPlan::new(2, 0x7);
+    let invalid = DownmixPlan::new(0x7, 2);
     assert!(!invalid.is_masked());
     assert!(approx(invalid.sample(&[0.25, -0.5], 0, 1), -0.125));
-    let quad = DownmixPlan::new(4, 0);
+    let quad = DownmixPlan::new(0, 4);
     assert!(!quad.is_masked());
     assert!(approx(quad.sample(&[0.1, 0.2, 0.3, 0.4], 0, 2), 0.2));
     assert!(approx(quad.sample(&[0.1, 0.2, 0.3, 0.4], 1, 2), 0.3));
@@ -1605,10 +1605,10 @@ fn wav_writer_encodes_24_bit_pcm_and_round_trips() {
     let bytes = encode_wav_with(&clip, WavEncoding::Pcm24).unwrap();
     assert_eq!(WavEncoding::Pcm24.bits_per_sample(), 24);
     assert_eq!(WavEncoding::Pcm24.bytes_per_sample(), 3);
-    // Plain mono fmt chunk, then 3 bytes per sample.
+    // Plain mono fmt chunk, then 3 bytes per sample plus a RIFF pad byte for odd data.
     assert_eq!(
         u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        36 + 5 * 3
+        36 + 5 * 3 + 1
     );
     assert_eq!(
         u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
@@ -1616,7 +1616,12 @@ fn wav_writer_encodes_24_bit_pcm_and_round_trips() {
     );
     assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1);
     assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 24);
-    assert_eq!(bytes.len(), 44 + 15);
+    assert_eq!(
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        15
+    );
+    assert_eq!(bytes.len(), 44 + 15 + 1);
+    assert_eq!(bytes[59], 0, "odd data chunk ends with a pad byte");
     let decoded = decode_wav(&bytes).unwrap();
     assert_eq!(decoded.channels, 1);
     assert_eq!(decoded.frames(), 5);

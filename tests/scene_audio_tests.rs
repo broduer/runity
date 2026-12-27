@@ -1726,3 +1726,52 @@ fn builtin_and_core_backends_fold_masked_clips_identically() {
         }
     }
 }
+
+#[test]
+fn builtin_and_core_backends_fold_masked_resampled_clips_identically() {
+    // A 4 kHz 5.1 clip played at 8 kHz hits fractional source positions and the loop seam.
+    let surround = AudioClip::new(
+        "surround",
+        4_000,
+        6,
+        vec![
+            0.1, 0.2, 0.3, 0.9, 0.4, 0.5, -0.1, -0.2, -0.3, -0.9, -0.4, -0.5,
+        ],
+    )
+    .with_channel_mask(0x3F);
+    for (channels, looping, frames) in [(1u16, false, 4usize), (2, false, 4), (2, true, 8)] {
+        let make = || {
+            let mut scene = Scene::new("resampled-parity");
+            let entity = scene.create_game_object("Surround");
+            scene
+                .get_mut(entity)
+                .unwrap()
+                .add(AudioSource::new(surround.clone()).with_looping(looping));
+            (scene, entity)
+        };
+        let (mut builtin_scene, builtin_entity) = make();
+        let (mut core_scene, core_entity) = make();
+        let mut builtin = AudioEngine::new(8_000).with_channels(channels);
+        let mut core = SceneAudioEngine::new(8_000, channels);
+        assert_eq!(
+            builtin.mix(&mut builtin_scene, frames as f32 / 8_000.0),
+            frames
+        );
+        assert_eq!(core.mix(&mut core_scene, frames as f32 / 8_000.0), frames);
+        let expected = builtin.take_buffer();
+        let actual = core.take_buffer();
+        assert_eq!(actual.len(), frames * channels as usize);
+        assert!(
+            expected.iter().any(|sample| sample.abs() > 1e-3),
+            "resampled masked clip produces audible output"
+        );
+        assert_samples(&actual, &expected);
+        if looping {
+            let builtin_src = source(&builtin_scene, builtin_entity);
+            let core_src = source(&core_scene, core_entity);
+            assert_eq!(builtin_src.playing, core_src.playing);
+            assert!(approx(builtin_src.time, core_src.time));
+            assert!(approx(core_src.time, 0.0), "looped cursor wraps to zero");
+        }
+    }
+}

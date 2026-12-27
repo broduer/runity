@@ -331,5 +331,44 @@ fn mix_clips_maps_speaker_layouts_and_validates_widest_mask() {
     let side = AudioClip::new("side", 8_000, 6, vec![0.1; 6]).with_channel_mask(0x60F);
     assert_eq!(mix_clips(&[surround.clone(), side]).channel_mask, 0);
     let plain = AudioClip::new("plain", 8_000, 6, vec![0.0; 6]);
-    assert_eq!(mix_clips(&[plain, surround]).channel_mask, 0);
+    assert_eq!(mix_clips(&[plain, surround.clone()]).channel_mask, 0);
+
+    // Partial overlap drops speakers missing from the result layout: 2.1 LFE has no quad lane.
+    let quad = AudioClip::new("quad", 8_000, 4, vec![0.0, 0.0, 0.0, 0.0]).with_channel_mask(0x33);
+    let front = AudioClip::new("front", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    let mixed = mix_clips(&[quad, front]);
+    assert_eq!(mixed.channels, 4);
+    assert_eq!(mixed.channel_mask, 0x33);
+    for (ch, expected) in [0.25, -0.5, 0.0, 0.0].iter().enumerate() {
+        assert!(
+            (mixed.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Valid masks with no shared speakers drop the clip instead of clamping its last channel.
+    let side = AudioClip::new("side", 8_000, 2, vec![0.2, -0.2]).with_channel_mask(0x600);
+    let mixed = mix_clips(&[surround, side]);
+    assert_eq!(mixed.channels, 6);
+    assert_eq!(mixed.channel_mask, 0x3F);
+    for (ch, expected) in [0.1, 0.2, 0.3, 0.9, 0.4, 0.5].iter().enumerate() {
+        assert!(
+            (mixed.sample(0, ch) - expected).abs() < 1e-4,
+            "channel {ch}"
+        );
+    }
+
+    // Resampling clamps the interpolation neighbor to the last frame at the clip end.
+    let half_rate = AudioClip::new("rate", 4_000, 1, vec![0.0, 1.0]);
+    let full_rate = AudioClip::new("silence", 8_000, 1, vec![0.0; 4]);
+    let mixed = mix_clips(&[full_rate, half_rate]);
+    assert_eq!(mixed.sample_rate, 8_000);
+    assert_eq!(mixed.frames(), 4);
+    assert!((mixed.sample(0, 0) - 0.0).abs() < 1e-4);
+    assert!((mixed.sample(1, 0) - 0.5).abs() < 1e-4);
+    assert!((mixed.sample(2, 0) - 1.0).abs() < 1e-4);
+    assert!(
+        (mixed.sample(3, 0) - 1.0).abs() < 1e-4,
+        "clamped to the last frame"
+    );
 }

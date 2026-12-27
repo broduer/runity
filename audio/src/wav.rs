@@ -455,8 +455,9 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
         .samples
         .len()
         .checked_mul(bytes_per_sample)
-        .filter(|len| *len <= u32::MAX as usize - 60)
+        .filter(|len| *len <= u32::MAX as usize - 61)
         .ok_or_else(|| WavError::new("clip is too large for a WAV file"))?;
+    let pad = data_len & 1;
     let block_align = clip.channels * bytes_per_sample as u16;
     let byte_rate = clip
         .sample_rate
@@ -466,12 +467,12 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
     let extensible = clip.channels > 2 || clip.channel_mask != 0;
     let fmt_body_len = if extensible { 40usize } else { 16usize };
     let riff_size = if extensible {
-        60usize + data_len
+        60usize + data_len + pad
     } else {
-        36usize + data_len
+        36usize + data_len + pad
     };
 
-    let mut bytes = Vec::with_capacity(28 + fmt_body_len + data_len);
+    let mut bytes = Vec::with_capacity(28 + fmt_body_len + data_len + pad);
     bytes.extend_from_slice(b"RIFF");
     bytes.extend_from_slice(&(riff_size as u32).to_le_bytes());
     bytes.extend_from_slice(b"WAVE");
@@ -521,6 +522,9 @@ pub fn encode_wav_with(clip: &AudioClip, encoding: WavEncoding) -> Result<Vec<u8
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
         }
+    }
+    if pad == 1 {
+        bytes.push(0);
     }
     Ok(bytes)
 }

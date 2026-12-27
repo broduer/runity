@@ -47,7 +47,7 @@ pub(crate) fn speaker_side(bit: u32) -> Option<SpeakerSide> {
 
 /// Precomputed routing plan that folds interleaved source frames into mono or stereo output.
 ///
-/// Build the plan once from a source channel count and channel mask, then call
+/// Build the plan once from a WAVE channel mask and source channel count, then call
 /// [`DownmixPlan::sample`] for each output channel. With a valid non-zero mask, left-position
 /// speakers and center speakers feed the left output, right-position speakers and center
 /// speakers feed the right output, low-frequency channels are omitted, mono output averages
@@ -63,13 +63,13 @@ pub struct DownmixPlan {
 }
 
 impl DownmixPlan {
-    /// Builds a routing plan for `channels` interleaved source channels and a WAVE
-    /// `channel_mask`.
+    /// Builds a routing plan for a WAVE `channel_mask` and `channels` interleaved source
+    /// channels. The argument order matches [`is_valid_channel_mask`].
     ///
     /// `channel_mask` of `0` means unspecified. A non-zero mask routes speakers only when
     /// [`is_valid_channel_mask`] accepts it for `channels`; other masks and channel counts use
     /// positional routing.
-    pub fn new(channels: usize, channel_mask: u32) -> Self {
+    pub fn new(channel_mask: u32, channels: usize) -> Self {
         let mut plan = Self {
             sides: [SpeakerSide::Center; MAX_DOWNMIX_CHANNELS],
             channels,

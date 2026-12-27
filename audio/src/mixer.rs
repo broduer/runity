@@ -249,7 +249,7 @@ fn mix_source(
 ) {
     let media_frames = media.frames();
     let media_rate = media.sample_rate();
-    let downmix = DownmixPlan::new(media.channels(), media.channel_mask());
+    let downmix = DownmixPlan::new(media.channel_mask(), media.channels());
     if media_frames == 0 || media_rate == 0 {
         source.stop();
         return;

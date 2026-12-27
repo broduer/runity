@@ -41,31 +41,6 @@ pub(crate) fn listener_from_scene(scene: &Scene) -> Option<ListenerInfo> {
     listener
 }
 
-/// Renders one channel of `clip` at `time_sec` without speaker-mask folding.
-///
-/// Mono clips copy to every output channel and wider clips clamp the output channel to the last
-/// source channel. Used for output formats with more than two channels, where the shared
-/// [`DownmixPlan`](::audio::DownmixPlan) does not define a fold.
-fn channel_sample(clip: &AudioClip, time_sec: f32, out_channel: usize, out_channels: usize) -> f32 {
-    if clip.sample_rate == 0 || clip.frames() == 0 || !time_sec.is_finite() {
-        return 0.0;
-    }
-    let frame_pos = time_sec * clip.sample_rate as f32;
-    let src_ch = clip.channels.max(1) as usize;
-    if src_ch == 1 {
-        return clip.sample_linear_at_frame(frame_pos, 0);
-    }
-    if out_channels <= 1 {
-        let mut sum = 0.0;
-        for ch in 0..src_ch {
-            sum += clip.sample_linear_at_frame(frame_pos, ch);
-        }
-        sum / src_ch as f32
-    } else {
-        clip.sample_linear_at_frame(frame_pos, out_channel.min(src_ch - 1))
-    }
-}
-
 /// Renders a clip into `buffer` (interleaved, `out_channels`) and returns
 /// `(new_clip_time, finished)`. Spatial attenuation is linear between min and max distance,
 /// with stereo panning based on the listener's right vector.
@@ -73,7 +48,9 @@ fn channel_sample(clip: &AudioClip, time_sec: f32, out_channel: usize, out_chann
 /// Mono and stereo output fold source channels through the shared
 /// [`DownmixPlan`](::audio::DownmixPlan) built from the clip's channel mask, matching the core
 /// mixer. Wider output formats keep the clip's speaker order and clamp extra output channels
-/// to the last source channel.
+/// to the last source channel. Source positions interpolate between neighboring frames,
+/// wrapping to frame zero while looping and clamping to the last frame otherwise, which
+/// matches the core mixer at fractional playback rates.
 pub(super) fn render_clip_into(
     clip: &AudioClip,
     start_time: f32,
@@ -84,7 +61,7 @@ pub(super) fn render_clip_into(
     listener: Option<ListenerInfo>,
     buffer: &mut [f32],
 ) -> (f32, bool) {
-    if clip.is_empty() || frames == 0 {
+    if clip.is_empty() || clip.sample_rate == 0 || frames == 0 {
         return (0.0, true);
     }
     let sr = sample_rate.max(1) as f32;
@@ -115,50 +92,59 @@ pub(super) fn render_clip_into(
         start %= dur;
     }
     let src_channels = clip.channels.max(1) as usize;
+    let src_frames = clip.frames();
+    let src_rate = clip.sample_rate as f64;
+    let frames_f = src_frames as f64;
+    let step = pitch as f64 * src_rate / sr as f64;
     let downmix =
-        (out_channels <= 2).then(|| ::audio::DownmixPlan::new(src_channels, clip.channel_mask));
-    let mut frame = Vec::new();
+        (out_channels <= 2).then(|| ::audio::DownmixPlan::new(clip.channel_mask, src_channels));
+    let mut frame = vec![0.0f32; src_channels];
+    let mut cursor = start as f64 * src_rate;
+    if params.looping {
+        cursor = cursor.rem_euclid(frames_f);
+    }
     let mut finished = false;
     for n in 0..frames {
-        let raw_t = start + n as f32 * pitch / sr;
-        if !params.looping && raw_t >= dur {
+        if params.looping {
+            cursor = cursor.rem_euclid(frames_f);
+        } else if cursor >= frames_f {
             finished = true;
             break;
         }
-        let t = if params.looping { raw_t % dur } else { raw_t };
-        let base = n * out_channels;
-        if let Some(plan) = downmix.as_ref() {
-            let frame_pos = t * clip.sample_rate as f32;
-            frame.clear();
-            frame.extend((0..src_channels).map(|ch| clip.sample_linear_at_frame(frame_pos, ch)));
-            for ch in 0..out_channels {
-                let gain = match ch {
-                    0 => left_gain,
-                    1 => right_gain,
-                    _ => center_gain,
-                };
-                if gain > 0.0 {
-                    let s = plan.sample(&frame, ch, out_channels);
-                    if let Some(slot) = buffer.get_mut(base + ch) {
-                        *slot += s * gain;
-                    }
-                }
-            }
+        let i0 = cursor.floor() as usize;
+        let i1 = if params.looping {
+            (i0 + 1) % src_frames
         } else {
-            for ch in 0..out_channels {
-                let gain = match ch {
-                    0 => left_gain,
-                    1 => right_gain,
-                    _ => center_gain,
-                };
-                if gain > 0.0 {
-                    let s = channel_sample(clip, t, ch, out_channels);
-                    if let Some(slot) = buffer.get_mut(base + ch) {
-                        *slot += s * gain;
-                    }
-                }
+            (i0 + 1).min(src_frames - 1)
+        };
+        let frac = (cursor - i0 as f64) as f32;
+        for sc in 0..src_channels {
+            let a = clip.samples[i0 * src_channels + sc];
+            let b = clip.samples[i1 * src_channels + sc];
+            frame[sc] = a + (b - a) * frac;
+        }
+        let base = n * out_channels;
+        for ch in 0..out_channels {
+            let gain = match ch {
+                0 => left_gain,
+                1 => right_gain,
+                _ => center_gain,
+            };
+            if gain <= 0.0 {
+                continue;
+            }
+            let sample = if let Some(plan) = downmix.as_ref() {
+                plan.sample(&frame, ch, out_channels)
+            } else if src_channels == 1 {
+                frame[0]
+            } else {
+                frame[ch.min(src_channels - 1)]
+            };
+            if let Some(slot) = buffer.get_mut(base + ch) {
+                *slot += sample * gain;
             }
         }
+        cursor += step;
     }
     let new_time = start + frames as f32 * pitch / sr;
     let finished = finished || (!params.looping && new_time >= dur - 1e-6);
