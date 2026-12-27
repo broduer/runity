@@ -71,6 +71,24 @@ pub fn load_scene(path: impl AsRef<Path>) -> AssetResult<Scene> {
     Ok(scene)
 }
 
+/// Returns `true` when the selected preset is not embedded and a non-empty linked preset file
+/// is configured, so loading or refreshing the linked library needs a source file path.
+pub(crate) fn linked_downmix_needed(
+    selected: Option<&str>,
+    embedded: &DownmixPresetLibrary,
+    linked_file: Option<&str>,
+) -> bool {
+    let Some(selected) = selected.map(str::trim).filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    if embedded.get(selected).is_some() {
+        return false;
+    }
+    linked_file
+        .map(str::trim)
+        .is_some_and(|path| !path.is_empty())
+}
+
 /// Loads the linked library for a selection when it is needed. Returns an empty library and
 /// `false` when there is no selection, the selection is embedded, or no link is set. Errors
 /// leave the caller's existing cache untouched because nothing is assigned on failure.

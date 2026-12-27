@@ -5,6 +5,7 @@
 //! containing file, load the clip, add it to the object's [`Animator`] (creating a clip
 //! animator when needed), and start it when `play_on_load` is true.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -128,19 +129,42 @@ pub fn load_animation_clip(path: impl AsRef<Path>) -> Result<AnimationClip, Stri
     Ok(clip)
 }
 
+struct LoadedClip {
+    index: usize,
+    reference: ExternalAnimationClip,
+    key: String,
+    clip: AnimationClip,
+}
+
 /// Resolves and attaches every [`ExternalAnimationClip`] in `scene`.
 ///
 /// Paths resolve relative to `source_file`, the scene file that contains the references.
 /// Each clip is added to the object's [`Animator`], creating one when the object has none.
-/// References with `play_on_load` start that clip.
+/// References with `play_on_load` start that clip. Every clip is loaded before any animator
+/// changes, and the loaded library keys are remembered for later
+/// [`Scene::refresh_external_animation_clips`] calls.
 pub fn resolve_scene_animation_clips(
     scene: &mut Scene,
     source_file: impl AsRef<Path>,
 ) -> Result<(), String> {
     let source_file = source_file.as_ref();
-    for object in scene.objects.values_mut() {
-        resolve_object_animation_clips(object, source_file)?;
+    let mut loaded = Vec::new();
+    for (&entity, object) in &scene.objects {
+        loaded.push((entity, load_object_animation_clips(object, source_file)?));
     }
+    let mut keys = BTreeMap::new();
+    for (entity, clips) in loaded {
+        let Some(object) = scene.get_mut(entity) else {
+            continue;
+        };
+        for item in clips {
+            let key = item.key.clone();
+            let index = item.index;
+            apply_initial_clip(object, item);
+            keys.insert((entity, index), key);
+        }
+    }
+    scene.linked_animation_keys = keys;
     Ok(())
 }
 
@@ -153,18 +177,81 @@ pub fn resolve_prefab_animation_clips(
 ) -> Result<(), String> {
     let source_file = source_file.as_ref();
     for object in &mut prefab.objects {
-        resolve_object_animation_clips(object, source_file)?;
+        let loaded = load_object_animation_clips(object, source_file)?;
+        for item in loaded {
+            apply_initial_clip(object, item);
+        }
     }
     Ok(())
 }
 
-fn resolve_object_animation_clips(
-    object: &mut GameObject,
+/// Reloads every [`ExternalAnimationClip`] in `scene` relative to `source_file`, replacing the
+/// clips in each object's [`Animator`].
+///
+/// Returns the number of clip references reloaded. All clips are loaded before any animator
+/// changes, so an error leaves the previous clips, playback cursors, crossfades, layers and
+/// active clip names unchanged. Existing linked clips keep their current playback state and
+/// cursor; an explicit name override or renamed clip moves active playback and layers to the
+/// new library key and removes the old linked key when no other reference uses it.
+pub(crate) fn refresh_scene_animation_clips(
+    scene: &mut Scene,
     source_file: &Path,
-) -> Result<(), String> {
+) -> Result<usize, String> {
+    let mut loaded = Vec::new();
+    for (&entity, object) in &scene.objects {
+        let clips = load_object_animation_clips(object, source_file)?;
+        if !clips.is_empty() {
+            loaded.push((entity, clips));
+        }
+    }
+    let old_keys = std::mem::take(&mut scene.linked_animation_keys);
+    let mut new_keys = BTreeMap::new();
+    let mut count = 0;
+    for (entity, clips) in loaded {
+        let Some(object) = scene.get_mut(entity) else {
+            continue;
+        };
+        for item in clips {
+            let old_key = old_keys.get(&(entity, item.index)).cloned();
+            let key = item.key.clone();
+            let index = item.index;
+            if let Some(old_key) = old_key {
+                if object.get::<Animator>().is_none() {
+                    object.add(Animator::new(AnimatorController::new("ClipPlayer")));
+                }
+                if let Some(animator) = object.get_mut::<Animator>() {
+                    animator.replace_linked_clip(Some(&old_key), &key, item.clip);
+                }
+            } else {
+                apply_initial_clip(object, item);
+            }
+            new_keys.insert((entity, index), key);
+            count += 1;
+        }
+    }
+    let final_keys: BTreeSet<&String> = new_keys.values().collect();
+    for ((entity, _), old_key) in &old_keys {
+        if !final_keys.contains(old_key) {
+            if let Some(animator) = scene
+                .get_mut(*entity)
+                .and_then(|object| object.get_mut::<Animator>())
+            {
+                animator.remove_clip(old_key);
+            }
+        }
+    }
+    scene.linked_animation_keys = new_keys;
+    Ok(count)
+}
+
+fn load_object_animation_clips(
+    object: &GameObject,
+    source_file: &Path,
+) -> Result<Vec<LoadedClip>, String> {
     let references: Vec<ExternalAnimationClip> =
         object.all::<ExternalAnimationClip>().cloned().collect();
-    for reference in references {
+    let mut loaded = Vec::with_capacity(references.len());
+    for (index, reference) in references.into_iter().enumerate() {
         let context = |message: String| {
             format!(
                 "failed to resolve external animation clip '{}' from '{}': {message}",
@@ -190,24 +277,39 @@ fn resolve_object_animation_clips(
                 }
             }
         };
-        if object.get::<Animator>().is_none() {
-            object.add(Animator::new(AnimatorController::new("ClipPlayer")));
-        }
-        let Some(animator) = object.get_mut::<Animator>() else {
-            return Err(context("object has no animator after creation".to_string()));
-        };
-        animator.add_clip_named(key.clone(), clip);
-        if reference.play_on_load {
-            let _ = animator.play_clip(&key);
-        } else if animator.current_clip() == Some(key.as_str()) {
-            // Replacing the clip that is already playing with a paused reference must not
-            // silently keep playing the new asset.
-            animator.stop_clip();
-        } else if animator.start_clip.as_deref() == Some(key.as_str()) {
-            animator.start_clip = None;
-        }
+        loaded.push(LoadedClip {
+            index,
+            reference,
+            key,
+            clip,
+        });
     }
-    Ok(())
+    Ok(loaded)
+}
+
+fn apply_initial_clip(object: &mut GameObject, item: LoadedClip) {
+    let LoadedClip {
+        reference,
+        key,
+        clip,
+        ..
+    } = item;
+    if object.get::<Animator>().is_none() {
+        object.add(Animator::new(AnimatorController::new("ClipPlayer")));
+    }
+    let Some(animator) = object.get_mut::<Animator>() else {
+        return;
+    };
+    animator.add_clip_named(key.clone(), clip);
+    if reference.play_on_load {
+        let _ = animator.play_clip(&key);
+    } else if animator.current_clip() == Some(key.as_str()) {
+        // Replacing the clip that is already playing with a paused reference must not
+        // silently keep playing the new asset.
+        animator.stop_clip();
+    } else if animator.start_clip.as_deref() == Some(key.as_str()) {
+        animator.start_clip = None;
+    }
 }
 
 #[cfg(test)]
@@ -553,5 +655,148 @@ mod tests {
         let err = load_scene(&bad_path).unwrap_err();
         assert!(err.contains("cannot parse animation clip"), "{err}");
         assert!(err.contains("bad.clip.json"), "{err}");
+    }
+
+    #[test]
+    fn scenes_refresh_external_animation_clips_live_and_keep_state_on_error() {
+        let tmp = TempDir::new("refresh");
+        let clip_path = tmp.path().join("animations/wave.clip.json");
+        save_animation_clip(&sample_clip("Wave"), &clip_path).unwrap();
+
+        let mut scene = Scene::new("RefreshAnim");
+        let root = scene.create_game_object("Animated");
+        scene
+            .get_mut(root)
+            .unwrap()
+            .add(ExternalAnimationClip::new("../animations/wave.clip.json"));
+        let scene_path = tmp.path().join("scenes/Refresh.scene.json");
+        save_scene(&scene, &scene_path).unwrap();
+
+        let mut engine = Engine::with_scene(load_scene(&scene_path).unwrap());
+        let entity = engine.scene.find_game_object("Animated").unwrap();
+        assert!(engine
+            .scene
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap()
+            .clip("Wave")
+            .is_some());
+        engine.run_for(0.25, 0.05);
+        let time_before = engine
+            .scene
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap()
+            .current_clip_time();
+        assert!((time_before - 0.25).abs() < 1e-3, "time {time_before}");
+
+        // An in-memory scene with a reference needs a saved or explicit source path.
+        let mut orphan = Scene::new("OrphanAnim");
+        let orphan_root = orphan.create_game_object("Animated");
+        orphan
+            .get_mut(orphan_root)
+            .unwrap()
+            .add(ExternalAnimationClip::new("../animations/wave.clip.json"));
+        let err = orphan.refresh_external_animation_clips().unwrap_err();
+        assert!(err.contains("no source file path"), "{err}");
+        assert_eq!(
+            Scene::new("NoClips")
+                .refresh_external_animation_clips()
+                .unwrap(),
+            0
+        );
+
+        // Updating the clip keeps the active clip name, cursor and start clip.
+        let mut updated = AnimationClip::new("Wave");
+        updated.add_track(AnimationTrack::position(
+            "",
+            vec![
+                Vec3Key::linear(0.0, Vec3::new(20.0, 0.0, 0.0)),
+                Vec3Key::linear(1.0, Vec3::new(40.0, 0.0, 0.0)),
+            ],
+        ));
+        save_animation_clip(&updated, &clip_path).unwrap();
+        assert_eq!(engine.scene.refresh_external_animation_clips().unwrap(), 1);
+        {
+            let animator = engine.scene.get(entity).unwrap().get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("Wave"));
+            assert_eq!(animator.start_clip.as_deref(), Some("Wave"));
+            assert!((animator.current_clip_time() - time_before).abs() < 1e-3);
+            assert_eq!(animator.clip("Wave").unwrap().tracks.len(), 1);
+        }
+        engine.run_for(0.05, 0.05);
+        let moved = engine.scene.local_position(entity);
+        assert!(moved.x > 15.0, "new clip data is used: {}", moved.x);
+        let time_before_rename = engine
+            .scene
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap()
+            .current_clip_time();
+
+        // Renaming the clip without an override migrates playback and removes the old key.
+        let mut renamed = AnimationClip::new("WaveRenamed");
+        renamed.add_track(AnimationTrack::position(
+            "",
+            vec![
+                Vec3Key::linear(0.0, Vec3::new(50.0, 0.0, 0.0)),
+                Vec3Key::linear(1.0, Vec3::new(60.0, 0.0, 0.0)),
+            ],
+        ));
+        save_animation_clip(&renamed, &clip_path).unwrap();
+        assert_eq!(engine.scene.refresh_external_animation_clips().unwrap(), 1);
+        {
+            let animator = engine.scene.get(entity).unwrap().get::<Animator>().unwrap();
+            assert_eq!(animator.current_clip(), Some("WaveRenamed"));
+            assert_eq!(animator.start_clip.as_deref(), Some("WaveRenamed"));
+            assert!(animator.clip("Wave").is_none());
+            assert!(animator.clip("WaveRenamed").is_some());
+            assert!((animator.current_clip_time() - time_before_rename).abs() < 1e-3);
+        }
+
+        // Broken and missing clip files keep the old clip and playback state.
+        fs::write(&clip_path, "{ not json").unwrap();
+        let err = engine.scene.refresh_external_animation_clips().unwrap_err();
+        assert!(
+            err.contains("failed to resolve external animation clip"),
+            "{err}"
+        );
+        let animator = engine.scene.get(entity).unwrap().get::<Animator>().unwrap();
+        assert_eq!(animator.current_clip(), Some("WaveRenamed"));
+        assert!(animator.clip("WaveRenamed").is_some());
+        assert!((animator.current_clip_time() - time_before_rename).abs() < 1e-3);
+        fs::remove_file(&clip_path).unwrap();
+        let err = engine.scene.refresh_external_animation_clips().unwrap_err();
+        assert!(
+            err.contains("failed to resolve external animation clip"),
+            "{err}"
+        );
+        assert!(engine
+            .scene
+            .get(entity)
+            .unwrap()
+            .get::<Animator>()
+            .unwrap()
+            .clip("WaveRenamed")
+            .is_some());
+
+        // Explicit source paths are remembered for later no-argument refreshes.
+        save_animation_clip(&sample_clip("Wave"), &clip_path).unwrap();
+        assert_eq!(
+            orphan
+                .refresh_external_animation_clips_from(&scene_path)
+                .unwrap(),
+            1
+        );
+        let animator = orphan.get(orphan_root).unwrap().get::<Animator>().unwrap();
+        assert!(animator.clip("Wave").is_some());
+        save_animation_clip(&sample_clip("Later"), &clip_path).unwrap();
+        assert_eq!(orphan.refresh_external_animation_clips().unwrap(), 1);
+        let animator = orphan.get(orphan_root).unwrap().get::<Animator>().unwrap();
+        assert!(animator.clip("Later").is_some());
+        assert!(animator.clip("Wave").is_none());
     }
 }

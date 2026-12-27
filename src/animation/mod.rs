@@ -17,6 +17,7 @@ pub use clip::{
     collect_events_advanced, resolve_entity_path, AnimationClip, AnimationEvent, AnimationTrack,
     QuatKey, TrackKind, TrackValue, Vec3Key,
 };
+pub(crate) use clip_file::refresh_scene_animation_clips;
 pub use clip_file::{
     load_animation_clip, resolve_prefab_animation_clips, resolve_scene_animation_clips,
     save_animation_clip, ExternalAnimationClip,

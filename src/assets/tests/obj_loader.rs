@@ -408,3 +408,106 @@ fn imported_obj_renders_and_samples_its_texture() {
         "linked PNG texture must affect rendered pixels"
     );
 }
+
+#[test]
+fn scenes_refresh_external_meshes_live_and_keep_old_components_on_error() {
+    let tmp = TempDir::new("obj-refresh");
+    let models = tmp.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+    let obj = models.join("dynamic.obj");
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+
+    let mut scene = Scene::new("RefreshMeshes");
+    let panel = scene.create_game_object("Panel");
+    scene
+        .get_mut(panel)
+        .unwrap()
+        .add(ExternalMesh::new("../models/dynamic.obj"));
+    let scene_path = tmp.path().join("scenes/Refresh.scene.json");
+    save_scene(&scene, &scene_path).unwrap();
+
+    let mut loaded = Scene::load(&scene_path).unwrap();
+    let entity = loaded.find_game_object("Panel").unwrap();
+    let triangles = |scene: &Scene| {
+        scene
+            .get(entity)
+            .unwrap()
+            .get::<MeshFilter>()
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .triangle_count()
+    };
+    assert_eq!(triangles(&loaded), 1);
+
+    // A scene with references needs a saved source path; a scene without references succeeds.
+    let mut orphan = Scene::new("Orphan");
+    let orphan_panel = orphan.create_game_object("Panel");
+    orphan
+        .get_mut(orphan_panel)
+        .unwrap()
+        .add(ExternalMesh::new("../models/dynamic.obj"));
+    let err = orphan.refresh_external_meshes().unwrap_err();
+    assert!(err.contains("no source file path"), "{err}");
+    assert_eq!(Scene::new("NoMeshes").refresh_external_meshes().unwrap(), 0);
+
+    // Updating the OBJ and refreshing updates the existing filter and renderer without reopening.
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+    assert_eq!(loaded.refresh_external_meshes().unwrap(), 1);
+    {
+        let object = loaded.get(entity).unwrap();
+        assert!(object.has::<ExternalMesh>());
+        let mesh = object.get::<MeshFilter>().unwrap().mesh.as_ref().unwrap();
+        assert_eq!(mesh.vertex_count(), 4);
+        assert_eq!(mesh.triangle_count(), 2);
+        assert!(object.get::<MeshRenderer>().is_some());
+    }
+
+    // Saving keeps the reference and the next load and refresh still resolve from the scene path.
+    loaded.save(&scene_path).unwrap();
+    let mut reloaded = load_scene(&scene_path).unwrap();
+    let reloaded_entity = reloaded.find_game_object("Panel").unwrap();
+    let reloaded_triangles = |scene: &Scene| {
+        scene
+            .get(reloaded_entity)
+            .unwrap()
+            .get::<MeshFilter>()
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .triangle_count()
+    };
+    assert_eq!(reloaded_triangles(&reloaded), 2);
+    assert_eq!(reloaded.refresh_external_meshes().unwrap(), 1);
+    assert_eq!(reloaded_triangles(&reloaded), 2);
+
+    // A broken model returns an error and leaves the old mesh and renderer in place.
+    fs::write(&obj, "v 0 0 0\nf 1 2 3\n").unwrap();
+    let err = reloaded.refresh_external_meshes().unwrap_err();
+    assert!(err.contains("failed to resolve external mesh"), "{err}");
+    assert!(err.contains("dynamic.obj"), "{err}");
+    assert_eq!(reloaded_triangles(&reloaded), 2);
+    assert!(reloaded.get(reloaded_entity).unwrap().has::<ExternalMesh>());
+    assert!(reloaded.get(reloaded_entity).unwrap().has::<MeshRenderer>());
+
+    // Explicit source paths are remembered so later no-argument refreshes work.
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+    assert_eq!(orphan.refresh_external_meshes_from(&scene_path).unwrap(), 1);
+    let orphan_triangles = |scene: &Scene| {
+        scene
+            .get(orphan_panel)
+            .unwrap()
+            .get::<MeshFilter>()
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .triangle_count()
+    };
+    assert_eq!(orphan_triangles(&orphan), 2);
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    assert_eq!(orphan.refresh_external_meshes().unwrap(), 1);
+    assert_eq!(orphan_triangles(&orphan), 1);
+}

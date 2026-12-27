@@ -166,6 +166,48 @@ impl Animator {
         self
     }
 
+    /// Replaces a linked clip while keeping active playback state, cursor, layers and
+    /// crossfades. When `old_key` differs from `new_key`, references to the old library key
+    /// move to the new key; the old map entry is left for the caller to remove when no other
+    /// linked reference uses it.
+    pub(crate) fn replace_linked_clip(
+        &mut self,
+        old_key: Option<&str>,
+        new_key: &str,
+        mut clip: AnimationClip,
+    ) {
+        let raw: String = new_key.into();
+        let trimmed = raw.trim();
+        let key = if trimmed.is_empty() { "Clip" } else { trimmed };
+        if let Some(old) = old_key {
+            if old != key {
+                if self.current_clip.as_deref() == Some(old) {
+                    self.current_clip = Some(key.to_string());
+                }
+                if self.start_clip.as_deref() == Some(old) {
+                    self.start_clip = Some(key.to_string());
+                }
+                if let Some(crossfade) = self.clip_crossfade.as_mut() {
+                    if crossfade.from_clip == old {
+                        crossfade.from_clip = key.to_string();
+                    }
+                }
+                for layer in &mut self.layers {
+                    if layer.clip == old {
+                        layer.clip = key.to_string();
+                    }
+                }
+                for state in self.layer_states.values_mut() {
+                    if state.clip == old {
+                        state.clip = key.to_string();
+                    }
+                }
+            }
+        }
+        clip.name = key.to_string();
+        self.clips.insert(key.to_string(), clip);
+    }
+
     /// Removes the clip stored under `name` and stops playback if it is the active clip.
     pub fn remove_clip(&mut self, name: &str) -> Option<AnimationClip> {
         let removed = self.clips.remove(name);

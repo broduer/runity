@@ -370,13 +370,37 @@ pub fn load_obj(path: impl AsRef<Path>) -> AssetResult<ObjModel> {
 /// Paths resolve relative to `source_file`, the scene file that contains the references.
 /// Each referenced OBJ is imported and applied as [`MeshFilter`] and [`MeshRenderer`]
 /// components on the same object. Existing renderer shadow/enabled flags are kept when a
-/// renderer is already present.
+/// renderer is already present. Every referenced model is loaded before any component is
+/// changed, so an error leaves existing components unchanged.
 pub fn resolve_scene_assets(scene: &mut Scene, source_file: impl AsRef<Path>) -> AssetResult<()> {
-    let source_file = source_file.as_ref();
-    for object in scene.objects.values_mut() {
-        resolve_object_external_meshes(object, source_file)?;
+    refresh_scene_assets(scene, source_file.as_ref()).map(|_| ())
+}
+
+/// Reloads every [`ExternalMesh`] in `scene` relative to `source_file` and applies the loaded
+/// models to the existing [`MeshFilter`] and [`MeshRenderer`] components.
+///
+/// Returns the number of external mesh references reloaded. All models are loaded before any
+/// object changes, so a missing or invalid asset returns an error and keeps every existing
+/// mesh and renderer unchanged.
+pub(crate) fn refresh_scene_assets(scene: &mut Scene, source_file: &Path) -> AssetResult<usize> {
+    let mut loaded: Vec<(crate::core::Entity, Vec<ObjModel>)> = Vec::new();
+    for (&entity, object) in &scene.objects {
+        let models = load_object_external_meshes(object, source_file)?;
+        if !models.is_empty() {
+            loaded.push((entity, models));
+        }
     }
-    Ok(())
+    let mut count = 0;
+    for (entity, models) in loaded {
+        let Some(object) = scene.get_mut(entity) else {
+            continue;
+        };
+        for model in models {
+            apply_obj_model(object, model);
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Resolves and attaches every [`ExternalMesh`] component in `prefab`.
@@ -394,10 +418,21 @@ pub fn resolve_prefab_assets(
 }
 
 fn resolve_object_external_meshes(object: &mut GameObject, source_file: &Path) -> AssetResult<()> {
+    for model in load_object_external_meshes(object, source_file)? {
+        apply_obj_model(object, model);
+    }
+    Ok(())
+}
+
+fn load_object_external_meshes(
+    object: &GameObject,
+    source_file: &Path,
+) -> AssetResult<Vec<ObjModel>> {
     let references: Vec<String> = object
         .all::<ExternalMesh>()
         .map(|reference| reference.path.clone())
         .collect();
+    let mut models = Vec::with_capacity(references.len());
     for reference in references {
         let resolved = resolve_asset_path(source_file, &reference)?;
         let model = load_obj(&resolved).map_err(|e| {
@@ -407,9 +442,9 @@ fn resolve_object_external_meshes(object: &mut GameObject, source_file: &Path) -
                 source_file.display()
             )
         })?;
-        apply_obj_model(object, model);
+        models.push(model);
     }
-    Ok(())
+    Ok(models)
 }
 
 fn apply_obj_model(object: &mut GameObject, model: ObjModel) {
