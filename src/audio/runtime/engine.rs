@@ -324,6 +324,10 @@ impl AudioEngine {
             let Some(src) = obj.get_mut::<AudioSource>() else {
                 continue;
             };
+            if src.is_stream_only() {
+                // Stream-only sources belong to the core scene bridge; leave their state alone.
+                continue;
+            }
             if !src.started {
                 src.started = true;
                 if src.play_on_awake && src.clip.is_some() {

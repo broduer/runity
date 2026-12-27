@@ -170,6 +170,23 @@ fn wav_loader_reads_extensible_channel_mask() {
     assert_eq!(masked.with_channel_mask(0xF).channel_mask, 0);
 }
 
+#[test]
+fn clip_channel_mask_round_trips_serde_and_old_json_defaults_to_zero() {
+    let clip = AudioClip::new("masked", 8_000, 3, vec![0.25, -0.5, 0.9]).with_channel_mask(0xB);
+    let json = serde_json::to_string(&clip).unwrap();
+    let back: AudioClip = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.channel_mask, 0xB);
+    assert_eq!(back.channels, 3);
+    assert_eq!(back.frames(), 1);
+
+    // Scenes saved before the field existed load with an unspecified layout.
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    value.as_object_mut().unwrap().remove("channel_mask");
+    let legacy: AudioClip = serde_json::from_value(value).unwrap();
+    assert_eq!(legacy.channel_mask, 0);
+    assert_eq!(legacy.samples, clip.samples);
+}
+
 struct ImageHelper;
 impl ImageHelper {
     fn stereo_clip() -> AudioClip {

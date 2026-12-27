@@ -180,6 +180,33 @@ impl AudioSource {
     pub fn is_playing(&self) -> bool {
         self.playing
     }
+
+    /// Returns the media that plays for this source.
+    ///
+    /// A clip takes precedence over a stream even when the clip is empty. Empty selected media
+    /// returns `None`.
+    pub(crate) fn resolved_media(&self) -> Option<SceneMedia<'_>> {
+        if let Some(clip) = self.clip.as_ref() {
+            return (!clip.is_empty()).then_some(SceneMedia::Clip(clip));
+        }
+        self.stream
+            .as_ref()
+            .filter(|stream| !stream.is_empty())
+            .map(SceneMedia::Stream)
+    }
+
+    /// Returns `true` when only a stream is configured and no clip is set.
+    pub(crate) fn is_stream_only(&self) -> bool {
+        self.clip.is_none() && self.stream.is_some()
+    }
+}
+
+/// Media resolved for one scene source.
+pub(crate) enum SceneMedia<'a> {
+    /// In-memory clip, which takes precedence over any stream.
+    Clip(&'a AudioClip),
+    /// Streaming WAV handle, used only when no clip is set.
+    Stream(&'a CoreWavStream),
 }
 
 crate::impl_component!(AudioSource, "AudioSource");

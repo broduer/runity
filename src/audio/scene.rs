@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::audio::runtime::listener_from_scene;
+use crate::audio::runtime::{listener_from_scene, SceneMedia};
 use crate::audio::{
     AudioClip, AudioSource, ClipHandle, CoreAudioClip, CoreAudioEngine, CoreAudioMixer,
     CoreAudioSource, NullAudioEngine, SpatialListener,
@@ -33,6 +33,7 @@ struct ClipIdentity {
     len: usize,
     sample_rate: u32,
     channels: u16,
+    channel_mask: u32,
     probe: [u32; 3],
 }
 
@@ -47,6 +48,7 @@ impl ClipIdentity {
             len,
             sample_rate: clip.sample_rate,
             channels,
+            channel_mask: clip.channel_mask,
             probe: [
                 probe_sample(samples.first()),
                 probe_sample(samples.get(len / 2)),
@@ -135,10 +137,10 @@ pub enum SceneAudioBackend {
 /// pitch, looping, clip, play state and cursor, and the bridge writes advanced cursors and
 /// finished state back after every mix. Clips convert once and cache per entity, and every
 /// voice references its clip through a shared [`ClipHandle`]. The cache checks a cheap clip
-/// identity (sample-buffer pointer, effective sample count, sample rate, channel count and the
-/// first, middle and last samples), so most replacements refresh automatically. Call
-/// [`Self::refresh_clip`] or [`Self::refresh_clips`] after editing samples in place or when a
-/// replacement is not detected.
+/// identity (sample-buffer pointer, effective sample count, sample rate, channel count, channel
+/// mask and the first, middle and last samples), so most replacements refresh automatically.
+/// Call [`Self::refresh_clip`] or [`Self::refresh_clips`] after editing samples in place or
+/// when a replacement is not detected.
 ///
 /// [`Self::play`], [`Self::pause`], [`Self::stop`], [`Self::set_volume`] and [`Self::set_pitch`]
 /// apply commands through the configured core [`CoreAudioEngine`] backend (a
@@ -346,7 +348,10 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
     /// Non-positive or non-finite values do nothing and return `0`. One call renders at most
     /// 30 seconds of output. On the first mix, an active source with `play_on_awake` set starts
     /// playing, matching the built-in engine. Active sources that are not playing or are muted
-    /// stay silent; an empty clip stops its source and resets its cursor. The first active
+    /// stay silent; an empty clip stops its source and resets its cursor. When `clip` is `None`
+    /// and a non-empty `stream` handle is set, the source plays on demand through the core
+    /// mixer; an empty stream also stops and resets. A clip always takes precedence over a
+    /// stream. The first active
     /// [`AudioListener`](crate::audio::AudioListener) supplies spatial listener position and
     /// right direction; sources with a
     /// position and non-zero `spatial_blend` are attenuated between `min_distance` and
@@ -486,21 +491,19 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
                 let Some(src) = scene_source_mut(scene, entity) else {
                     continue;
                 };
+                let has_media_slot = src.clip.is_some() || src.stream.is_some();
                 if !src.started {
                     src.started = true;
-                    if src.play_on_awake && (src.clip.is_some() || src.stream.is_some()) {
+                    if src.play_on_awake && has_media_slot {
                         src.playing = true;
                     }
                 }
                 if !src.playing || src.mute {
                     continue;
                 }
-                let has_clip = src.clip.as_ref().is_some_and(|clip| !clip.is_empty());
-                let has_stream = src.clip.is_none()
-                    && src.stream.as_ref().is_some_and(|stream| !stream.is_empty());
-                if !has_clip && !has_stream {
+                if src.resolved_media().is_none() {
                     src.playing = false;
-                    if src.clip.is_some() || src.stream.is_some() {
+                    if has_media_slot {
                         src.time = 0.0;
                     }
                     continue;
@@ -558,19 +561,17 @@ impl<B: CoreAudioEngine> SceneAudioEngine<B> {
         } else {
             0.0
         };
-        let clip = src.clip.as_ref().filter(|clip| !clip.is_empty());
-        let stream = src.stream.as_ref().filter(|stream| !stream.is_empty());
-        let (mut voice, rate) = match (clip, stream) {
-            (Some(clip), _) => {
+        let (mut voice, rate) = match src.resolved_media() {
+            Some(SceneMedia::Clip(clip)) => {
                 let handle = self.clips.handle(entity, clip);
                 let rate = handle.clip().sample_rate as f64;
                 (CoreAudioSource::new(handle), rate)
             }
-            (None, Some(stream)) => (
+            Some(SceneMedia::Stream(stream)) => (
                 CoreAudioSource::from_stream(stream.clone()),
                 stream.sample_rate() as f64,
             ),
-            (None, None) => (CoreAudioSource::silent(), 0.0),
+            None => (CoreAudioSource::silent(), 0.0),
         };
         voice.set_volume(src.volume);
         voice.set_pitch(src.pitch);

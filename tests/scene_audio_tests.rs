@@ -138,6 +138,15 @@ fn scene_core_mix_uses_channel_mask_metadata() {
     let mut mono = SceneAudioEngine::new(8_000, 1);
     assert_eq!(mono.mix(&mut scene, 1.0 / 8_000.0), 1);
     assert_samples(&mono.take_buffer(), &[-0.125]);
+
+    // Editing the channel mask in place refreshes the cached core clip automatically.
+    source_mut(&mut scene, entity)
+        .clip
+        .as_mut()
+        .unwrap()
+        .channel_mask = 0;
+    assert_eq!(stereo.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&stereo.take_buffer(), &[0.575, -0.5]);
 }
 
 #[test]
@@ -1469,6 +1478,123 @@ fn scene_streaming_source_finishes_and_handles_empty_and_invalid_media() {
     builtin.mix(&mut scene, 2.0 / 8_000.0);
     assert_samples(&builtin.take_buffer(), &[0.0, 0.0]);
     assert!(!source(&scene, builtin_entity).playing);
+}
+
+#[test]
+fn scene_streaming_source_applies_pitch_and_spatial_mix() {
+    let wav = CoreAudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let mut scene = Scene::new("core-stream-spatial");
+    let listener = scene.create_game_object("Listener");
+    scene.get_mut(listener).unwrap().add(AudioListener::new());
+    let entity = scene.create_game_object("Stream");
+    scene.set_position(entity, Vec3::new(6.0, 0.0, 0.0));
+    scene.get_mut(entity).unwrap().add(
+        AudioSource::from_stream(stream.clone())
+            .with_pitch(2.0)
+            .with_spatial(1.0, 1.0, 11.0)
+            .with_looping(true),
+    );
+    let mut engine = SceneAudioEngine::new(8_000, 2);
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    // Pitch 2 visits frames 0 and 2. Spatial gain: attenuation 0.5, right pan gains 0.25/0.75.
+    assert_samples(&engine.take_buffer(), &[0.025, 0.075, 0.075, 0.225]);
+}
+
+#[test]
+fn streaming_sources_survive_backend_switches() {
+    let wav = CoreAudioClip::mono(vec![0.1, 0.2, 0.3, 0.4], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let mut scene = Scene::new("stream-backend-switch");
+    let entity = scene.create_game_object("Stream");
+    scene
+        .get_mut(entity)
+        .unwrap()
+        .add(AudioSource::from_stream(stream.clone()).with_looping(true));
+
+    // The built-in backend skips stream-only sources without consuming play_on_awake.
+    let mut builtin = AudioEngine::new(8_000).with_channels(1);
+    builtin.mix(&mut scene, 2.0 / 8_000.0);
+    assert_samples(&builtin.take_buffer(), &[0.0, 0.0]);
+    let src = source(&scene, entity);
+    assert!(!src.started);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+
+    // Switching to the core bridge still auto-starts and advances the stream.
+    let mut core = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(core.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&core.take_buffer(), &[0.1, 0.2]);
+    assert!(source(&scene, entity).playing);
+    assert!(approx(source(&scene, entity).time, 2.0 / 8_000.0));
+
+    // Switching back to the built-in backend leaves stream playback state untouched.
+    let before = source(&scene, entity).time;
+    builtin.mix(&mut scene, 1.0 / 8_000.0);
+    assert_samples(&builtin.take_buffer(), &[0.0]);
+    let src = source(&scene, entity);
+    assert!(src.playing);
+    assert!(approx(src.time, before));
+
+    // The core bridge resumes from the saved cursor.
+    assert_eq!(core.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&core.take_buffer(), &[0.3, 0.4]);
+}
+
+#[test]
+fn scene_empty_clip_takes_precedence_over_stream() {
+    let wav = CoreAudioClip::mono(vec![0.2, 0.4], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let mut scene = Scene::new("clip-precedence");
+    let entity = scene.create_game_object("EmptyClipStream");
+    let mut src = AudioSource::from_stream(stream.clone());
+    src.clip = Some(AudioClip::new("empty", 8_000, 1, Vec::new()));
+    scene.get_mut(entity).unwrap().add(src);
+
+    let mut engine = SceneAudioEngine::new(8_000, 1);
+    assert_eq!(engine.mix(&mut scene, 2.0 / 8_000.0), 2);
+    assert_samples(&engine.take_buffer(), &[0.0, 0.0]);
+    let src = source(&scene, entity);
+    assert!(!src.playing);
+    assert_eq!(src.time, 0.0);
+    assert_eq!(stream.decoded_frames(), 0);
+
+    // Transport commands agree: an empty clip wins over the stream and stays silent.
+    assert!(engine.play(&mut scene, entity));
+    assert_eq!(engine.mix(&mut scene, 1.0 / 8_000.0), 1);
+    assert_samples(&engine.take_buffer(), &[0.0]);
+    assert!(!source(&scene, entity).playing);
+    assert_eq!(stream.decoded_frames(), 0);
+}
+
+#[test]
+fn engine_core_backend_streams_scene_wav_sources() {
+    let mut engine = Engine::new();
+    engine.scene_audio = SceneAudioEngine::new(8_000, 1);
+    engine.audio_backend = SceneAudioBackend::Core;
+    let wav = CoreAudioClip::mono(vec![0.25, 0.5, 0.25, 0.0], 8_000)
+        .to_wav_bytes()
+        .unwrap();
+    let stream = CoreWavStream::from_wav_bytes(&wav).unwrap();
+    let speaker = engine.scene.create_game_object("Stream");
+    engine
+        .scene
+        .get_mut(speaker)
+        .unwrap()
+        .add(AudioSource::from_stream(stream.clone()).with_looping(true));
+    engine.update(0.0005);
+    assert_samples(&engine.scene_audio.take_buffer(), &[0.25, 0.5, 0.25, 0.0]);
+    assert_eq!(stream.decoded_frames(), 4);
+    let src = source(&engine.scene, speaker);
+    assert!(src.playing);
+    assert!(approx(src.time, 0.0), "looped cursor wrapped to start");
+    assert!(engine.audio.take_buffer().is_empty());
 }
 
 #[test]
