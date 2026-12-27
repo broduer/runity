@@ -480,7 +480,7 @@ fn scenes_refresh_external_meshes_live_and_keep_old_components_on_error() {
             .triangle_count()
     };
     assert_eq!(reloaded_triangles(&reloaded), 2);
-    assert_eq!(reloaded.refresh_external_meshes().unwrap(), 1);
+    assert_eq!(reloaded.refresh_external_meshes().unwrap(), 0);
     assert_eq!(reloaded_triangles(&reloaded), 2);
 
     // A broken model returns an error and leaves the old mesh and renderer in place.
@@ -510,4 +510,69 @@ fn scenes_refresh_external_meshes_live_and_keep_old_components_on_error() {
     fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
     assert_eq!(orphan.refresh_external_meshes().unwrap(), 1);
     assert_eq!(orphan_triangles(&orphan), 1);
+}
+
+#[test]
+fn prefabs_refresh_external_meshes_with_change_counts_and_error_preservation() {
+    let tmp = TempDir::new("obj-prefab-refresh");
+    let models = tmp.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+    let obj = models.join("dynamic.obj");
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+
+    let mut scene = Scene::new("PrefabSource");
+    let root = scene.create_game_object("Panel");
+    scene
+        .get_mut(root)
+        .unwrap()
+        .add(ExternalMesh::new("../models/dynamic.obj"));
+    let prefab = Prefab::from_scene(&scene, root, "PanelPrefab").unwrap();
+    let prefab_path = tmp.path().join("prefabs/Panel.prefab.json");
+    save_prefab(&prefab, &prefab_path).unwrap();
+
+    let mut loaded = load_prefab(&prefab_path).unwrap();
+    let triangles = |prefab: &Prefab| {
+        prefab.objects[0]
+            .get::<MeshFilter>()
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .triangle_count()
+    };
+    assert_eq!(triangles(&loaded), 2);
+    assert_eq!(loaded.refresh_external_meshes().unwrap(), 0);
+
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    assert_eq!(loaded.refresh_external_meshes().unwrap(), 1);
+    assert_eq!(triangles(&loaded), 1);
+    assert_eq!(loaded.refresh_external_meshes().unwrap(), 0);
+
+    // A broken model keeps the old prefab mesh and renderer.
+    fs::write(&obj, "v 0 0 0\nf 1 2 3\n").unwrap();
+    let err = loaded.refresh_external_meshes().unwrap_err();
+    assert!(err.contains("failed to resolve external mesh"), "{err}");
+    assert_eq!(triangles(&loaded), 1);
+    assert!(loaded.objects[0].get::<MeshRenderer>().is_some());
+
+    // An in-memory prefab needs an explicit source path, then remembers it.
+    let mut manual = prefab;
+    let err = manual.refresh_external_meshes().unwrap_err();
+    assert!(err.contains("prefab has no source file path"), "{err}");
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+    assert_eq!(
+        manual.refresh_external_meshes_from(&prefab_path).unwrap(),
+        1
+    );
+    assert_eq!(
+        manual.objects[0]
+            .get::<MeshFilter>()
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .triangle_count(),
+        2
+    );
+    assert_eq!(manual.refresh_external_meshes().unwrap(), 0);
 }
