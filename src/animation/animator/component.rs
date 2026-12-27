@@ -69,6 +69,10 @@ pub struct Animator {
     pub(super) clip_started: bool,
     #[serde(skip)]
     pub(super) layer_states: BTreeMap<String, LayerState>,
+    /// Library keys loaded or replaced from linked `ExternalAnimationClip` components.
+    /// Runtime-only; clears when a linked clip is removed.
+    #[serde(skip)]
+    pub(super) linked_clips: BTreeSet<String>,
     #[serde(skip)]
     pub(super) root_motion_delta: RootMotion,
     #[serde(skip)]
@@ -103,6 +107,7 @@ impl Animator {
             clip_crossfade: None,
             clip_started: false,
             layer_states: BTreeMap::new(),
+            linked_clips: BTreeSet::new(),
             root_motion_delta: RootMotion::ZERO,
             root_motion_total: RootMotion::ZERO,
             root_motion_pending_time: 0.0,
@@ -166,6 +171,16 @@ impl Animator {
         self
     }
 
+    /// Marks `key` as a clip loaded from a linked file reference.
+    pub(crate) fn mark_linked_clip(&mut self, key: &str) {
+        self.linked_clips.insert(key.to_string());
+    }
+
+    /// Returns the library keys currently tracked as linked clip references.
+    pub(crate) fn linked_clip_keys(&self) -> BTreeSet<String> {
+        self.linked_clips.clone()
+    }
+
     /// Replaces a linked clip under `new_key` without changing active playback state, cursor,
     /// layers or crossfades. Call [`Animator::remap_clip_keys`] after a batch of replacements
     /// to move references when linked clip keys change or are renamed.
@@ -175,11 +190,12 @@ impl Animator {
         let key = if trimmed.is_empty() { "Clip" } else { trimmed };
         clip.name = key.to_string();
         self.clips.insert(key.to_string(), clip);
+        self.linked_clips.insert(key.to_string());
     }
 
-    /// Moves active clip, start clip, crossfade and layer references through `mapping` in one
-    /// step, using the pre-remap reference values so shared or swapped old keys stay
-    /// deterministic.
+    /// Moves active clip, start clip, crossfade, layer and linked-key references through
+    /// `mapping` in one step, using the pre-remap reference values so shared or swapped old
+    /// keys stay deterministic.
     pub(crate) fn remap_clip_keys(&mut self, mapping: &BTreeMap<String, String>) {
         if mapping.is_empty() {
             return;
@@ -200,10 +216,13 @@ impl Animator {
         for state in self.layer_states.values_mut() {
             state.clip = remap(&state.clip);
         }
+        let old_links: Vec<String> = self.linked_clips.iter().cloned().collect();
+        self.linked_clips = old_links.iter().map(|key| remap(key)).collect();
     }
 
     /// Removes the clip stored under `name` and stops playback if it is the active clip.
     pub fn remove_clip(&mut self, name: &str) -> Option<AnimationClip> {
+        self.linked_clips.remove(name);
         let removed = self.clips.remove(name);
         if removed.is_some() && self.current_clip.as_deref() == Some(name) {
             self.current_clip = None;
