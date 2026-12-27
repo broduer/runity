@@ -229,7 +229,7 @@ pub struct LinkedAssetRefreshReport {
     /// preset was re-applied).
     pub scene_presets_reloaded: bool,
     /// `true` when the project settings' linked downmix preset library was reloaded (and its
-    /// selected preset was re-applied).
+    /// selected preset was re-applied before the scene preset).
     pub project_presets_reloaded: bool,
     /// Number of external mesh references reloaded from disk.
     pub external_meshes_reloaded: usize,
@@ -599,16 +599,23 @@ impl Engine {
     ///
     /// Reloads the scene's linked downmix preset library and re-applies its selected preset,
     /// reloads external meshes and external animation clips, and when `settings` is `Some`
-    /// reloads the settings' linked preset library and re-applies its selected preset. Each
-    /// category runs independently: a missing or invalid file is recorded in
-    /// [`LinkedAssetRefreshReport::errors`] while the other categories still refresh, and a
-    /// failed category keeps its previous state. The returned report lists what was reloaded
-    /// and any errors.
+    /// reloads the settings' linked preset library and re-applies its selected preset. Project
+    /// presets refresh before scene presets, so the scene's selected preset is applied last and
+    /// takes precedence when both select a preset. Each category runs independently: a missing
+    /// or invalid file is recorded in [`LinkedAssetRefreshReport::errors`] while the other
+    /// categories still refresh, and a failed category keeps its previous state. The returned
+    /// report lists what was reloaded and any errors.
     pub fn refresh_all_linked_assets(
         &mut self,
         settings: Option<&mut crate::assets::ProjectSettings>,
     ) -> LinkedAssetRefreshReport {
         let mut report = LinkedAssetRefreshReport::default();
+        if let Some(settings) = settings {
+            match self.refresh_project_audio_downmix_preset(settings) {
+                Ok(reloaded) => report.project_presets_reloaded = reloaded,
+                Err(error) => report.errors.push(error),
+            }
+        }
         match self.refresh_scene_audio_downmix_preset() {
             Ok(reloaded) => report.scene_presets_reloaded = reloaded,
             Err(error) => report.errors.push(error),
@@ -620,12 +627,6 @@ impl Engine {
         match self.scene.refresh_external_animation_clips() {
             Ok(count) => report.animation_clips_reloaded = count,
             Err(error) => report.errors.push(error),
-        }
-        if let Some(settings) = settings {
-            match self.refresh_project_audio_downmix_preset(settings) {
-                Ok(reloaded) => report.project_presets_reloaded = reloaded,
-                Err(error) => report.errors.push(error),
-            }
         }
         report
     }

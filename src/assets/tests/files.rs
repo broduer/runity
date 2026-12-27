@@ -187,3 +187,58 @@ fn engine_refreshes_all_linked_assets_and_presets_together() {
         2
     );
 }
+
+#[test]
+fn refresh_all_applies_scene_preset_after_project_preset() {
+    use crate::audio::{DownmixOptions, DownmixPresetLibrary};
+    use crate::engine::Engine;
+
+    let tmp = TempDir::new("refresh-precedence");
+    let presets = tmp.path().join("presets");
+    fs::create_dir_all(&presets).unwrap();
+    let preset_path = presets.join("shared.json");
+    let save_presets = |scene_lfe: f32, project_lfe: f32| {
+        let mut library = DownmixPresetLibrary::new();
+        library.insert(
+            "ScenePreset",
+            DownmixOptions::new().with_lfe_gain(scene_lfe),
+        );
+        library.insert(
+            "ProjectPreset",
+            DownmixOptions::new().with_lfe_gain(project_lfe),
+        );
+        crate::assets::save_downmix_presets(&library, &preset_path).unwrap();
+    };
+    save_presets(0.2, 0.8);
+
+    let mut scene = Scene::new("Precedence");
+    scene.set_audio_downmix_preset_file("../presets/shared.json");
+    scene.set_audio_downmix_preset("ScenePreset");
+    let scene_path = tmp.path().join("scenes/precedence.scene.json");
+    save_scene(&scene, &scene_path).unwrap();
+
+    let mut settings = ProjectSettings::new("PrecedenceProject", "3d").unwrap();
+    settings.set_audio_downmix_preset_file("../presets/shared.json");
+    settings.set_audio_downmix_preset("ProjectPreset");
+    let settings_path = tmp.path().join("project/settings.json");
+    settings.save(&settings_path).unwrap();
+
+    let mut engine = Engine::with_scene(load_scene(&scene_path).unwrap());
+    let mut loaded_settings = ProjectSettings::load(&settings_path).unwrap();
+    save_presets(0.3, 0.7);
+    let report = engine.refresh_all_linked_assets(Some(&mut loaded_settings));
+    assert!(report.is_complete(), "{:?}", report.errors);
+    assert!(report.scene_presets_reloaded);
+    assert!(report.project_presets_reloaded);
+    assert!((engine.audio.downmix_options().lfe_gain - 0.3).abs() < 1e-4);
+    assert!((engine.scene_audio.downmix_options().lfe_gain - 0.3).abs() < 1e-4);
+    assert!(
+        (loaded_settings
+            .audio_downmix_preset_options("ProjectPreset")
+            .unwrap()
+            .lfe_gain
+            - 0.7)
+            .abs()
+            < 1e-4
+    );
+}
